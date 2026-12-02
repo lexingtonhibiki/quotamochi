@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "accent": "#7c9afc",
+  "background": "#10131c",
+  "surface": "#171b27",
+  "density": "comfortable",
+  "valueMode": "percent",
+  "showCountdown": true,
+  "lowThreshold": 15
+}

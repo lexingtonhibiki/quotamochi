@@ -1,0 +1,406 @@
+[
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "oc-1",
+      "alias": "oc-1",
+      "name": "主账号",
+      "provider": "opencode-go"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-01T12:00:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 72
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-01T14:42:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 58
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-03T05:00:00Z"
+        }
+      },
+      {
+        "id": "1m",
+        "label": "1m",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 81
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-18T19:00:00Z"
+        }
+      }
+    ],
+    "modelUsage": [
+      {
+        "model": "示例模型 A",
+        "amount": "420000",
+        "unit": "token"
+      },
+      {
+        "model": "示例模型 B",
+        "amount": "210000",
+        "unit": "token"
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "oc-2",
+      "alias": "oc-2",
+      "name": "备用账号",
+      "provider": "opencode-go"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-01T12:00:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 12
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-01T12:31:12Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 38
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-03T05:00:00Z"
+        }
+      },
+      {
+        "id": "1m",
+        "label": "1m",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 65
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-19T06:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "cx-1",
+      "alias": "cx-1",
+      "name": "开发账号",
+      "provider": "codex"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-01T12:00:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 64
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-01T13:12:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 43
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-04T10:30:00Z"
+        }
+      }
+    ],
+    "modelUsage": [
+      {
+        "model": "示例模型 A",
+        "amount": "32",
+        "unit": "request"
+      },
+      {
+        "model": "示例模型 B",
+        "amount": "17",
+        "unit": "request"
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "cx-2",
+      "alias": "cx-2",
+      "name": "备用账号",
+      "provider": "codex"
+    },
+    "source": "mock",
+    "status": "stale_cache",
+    "observedAt": "2026-12-01T11:45:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": "refresh_timeout",
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 26
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-01T15:18:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 9
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-05T15:06:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "od-1",
+      "alias": "od-1",
+      "name": "设计工作区",
+      "provider": "opendesign"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-01T12:00:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 91
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-01T16:06:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 76
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-06T06:00:00Z"
+        }
+      },
+      {
+        "id": "1m",
+        "label": "1m",
+        "kind": "periodic",
+        "limit": {
+          "kind": "amount",
+          "unit": "credit",
+          "remaining": "26",
+          "used": "24",
+          "total": "50"
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-19T10:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "od-2",
+      "alias": "od-2",
+      "name": "备用工作区",
+      "provider": "opendesign"
+    },
+    "source": "mock",
+    "status": "rate_limited",
+    "observedAt": "2026-12-01T11:55:12Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": "2026-12-01T12:19:48Z",
+    "problem": "demo_throttled",
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 0
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-01T12:19:48Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 32
+        },
+        "reset": {
+          "kind": "unknown"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "ds-1",
+      "alias": "ds-1",
+      "name": "API 主账号",
+      "provider": "deepseek"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-01T12:00:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "balance-usd",
+        "label": "USD",
+        "kind": "balance",
+        "limit": {
+          "kind": "balance",
+          "unit": "USD",
+          "remaining": "18.42"
+        },
+        "reset": {
+          "kind": "none"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "ds-2",
+      "alias": "ds-2",
+      "name": "API 备用账号",
+      "provider": "deepseek"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-01T12:00:00Z",
+    "attemptedAt": "2026-12-01T12:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "balance-usd",
+        "label": "USD",
+        "kind": "balance",
+        "limit": {
+          "kind": "balance",
+          "unit": "USD",
+          "remaining": "3.75"
+        },
+        "reset": {
+          "kind": "none"
+        }
+      },
+      {
+        "id": "balance-cny",
+        "label": "CNY",
+        "kind": "balance",
+        "limit": {
+          "kind": "balance",
+          "unit": "CNY",
+          "remaining": "24.60"
+        },
+        "reset": {
+          "kind": "none"
+        }
+      }
+    ]
+  }
+]

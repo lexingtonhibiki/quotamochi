@@ -1,0 +1,18 @@
+[package]
+name = "aqd"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+quota-core = { path = "../../crates/quota-core" }
+quota-storage = { path = "../../crates/quota-storage" }
+quota-adapters = { path = "../../crates/quota-adapters" }
+chrono.workspace = true
+serde_json.workspace = true
+tokio = { version = "1", default-features = false, features = ["rt", "time"] }
+
+[target.'cfg(windows)'.dependencies]
+quota-win = { path = "../../crates/quota-win" }

@@ -1,0 +1,106 @@
+[
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "edge-open-code",
+      "alias": "Zero",
+      "name": "Zero and unknown",
+      "provider": "opencode-go"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 0
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-02T03:13:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 41
+        },
+        "reset": {
+          "kind": "unknown"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 2,
+    "account": {
+      "id": "edge-cached",
+      "alias": "Cache",
+      "name": "Expired observation",
+      "provider": "codex"
+    },
+    "source": "mock",
+    "status": "stale_cache",
+    "observedAt": "2026-12-02T02:18:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": "refresh_timeout",
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 22
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-02T02:53:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 71
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-07T01:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "edge-unconnected",
+      "alias": "Setup",
+      "name": "Missing observation",
+      "provider": "opendesign"
+    },
+    "source": "mock",
+    "status": "auth_expired",
+    "observedAt": null,
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": "credentials_missing",
+    "meters": []
+  }
+]

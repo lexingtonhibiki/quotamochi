@@ -1,0 +1,434 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-quota-dashboard:quota-snapshot:1",
+  "title": "QuotaSnapshot v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "revision",
+    "account",
+    "source",
+    "status",
+    "observedAt",
+    "attemptedAt",
+    "retryAt",
+    "problem",
+    "meters"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "alias",
+        "name",
+        "provider"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "alias": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 20
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96
+        },
+        "provider": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        }
+      }
+    },
+    "source": {
+      "enum": [
+        "mock",
+        "live",
+        "harness"
+      ]
+    },
+    "status": {
+      "enum": [
+        "healthy",
+        "stale_cache",
+        "rate_limited",
+        "auth_expired",
+        "adapter_error"
+      ]
+    },
+    "observedAt": {
+      "anyOf": [
+        {
+          "type": "string",
+          "format": "date-time"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "attemptedAt": {
+      "anyOf": [
+        {
+          "type": "string",
+          "format": "date-time"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "retryAt": {
+      "anyOf": [
+        {
+          "type": "string",
+          "format": "date-time"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "problem": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "meters": {
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "$ref": "#/$defs/meter"
+      }
+    },
+    "modelUsage": {
+      "type": "array",
+      "maxItems": 40,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "model",
+          "amount",
+          "unit"
+        ],
+        "properties": {
+          "model": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "amount": {
+            "$ref": "#/$defs/decimal"
+          },
+          "unit": {
+            "$ref": "#/$defs/unit"
+          }
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "healthy"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "attemptedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "retryAt": {
+            "type": "null"
+          },
+          "problem": {
+            "type": "null"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "problem": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "stale_cache"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "observedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "observedAt": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "meters": {
+            "maxItems": 0
+          },
+          "modelUsage": {
+            "maxItems": 0
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "decimal": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,14})(\\.[0-9]{1,9})?$"
+    },
+    "unit": {
+      "enum": [
+        "USD",
+        "CNY",
+        "token",
+        "request",
+        "credit"
+      ]
+    },
+    "limit": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "remainingPercent"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ratio"
+            },
+            "remainingPercent": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 100
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "unit",
+            "remaining",
+            "used",
+            "total"
+          ],
+          "properties": {
+            "kind": {
+              "const": "amount"
+            },
+            "unit": {
+              "$ref": "#/$defs/unit"
+            },
+            "remaining": {
+              "$ref": "#/$defs/decimal"
+            },
+            "used": {
+              "$ref": "#/$defs/decimal"
+            },
+            "total": {
+              "$ref": "#/$defs/decimal"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "unit",
+            "remaining"
+          ],
+          "properties": {
+            "kind": {
+              "const": "balance"
+            },
+            "unit": {
+              "$ref": "#/$defs/unit"
+            },
+            "remaining": {
+              "$ref": "#/$defs/decimal"
+            }
+          }
+        }
+      ]
+    },
+    "reset": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "at"
+          ],
+          "properties": {
+            "kind": {
+              "const": "at"
+            },
+            "at": {
+              "type": "string",
+              "format": "date-time"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "unknown",
+                "none"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "meter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "kind",
+        "limit",
+        "reset"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 24
+        },
+        "kind": {
+          "enum": [
+            "rolling",
+            "periodic",
+            "balance"
+          ]
+        },
+        "limit": {
+          "$ref": "#/$defs/limit"
+        },
+        "reset": {
+          "$ref": "#/$defs/reset"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "kind": {
+                "const": "balance"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "limit": {
+                "properties": {
+                  "kind": {
+                    "const": "balance"
+                  }
+                }
+              },
+              "reset": {
+                "properties": {
+                  "kind": {
+                    "const": "none"
+                  }
+                }
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "limit": {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "ratio",
+                      "amount"
+                    ]
+                  }
+                }
+              },
+              "reset": {
+                "properties": {
+                  "kind": {
+                    "enum": [
+                      "at",
+                      "unknown"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

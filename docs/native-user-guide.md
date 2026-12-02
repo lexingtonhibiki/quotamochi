@@ -1,0 +1,105 @@
+# QuotaMochi 使用说明
+
+纯原生 Windows 桌面产品，基于 Rust + egui + 纯 CPU GDI 光栅化 + Win32 原生托盘/窗口 API + SQLite WAL 构建，零 WebView2 依赖。
+
+## 1. 安装与启动
+
+### 方式 A：运行安装程序
+运行 `QuotaMochi-1.0.0-windows-x86_64-setup.exe`。向导提供简体中文、繁体中文和英语，首次安装可选择目录，默认是 `%LOCALAPPDATA%\Programs\QuotaMochi`。原地升级沿用现有目录并保留本机配置。桌面客户端界面为简体中文。
+
+- **QuotaMochi**：打开详细看板（`--dashboard`）
+- **QuotaMochi (悬浮窗)**：打开紧凑悬浮组件（`--widget`）
+- **QuotaMochi TUI**：可选独立命令行终端看板（`ai-quota-tui.exe`）
+- **`aqd.exe`** 随桌面程序安装，可在 PowerShell 配置账号和额度账本。
+- 可勾选「创建桌面快捷方式」与「开机自启动（`--tray` 托盘驻留）」。
+
+在 Windows「已安装的应用」中卸载时，确认页会说明将清理本应用的配置、额度缓存、应用凭据、快捷方式和启动项。用自定义配置目录时，清理当前目录里的应用文件及其凭据引用。服务商原有登录和个人文件保留。
+
+### 方式 B：便携绿色运行
+直接双击 `ai-quota-native.exe`，或通过命令行参数控制已运行的单实例：
+- `ai-quota-native.exe --tray` 仅驻留系统托盘。
+- `ai-quota-native.exe --dashboard`：切换到详细看板视图
+- `ai-quota-native.exe --widget`：切换到悬浮组件视图
+- `ai-quota-native.exe --theme`：打开可视化主题设置
+- `ai-quota-native.exe --accounts`：打开账号与数据源管理
+- `ai-quota-native.exe --connect-local --dashboard`：发现本机账号并切换到已配置来源
+- `ai-quota-native.exe --connect-antigravity --dashboard`：接入当前 Windows 用户在 Antigravity CLI 登录的账号
+- `ai-quota-native.exe --demo --dashboard`：进入独立演示场景。`--configured --dashboard` 返回已配置账号
+- `ai-quota-native.exe --theme --preview-burn`：打开主题工作室并试播额度条动效
+- `ai-quota-native.exe --import-layout <路径>`：导入组件布局并立即应用
+- `ai-quota-native.exe --disable-click-through`：命令行一键解除悬浮窗点击穿透
+- `ai-quota-native.exe --quit`：安全退出常驻进程
+
+账号、主题和额度快照默认保存在 `%LOCALAPPDATA%\AIQuotaDashboardNative\quota.db`，组件布局保存在同目录的 `native-layout.json`。设置环境变量 `AI_QUOTA_PROFILE_DIR=<绝对路径>` 可使用独立配置目录。
+
+## 2. 首次启动与双视图协同
+
+1. 首次使用默认配置时，应用会尝试发现 OpenCode Go 保存的账号和环境变量、OpenDesign 的 Vela 登录、DeepSeek 环境变量及当前用户的 Codex CLI 登录。有可用连接时自动创建相应账号并采集用量。没有可用连接时，总览提供账号设置入口。用 `AI_QUOTA_PROFILE_DIR` 选择独立目录时，可显式点击「接入本机」。
+2. 总览把每个账号、模型额度组或独立余额列为一项。5h、1w、1m 各用固定列，缺少的窗口显示短横线。OpenDesign 等按时间窗口重置的积分显示百分比，余额保留原币种或单位。Codex 备用 Credits 默认收起，可在总览勾选。紧迫阈值默认 10%，由主题工作室调节，余额保持中性色。
+3. 点击顶部 **「悬浮窗」** 打开紧凑账本，单击额度行可打开总览详情。
+   - **拖拽顶部标题区**：支持工作区边缘 12dp 自动吸附，可在「主题工作室」关闭。
+   - **拖拽右下角**：调整悬浮窗大小。窗口记住尺寸，可纵向滚动查看更多账号。
+   - **「…」设置**可逐项选择要常驻的额度、调整透明度和切换重置时间。点色块为账号选色，点「还原」可恢复主题色。同账号的模型组在悬浮窗、总览和主题预览中使用同一颜色。
+   - 点击标题栏的 **`1m −` / `1m +`** 收起或展开月额度列。悬浮窗与总览共用这个设置，重启后仍然有效。
+   - **拖拽行首六点手柄**时，其他行会让出预览位置。松手即保存，按 Esc 取消。悬浮窗、总览与 TUI 共用同一顺序。
+   - **倒计时**使用 `2h17m`、`4d22h` 或 `12m` 等简写。来源缺少重置时刻时显示「未知」。
+   - **置顶**切换悬浮窗是否总在最前。
+   - **点击穿透**开启后，窗口半透明，鼠标可操作下方的编辑器或终端。
+   - **恢复控制**：右键点击 Windows 系统托盘图标，选择 **「解除点击穿透」**（或运行 `ai-quota-native.exe --disable-click-through`、切换非悬浮视图或重启也会自动解除）。
+   - **关闭 (`×`)**：真销毁原生窗口句柄，进程退回纯托盘极低内存状态；随时从托盘重建窗口。
+
+## 3. 主题工作室与额度条
+
+应用默认使用「纸白（亮色）」。升级时会读取已保存的主题。在 **「主题工作室」** 可切换纸白、石墨和高对比预设，或用取色器与 `#RRGGBB` 调整强调色、窗口底色和面板底色。画布与面板应使用同一明暗风格，强调色与两种底色的对比度须达到 3.0:1。
+- 预览可查看账本、悬浮窗和常见连接状态。主题、密度、数值优先级、倒计时和紧迫阈值通过校验后即时保存。
+- 斜纹是同一额度窗口相邻两次有效采样间的新增消耗。斜纹长度表示新增量，单击总览行可查看采样间隔和百分点。采样超时或刷新失败时显示上次留存的数值和采样时间。
+- 5h 和 1w 额度条检测到快速消耗后会持续发光并流动。常规采样的动效持续到下一轮预计采样，快速手动采样也至少保留一段可见时间。下一次仍快会接续，速度降低或采样缺席会逐渐熄灭。消耗越快，光晕越亮，粒子越密、流动越快。可用「试播燃烧」查看示例，也可分别关闭动效和斜纹。
+- 主题的导入和导出使用 `Theme v1` JSON。组件顺序、悬浮窗和 PNG 背景使用 [布局接口](native-layout.md)，可从主题工作室导入并即时应用。
+
+## 4. 账号与连接
+
+在 **「账号与连接」** 查看连接结果。已经在电脑上登录的平台，可以先用 **「接入本机」**，也可以点 **「添加账号」** 选择平台。手动添加时，账号昵称选填，添加后可随时点「测试连接」。点「查看演示」可进入独立场景。返回总览顶部的「退出」按钮可回到自己的账号。
+
+- **OpenCode Go** 可用本机登录或粘贴 API 密钥，给不同账号起容易区分的昵称。「接入本机」也能读取 OpenCode 保存的账号及 `OpenCodeGoKeyG`，分别显示为「OpenCode Go」和「OpenCode GoG」。
+- **DeepSeek API** 可直接粘贴 API 密钥。已设置 `DEEPSEEK_API_KEY` 时也可从「接入本机」发现。余额显示官方返回的币种。
+- **Codex** 选择「使用本机登录」即可复用已登录的 CLI。已有单独的 `CODEX_HOME` 时，可在高级设置中选择「独立目录」。
+- **OpenDesign** 可以复用本机的 Vela 登录。要添加另一个账号，选择 **「添加账号 → OpenDesign → 粘贴额度授权密钥」**，粘贴已开通用量权限、以 `vela_ctrl_` 开头的密钥，再点「连接账号」。`sk-amr-` 开头的 Cloud API 密钥用于调用模型。额度授权存放在 Windows 安全存储，每个账号独立保存。 [官方额度规格](https://github.com/nexu-io/open-design/blob/main/specs/current/coding-plan-client-billing.md) · [Cloud API](https://open-design.ai/help/cloud-api/)
+- **Antigravity** 在本机 Antigravity CLI 完成 Google 登录后，选择 **「添加账号 → Antigravity → 连接 Antigravity」**。账本的 Agy-Gemini 和 Agy-Others 各有一行，两组可分别勾选和排序。读数通过官方用量命令自动刷新。 [官方安装与登录](https://antigravity.google/docs/cli) · [官方用量文档](https://antigravity.google/docs/cli/commands/usage)
+
+### 外部用量来源（Harness）
+
+如果你已经有一个脚本或服务能查询其他平台的额度，可以让仪表盘读它输出的用量。入口在添加或编辑账号的「高级设置」。本地文件读取保存好的 JSON，本地命令读取程序打印的 JSON，Web 地址读取接口返回的 JSON。常用平台直接使用上面的连接步骤。 [外部用量格式](native-adapters.md#harness)
+
+> 应用通过已有登录、环境变量或 Windows 凭据管理器读取凭据。SQLite 保存凭据引用和规范化额度快照，审计日志只保存脱敏事件。
+
+## 5. 可选独立终端版 (`ai-quota-tui.exe`)
+
+共享同一份 `quota.db` 配置与缓存：
+- `ai-quota-tui.exe --once`：非交互打印当前全部账号快照（适合脚本或 CI 校验）。
+- `ai-quota-tui.exe --demo --once`：在独立的终端演示中打印示例快照。
+- `ai-quota-tui.exe --refresh --once`：先执行一轮刷新再打印。
+- `ai-quota-tui.exe`：进入交互式 Ratatui 终端界面（`↑/↓` 选择账号、`r` 刷新、`0-5` 过滤数据源、`q` 退出）。
+
+## 6. aqd 配置命令
+
+在程序所在目录运行 `./aqd.exe --help`。CLI、桌面与 TUI 使用同一个配置档，兼容 `AI_QUOTA_PROFILE_DIR`。
+
+```powershell
+./aqd.exe source discover --json
+./aqd.exe account list --json
+./aqd.exe account add --provider antigravity --auth local --json
+./aqd.exe account add --provider opencode-go --id ocg-work --alias '工作账号' --auth env --key-env MY_OPENCODE_KEY --json
+./aqd.exe account update --id ocg-work --alias 'OCG 工作' --json
+./aqd.exe display group list --account antigravity-local --json
+./aqd.exe display order --json
+./aqd.exe display hide --item display:antigravity-local:others --in widget --json
+./aqd.exe display move --item display:codex-local:main --after display:antigravity-local:gemini --dry-run --json
+```
+
+添加或切换认证方式时，CLI 先做一次额度采集。成功后保存并通知正在运行的桌面应用。修改支持 `--dry-run` 和 `--if-revision`。自动化可先读 `display order --json`，用返回的 `revision` 提交，遇到 `DISPLAY_REVISION_CONFLICT` 时重新读取。
+
+自定义来源可用 `aqd harness add --id my-agent --name 'My Agent' --file 'C:\Tools\quota.json' --protocol quota-snapshot-v1 --json`。也可指定 `--exec` 或 `--url`。外部输出的账号 ID 应与 `--id` 一致，提供方为 `harness`。例子中的 `MY_OPENCODE_KEY` 是环境变量名称，密钥值应存放在环境或 Windows 安全存储。 [额度快照与 Harness 协议](native-adapters.md#harness)
+
+## 7. 关于与更新
+
+在总览顶部打开「关于」，点击「检查更新」即可查询 QuotaMochi 的最新正式版本。也可以更换为其他公开 GitHub 仓库名 `owner/repository` 或其 Releases 链接。默认手动检查，可勾选「启动时检查更新」。发现新版时，应用会提供发布页入口，由你决定是否下载并安装。 [QuotaMochi 最新发布](https://github.com/lexingtonhibiki/quotamochi/releases/latest)

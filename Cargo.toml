@@ -1,0 +1,27 @@
+[workspace]
+members = [
+    "crates/quota-core",
+    "crates/quota-storage",
+    "crates/quota-adapters",
+    "crates/quota-win",
+    "apps/native",
+    "apps/tui",
+    "apps/cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+license = "Apache-2.0"
+repository = "https://github.com/lexingtonhibiki/quotamochi"
+edition = "2021"
+rust-version = "1.92"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+
+[profile.release]
+strip = true
+lto = "thin"

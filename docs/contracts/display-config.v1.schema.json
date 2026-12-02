@@ -1,0 +1,95 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-quota-dashboard:display-config:1",
+  "title": "Display Config v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "revision",
+    "items"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/entry"
+      }
+    },
+    "legacyWidget": {
+      "$ref": "#/$defs/legacyWidget"
+    }
+  },
+  "$defs": {
+    "displayId": {
+      "type": "string",
+      "pattern": "^display:[a-z0-9][a-z0-9_-]{0,63}:(?:(?:balance|other):)?[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "enabled",
+        "widgetEnabled"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/displayId"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "widgetEnabled": {
+          "type": "boolean"
+        },
+        "alias": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 20,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "legacyWidget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "accounts": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+              },
+              "uniqueItems": true
+            }
+          ]
+        },
+        "showBalances": {
+          "type": "boolean"
+        }
+      }
+    }
+  }
+}

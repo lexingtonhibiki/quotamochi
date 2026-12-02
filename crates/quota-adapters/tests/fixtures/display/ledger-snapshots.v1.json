@@ -1,0 +1,309 @@
+[
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "codex-local",
+      "alias": "CX",
+      "name": "Codex",
+      "provider": "codex"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 23
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-07T01:00:00Z"
+        }
+      },
+      {
+        "id": "credits",
+        "label": "Credits",
+        "kind": "balance",
+        "limit": {
+          "kind": "balance",
+          "unit": "credit",
+          "remaining": "0"
+        },
+        "reset": {
+          "kind": "none"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "opencode-go-app",
+      "alias": "OCG",
+      "name": "OpenCode Go",
+      "provider": "opencode-go"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 100
+        },
+        "reset": {
+          "kind": "unknown"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 87
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-07T01:00:00Z"
+        }
+      },
+      {
+        "id": "1m",
+        "label": "1m",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 53
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-22T01:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "opencode-go-local",
+      "alias": "OCGG",
+      "name": "OpenCode GoG",
+      "provider": "opencode-go"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 100
+        },
+        "reset": {
+          "kind": "unknown"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 93
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-07T01:00:00Z"
+        }
+      },
+      {
+        "id": "1m",
+        "label": "1m",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 96
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-27T09:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "opendesign-local",
+      "alias": "OD",
+      "name": "OpenDesign",
+      "provider": "opendesign"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "5h",
+        "label": "5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "amount",
+          "unit": "credit",
+          "remaining": "80",
+          "used": "20",
+          "total": "100"
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-02T03:44:00Z"
+        }
+      },
+      {
+        "id": "1w",
+        "label": "1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "amount",
+          "unit": "credit",
+          "remaining": "285",
+          "used": "15",
+          "total": "300"
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-08T11:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "antigravity-local",
+      "alias": "Antigravity",
+      "name": "Antigravity",
+      "provider": "antigravity"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "gemini-5h",
+        "label": "Gemini 5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 30
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-02T05:17:00Z"
+        }
+      },
+      {
+        "id": "gemini-weekly",
+        "label": "Gemini 1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 85
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-08T06:00:00Z"
+        }
+      },
+      {
+        "id": "3p-5h",
+        "label": "Claude/GPT 5h",
+        "kind": "rolling",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 80
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-02T03:55:00Z"
+        }
+      },
+      {
+        "id": "3p-weekly",
+        "label": "Claude/GPT 1w",
+        "kind": "periodic",
+        "limit": {
+          "kind": "ratio",
+          "remainingPercent": 9
+        },
+        "reset": {
+          "kind": "at",
+          "at": "2026-12-06T05:00:00Z"
+        }
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "revision": 1,
+    "account": {
+      "id": "deepseek-api",
+      "alias": "DS",
+      "name": "DeepSeek API",
+      "provider": "deepseek"
+    },
+    "source": "mock",
+    "status": "healthy",
+    "observedAt": "2026-12-02T03:00:00Z",
+    "attemptedAt": "2026-12-02T03:00:00Z",
+    "retryAt": null,
+    "problem": null,
+    "meters": [
+      {
+        "id": "balance-usd",
+        "label": "USD",
+        "kind": "balance",
+        "limit": {
+          "kind": "balance",
+          "unit": "USD",
+          "remaining": "18.42"
+        },
+        "reset": {
+          "kind": "none"
+        }
+      }
+    ]
+  }
+]

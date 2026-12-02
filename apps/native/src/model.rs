@@ -1,0 +1,736 @@
+use std::{collections::HashMap, time::Instant};
+
+use chrono::Utc;
+pub use quota_adapters::local::{antigravity_account, discover_local_accounts};
+use quota_adapters::{antigravity, credentials};
+use quota_core::{
+    config::{AccountConfig, CredentialRef, HarnessConfig, WindowPrefs},
+    display::{DisplayCatalog, DisplayConfig},
+    format::provider_meta,
+    valid_id, Account, Batch, Density, QuotaSnapshot, Theme, ValueMode,
+};
+use quota_storage::AuditEvent;
+
+use crate::{appearance::Appearance, ui::burn::AccountHeat, updates::Updates};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoticeKind {
+    Success,
+    Info,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AccountFilter {
+    #[default]
+    All,
+    Low,
+    Attention,
+    Healthy,
+}
+
+#[derive(Clone, Debug)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThemeDraft {
+    pub accent_hex: String,
+    pub background_hex: String,
+    pub surface_hex: String,
+    pub density: Density,
+    pub value_mode: ValueMode,
+    pub show_countdown: bool,
+    pub low_threshold: u8,
+    pub snap_enabled: bool,
+    pub pinned_default: bool,
+}
+
+impl ThemeDraft {
+    pub fn from_state(theme: &Theme, prefs: &WindowPrefs) -> Self {
+        Self {
+            accent_hex: theme.accent.clone(),
+            background_hex: theme.background.clone(),
+            surface_hex: theme.surface.clone(),
+            density: theme.density,
+            value_mode: theme.value_mode,
+            show_countdown: theme.show_countdown,
+            low_threshold: theme.low_threshold,
+            snap_enabled: prefs.snap_enabled,
+            pinned_default: prefs.pinned,
+        }
+    }
+
+    pub fn to_theme(&self) -> Theme {
+        Theme {
+            version: 1,
+            accent: self.accent_hex.trim().to_owned(),
+            background: self.background_hex.trim().to_owned(),
+            surface: self.surface_hex.trim().to_owned(),
+            density: self.density,
+            value_mode: self.value_mode,
+            show_countdown: self.show_countdown,
+            low_threshold: self.low_threshold,
+        }
+    }
+
+    pub fn validated_theme(&self) -> Result<Theme, String> {
+        let theme = self.to_theme();
+        theme.validate()?;
+        Ok(theme)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialKind {
+    WindowsCredential,
+    Environment,
+    ProfilePath,
+    LocalCodex,
+    LocalOpenCodeGo,
+    LocalOpenDesign,
+    None,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HarnessKind {
+    None,
+    Cli,
+    Http,
+    File,
+}
+
+#[derive(Clone, Debug)]
+pub struct AccountForm {
+    pub open: bool,
+    pub editing_id: Option<String>,
+    pub id: String,
+    pub alias: String,
+    pub name: String,
+    pub provider: String,
+    pub enabled: bool,
+    pub poll_seconds: String,
+    pub ttl_seconds: String,
+    pub base_url: String,
+    pub cred_kind: CredentialKind,
+    pub cred_env_var: String,
+    pub cred_profile_path: String,
+    /// Write-only secret buffer; cleared after write and never populated from storage.
+    pub cred_secret_input: String,
+    pub harness_kind: HarnessKind,
+    pub harness_executable: String,
+    pub harness_args: String,
+    pub harness_url: String,
+    pub harness_auth_env: String,
+    pub harness_file: String,
+}
+
+impl Default for AccountForm {
+    fn default() -> Self {
+        Self::new_for_provider("opencode-go")
+    }
+}
+
+impl AccountForm {
+    pub fn new_for_provider(provider: &str) -> Self {
+        let (cred_kind, poll_seconds) = match provider {
+            "codex" => (CredentialKind::LocalCodex, "600"),
+            "opencode-go" => (CredentialKind::LocalOpenCodeGo, "300"),
+            "opendesign" => (CredentialKind::LocalOpenDesign, "300"),
+            antigravity::PROVIDER => (CredentialKind::None, "300"),
+            _ => (CredentialKind::WindowsCredential, "300"),
+        };
+        Self {
+            open: false,
+            editing_id: None,
+            id: String::new(),
+            alias: String::new(),
+            name: String::new(),
+            provider: provider.into(),
+            enabled: true,
+            poll_seconds: poll_seconds.into(),
+            ttl_seconds: "1200".into(),
+            base_url: String::new(),
+            cred_kind,
+            cred_env_var: String::new(),
+            cred_profile_path: String::new(),
+            cred_secret_input: String::new(),
+            harness_kind: HarnessKind::None,
+            harness_executable: String::new(),
+            harness_args: String::new(),
+            harness_url: String::new(),
+            harness_auth_env: String::new(),
+            harness_file: String::new(),
+        }
+    }
+
+    pub fn for_add(provider: &str, existing: &[AccountConfig]) -> Self {
+        let mut form = Self::new_for_provider(provider);
+        let local_already_connected = existing.iter().any(|config| {
+            config.account.provider == provider
+                && config.harness.is_none()
+                && matches!(
+                    config.credential,
+                    CredentialRef::LocalOpenCodeGo | CredentialRef::LocalOpenDesign
+                )
+        });
+        if local_already_connected {
+            form.cred_kind = CredentialKind::WindowsCredential;
+        }
+        form.open = true;
+        form
+    }
+
+    pub fn supports_base_url(&self) -> bool {
+        self.provider != "opendesign"
+            && self.provider != antigravity::PROVIDER
+            && self.cred_kind != CredentialKind::LocalOpenCodeGo
+    }
+
+    pub fn from_config(config: &AccountConfig) -> Self {
+        let (cred_kind, cred_env_var, cred_profile_path) = match &config.credential {
+            CredentialRef::WindowsCredential { .. } => (
+                CredentialKind::WindowsCredential,
+                String::new(),
+                String::new(),
+            ),
+            CredentialRef::Environment { var_name } => {
+                (CredentialKind::Environment, var_name.clone(), String::new())
+            }
+            CredentialRef::ProfilePath { path } => (
+                CredentialKind::ProfilePath,
+                String::new(),
+                path.to_string_lossy().into_owned(),
+            ),
+            CredentialRef::LocalCodex => (CredentialKind::LocalCodex, String::new(), String::new()),
+            CredentialRef::LocalOpenCodeGo => (
+                CredentialKind::LocalOpenCodeGo,
+                String::new(),
+                String::new(),
+            ),
+            CredentialRef::LocalOpenDesign => (
+                CredentialKind::LocalOpenDesign,
+                String::new(),
+                String::new(),
+            ),
+            CredentialRef::None => (CredentialKind::None, String::new(), String::new()),
+        };
+        let (
+            harness_kind,
+            harness_executable,
+            harness_args,
+            harness_url,
+            harness_auth_env,
+            harness_file,
+        ) = match &config.harness {
+            None => (
+                HarnessKind::None,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            Some(HarnessConfig::Cli { executable, args }) => (
+                HarnessKind::Cli,
+                executable.to_string_lossy().into_owned(),
+                args.join(" "),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            Some(HarnessConfig::Http {
+                url,
+                auth_header_env,
+            }) => (
+                HarnessKind::Http,
+                String::new(),
+                String::new(),
+                url.clone(),
+                auth_header_env.clone().unwrap_or_default(),
+                String::new(),
+            ),
+            Some(HarnessConfig::File { path }) => (
+                HarnessKind::File,
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                path.to_string_lossy().into_owned(),
+            ),
+        };
+        Self {
+            open: true,
+            editing_id: Some(config.account.id.clone()),
+            id: config.account.id.clone(),
+            alias: config.account.alias.clone(),
+            name: config.account.name.clone(),
+            provider: config.account.provider.clone(),
+            enabled: config.enabled,
+            poll_seconds: config.poll_seconds.to_string(),
+            ttl_seconds: config.ttl_seconds.to_string(),
+            base_url: config.base_url.clone().unwrap_or_default(),
+            cred_kind,
+            cred_env_var,
+            cred_profile_path,
+            cred_secret_input: String::new(),
+            harness_kind,
+            harness_executable,
+            harness_args,
+            harness_url,
+            harness_auth_env,
+            harness_file,
+        }
+    }
+
+    pub fn build_config(
+        &self,
+        existing: &[AccountConfig],
+    ) -> Result<(AccountConfig, Option<String>), String> {
+        let provider = self.provider.trim().to_owned();
+        if self.editing_id.as_deref() != Some(antigravity::LOCAL_ACCOUNT_ID)
+            && self.id.trim() == antigravity::LOCAL_ACCOUNT_ID
+        {
+            return Err("此标识已保留给 Antigravity。请留空自动生成账号 ID。".into());
+        }
+        let id = if self.id.trim().is_empty() {
+            available_name(
+                &provider,
+                |candidate| existing.iter().any(|c| c.account.id == candidate),
+                "-",
+            )
+        } else {
+            self.id.trim().to_owned()
+        };
+        let alias = if self.alias.trim().is_empty() {
+            available_name(
+                &provider_meta(&provider).name,
+                |candidate| existing.iter().any(|c| c.account.alias == candidate),
+                " ",
+            )
+        } else {
+            self.alias.trim().to_owned()
+        };
+        let name = if self.name.trim().is_empty() {
+            alias.clone()
+        } else {
+            self.name.trim().to_owned()
+        };
+        let account = Account {
+            id: id.clone(),
+            alias,
+            name,
+            provider: provider.clone(),
+        };
+        account.validate().map_err(|_| {
+            "账号 ID/数据源需为小写字母数字及 _/-，别称 1~20 字、名称 1~96 字。".to_owned()
+        })?;
+        if !valid_id(&id) {
+            return Err("账号 ID 格式无效。".into());
+        }
+        let poll_seconds: u64 = self
+            .poll_seconds
+            .trim()
+            .parse()
+            .map_err(|_| "轮询周期需为非负整数秒。".to_owned())?;
+        let ttl_seconds: u64 = self
+            .ttl_seconds
+            .trim()
+            .parse()
+            .map_err(|_| "缓存有效期 TTL 需为正整数秒。".to_owned())?;
+        if ttl_seconds == 0 {
+            return Err("缓存有效期 TTL 需大于 0 秒。".into());
+        }
+        let base = self.base_url.trim();
+        let base_url = (self.supports_base_url() && !base.is_empty()).then(|| base.to_owned());
+        if let Some(url) = &base_url {
+            if !url.starts_with("https://")
+                && !url.starts_with("http://127.0.0.1")
+                && !url.starts_with("http://localhost")
+            {
+                return Err("Base URL 必须使用 https:// 或本机 loopback 地址。".into());
+            }
+        }
+        let old = existing
+            .iter()
+            .find(|c| Some(c.account.id.as_str()) == self.editing_id.as_deref());
+        let secret = (self.cred_kind == CredentialKind::WindowsCredential
+            && !self.cred_secret_input.trim().is_empty())
+        .then(|| self.cred_secret_input.trim().to_owned());
+        let credential = match self.cred_kind {
+            CredentialKind::None => CredentialRef::None,
+            CredentialKind::LocalCodex if provider == "codex" => CredentialRef::LocalCodex,
+            CredentialKind::LocalOpenCodeGo if provider == "opencode-go" => {
+                CredentialRef::LocalOpenCodeGo
+            }
+            CredentialKind::LocalOpenDesign if provider == "opendesign" => {
+                CredentialRef::LocalOpenDesign
+            }
+            CredentialKind::LocalCodex
+            | CredentialKind::LocalOpenCodeGo
+            | CredentialKind::LocalOpenDesign => {
+                return Err("本机登录必须与提供方匹配。".into());
+            }
+            CredentialKind::WindowsCredential => {
+                if self.harness_kind == HarnessKind::None
+                    && provider == "opendesign"
+                    && secret
+                        .as_deref()
+                        .is_some_and(|key| !quota_adapters::opendesign::is_control_key(key))
+                {
+                    return Err("请粘贴以 vela_ctrl_ 开头的额度授权密钥。OpenDesign 的 Cloud API 密钥用于调用模型。".into());
+                }
+                if let Some(old) =
+                    old.filter(|c| matches!(c.credential, CredentialRef::WindowsCredential { .. }))
+                {
+                    old.credential.clone()
+                } else {
+                    if secret.is_none() && self.harness_kind == HarnessKind::None {
+                        return Err("请先粘贴密钥，再连接账号。".into());
+                    }
+                    CredentialRef::WindowsCredential {
+                        target: credentials::credential_target(&provider, &id)
+                            .map_err(|_| "无法生成 Windows 凭据目标名。".to_owned())?,
+                    }
+                }
+            }
+            CredentialKind::Environment => {
+                let var = self.cred_env_var.trim();
+                if var.is_empty() {
+                    return Err("请填写环境变量名（例如 DEEPSEEK_API_KEY）。".into());
+                }
+                CredentialRef::Environment {
+                    var_name: var.to_owned(),
+                }
+            }
+            CredentialKind::ProfilePath => {
+                let path = self.cred_profile_path.trim();
+                if path.is_empty() {
+                    return Err("请填写 Codex Profile 目录的绝对路径。".into());
+                }
+                CredentialRef::ProfilePath {
+                    path: std::path::PathBuf::from(path),
+                }
+            }
+        };
+        let harness = match self.harness_kind {
+            HarnessKind::None => None,
+            HarnessKind::Cli => {
+                let exe = self.harness_executable.trim();
+                if exe.is_empty() {
+                    return Err("请填写本地命令的可执行文件绝对路径。".into());
+                }
+                let args = self
+                    .harness_args
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect();
+                Some(HarnessConfig::Cli {
+                    executable: std::path::PathBuf::from(exe),
+                    args,
+                })
+            }
+            HarnessKind::Http => {
+                let url = self.harness_url.trim();
+                if url.is_empty() {
+                    return Err("请填写提供用量 JSON 的 Web 地址。".into());
+                }
+                let auth_header_env = (!self.harness_auth_env.trim().is_empty())
+                    .then(|| self.harness_auth_env.trim().to_owned());
+                Some(HarnessConfig::Http {
+                    url: url.to_owned(),
+                    auth_header_env,
+                })
+            }
+            HarnessKind::File => {
+                let path = self.harness_file.trim();
+                if path.is_empty() {
+                    return Err("请填写用量 JSON 文件的绝对路径。".into());
+                }
+                Some(HarnessConfig::File {
+                    path: std::path::PathBuf::from(path),
+                })
+            }
+        };
+        Ok((
+            AccountConfig {
+                account,
+                enabled: self.enabled,
+                credential,
+                harness,
+                base_url,
+                poll_seconds,
+                ttl_seconds,
+            },
+            secret,
+        ))
+    }
+}
+
+fn available_name(base: &str, used: impl Fn(&str) -> bool, separator: &str) -> String {
+    if !used(base) {
+        return base.to_owned();
+    }
+    (2..)
+        .map(|index| format!("{base}{separator}{index}"))
+        .find(|candidate| !used(candidate))
+        .expect("finite set of configured accounts")
+}
+
+pub struct Model {
+    pub demo_open: bool,
+    pub mock_batch: Batch,
+    pub configured_configs: Vec<AccountConfig>,
+    pub configured_snapshots: HashMap<String, QuotaSnapshot>,
+    pub display_config: DisplayConfig,
+    pub demo_display: DisplayConfig,
+    pub display_notice: Option<String>,
+    pub previous_snapshots: HashMap<String, QuotaSnapshot>,
+    pub heat: HashMap<String, AccountHeat>,
+    pub preview_burn: Option<Instant>,
+    pub appearance: Appearance,
+    pub updates: Updates,
+    pub background: Option<egui::ColorImage>,
+    pub background_revision: u64,
+    pub layout_notice: Option<Notice>,
+    pub audit_events: Vec<AuditEvent>,
+    pub theme: Theme,
+    pub theme_draft: ThemeDraft,
+    pub prefs: WindowPrefs,
+    pub pinned: bool,
+    pub click_through: bool,
+    pub selected: Option<String>,
+    pub provider_filter: Option<String>,
+    pub account_selection: Option<String>,
+    pub account_selection_expanded: bool,
+    pub account_filter: AccountFilter,
+    pub show_used: bool,
+    pub theme_notice: Option<Notice>,
+    pub account_notice: Option<Notice>,
+    pub account_form: AccountForm,
+}
+
+pub fn update_legacy_gog_label(configs: &mut [AccountConfig]) -> bool {
+    if let Some(config) = configs.iter_mut().find(|config| {
+        config.account.id == "opencode-go-local"
+            && config.account.provider == "opencode-go"
+            && config.account.alias == "本机 OpenCode Go"
+            && config.account.name == config.account.alias
+            && config.harness.is_none()
+            && config.base_url.is_none()
+            && matches!(&config.credential, CredentialRef::Environment { var_name } if var_name.eq_ignore_ascii_case("OpenCodeGoKeyG"))
+    }) {
+        config.account.alias = "OpenCode GoG".into();
+        config.account.name = config.account.alias.clone();
+        true
+    } else {
+        false
+    }
+}
+
+impl Model {
+    pub fn from_persisted(
+        theme: Theme,
+        prefs: WindowPrefs,
+        configured_configs: Vec<AccountConfig>,
+        snapshots: Vec<QuotaSnapshot>,
+        audit_events: Vec<AuditEvent>,
+    ) -> Self {
+        let now = Utc::now();
+        let configured_snapshots = snapshots
+            .into_iter()
+            .map(|snap| (snap.account.id.clone(), snap))
+            .collect();
+        let theme_draft = ThemeDraft::from_state(&theme, &prefs);
+        let pinned = prefs.pinned;
+        let mock_batch = Batch::demo_at(now);
+        let mut demo_display = DisplayConfig::default();
+        demo_display.reconcile(&quota_adapters::display::catalog(
+            &mock_batch.accounts,
+            &demo_display,
+        ));
+        Self {
+            demo_open: false,
+            mock_batch,
+            configured_configs,
+            configured_snapshots,
+            display_config: DisplayConfig::default(),
+            demo_display,
+            display_notice: None,
+            previous_snapshots: HashMap::new(),
+            heat: HashMap::new(),
+            preview_burn: None,
+            appearance: Appearance::default(),
+            updates: Updates::default(),
+            background: None,
+            background_revision: 0,
+            layout_notice: None,
+            audit_events,
+            theme,
+            theme_draft,
+            prefs,
+            pinned,
+            click_through: false,
+            selected: None,
+            provider_filter: None,
+            account_selection: None,
+            account_selection_expanded: false,
+            account_filter: AccountFilter::All,
+            show_used: false,
+            theme_notice: None,
+            account_notice: None,
+            account_form: AccountForm::default(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn for_test() -> Self {
+        let mut model = Self::from_persisted(
+            crate::ui::default_theme(),
+            WindowPrefs::default(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        model.demo_open = true;
+        model
+    }
+
+    pub fn is_demo(&self) -> bool {
+        self.demo_open
+    }
+
+    pub fn visible_accounts(&self) -> Vec<QuotaSnapshot> {
+        if self.is_demo() {
+            self.mock_batch.accounts.clone()
+        } else {
+            self.configured_accounts()
+        }
+    }
+
+    pub fn active_display_config(&self) -> &DisplayConfig {
+        if self.is_demo() {
+            &self.demo_display
+        } else {
+            &self.display_config
+        }
+    }
+
+    pub fn display_catalog(&self, snapshots: &[QuotaSnapshot]) -> DisplayCatalog {
+        quota_adapters::display::catalog(snapshots, self.active_display_config())
+    }
+
+    pub fn recent_snapshots(&self) -> Option<&HashMap<String, QuotaSnapshot>> {
+        ((self.appearance.recent_usage || self.appearance.burn_effect) && !self.is_demo())
+            .then_some(&self.previous_snapshots)
+    }
+
+    pub fn visible_heat(&self) -> Option<&HashMap<String, AccountHeat>> {
+        (self.appearance.burn_effect && !self.is_demo()).then_some(&self.heat)
+    }
+
+    pub fn configured_accounts(&self) -> Vec<QuotaSnapshot> {
+        let now = Utc::now();
+        self.configured_configs
+            .iter()
+            .map(|config| {
+                config.display_snapshot(self.configured_snapshots.get(&config.account.id), now)
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quota_adapters::local::local_account;
+    use quota_core::Source;
+
+    use super::*;
+
+    #[test]
+    fn additional_opendesign_accounts_use_separate_keys_and_generated_ids() {
+        let existing = [local_account(
+            "opendesign",
+            "opendesign",
+            "OpenDesign",
+            300,
+            CredentialRef::LocalOpenDesign,
+        )];
+        let mut form = AccountForm::for_add("opendesign", &existing);
+        assert_eq!(form.cred_kind, CredentialKind::WindowsCredential);
+        form.cred_secret_input = "sk-amr-fixture".into();
+        let error = form.build_config(&existing).unwrap_err();
+        assert!(error.contains("vela_ctrl_"));
+        assert!(!error.contains("sk-amr-fixture"));
+
+        form.cred_secret_input = "vela_ctrl_fixture".into();
+        let (config, secret) = form.build_config(&existing).unwrap();
+        assert_eq!(config.account.id, "opendesign-2");
+        assert_eq!(config.account.alias, "OpenDesign 2");
+        assert!(matches!(
+            config.credential,
+            CredentialRef::WindowsCredential { .. }
+        ));
+        assert_eq!(secret.as_deref(), Some("vela_ctrl_fixture"));
+    }
+
+    #[test]
+    fn renames_only_the_original_gog_label_and_keeps_its_account_id() {
+        let mut configs = [local_account(
+            "opencode-go",
+            "opencode-go-local",
+            "本机 OpenCode Go",
+            300,
+            CredentialRef::Environment {
+                var_name: "OpenCodeGoKeyG".into(),
+            },
+        )];
+        assert!(update_legacy_gog_label(&mut configs));
+        assert_eq!(configs[0].account.id, "opencode-go-local");
+        assert_eq!(configs[0].account.alias, "OpenCode GoG");
+
+        configs[0].account.alias = "我自己的账号名称".into();
+        assert!(!update_legacy_gog_label(&mut configs));
+        assert_eq!(configs[0].account.alias, "我自己的账号名称");
+    }
+
+    #[test]
+    fn data_modes_never_disguise_mock_as_live() {
+        let mut model = Model::for_test();
+        let mock_list = model.visible_accounts();
+        assert_eq!(mock_list.len(), 8);
+        assert!(mock_list.iter().all(|s| matches!(s.source, Source::Mock)));
+        assert!(model.is_demo());
+
+        model.demo_open = false;
+        assert!(model.visible_accounts().is_empty());
+        assert!(!model.is_demo());
+
+        model.configured_configs.push(AccountConfig {
+            account: Account {
+                id: "od-real".into(),
+                alias: "OD-Real".into(),
+                name: "OpenDesign Real".into(),
+                provider: "opendesign".into(),
+            },
+            enabled: true,
+            credential: CredentialRef::None,
+            harness: None,
+            base_url: None,
+            poll_seconds: 300,
+            ttl_seconds: 1200,
+        });
+        let configured = model.visible_accounts();
+        assert_eq!(configured.len(), 1);
+        assert!(matches!(configured[0].source, Source::Live));
+        assert_eq!(configured[0].problem.as_deref(), Some("credential_missing"));
+        assert!(!model.is_demo());
+
+        model.prefs.data_mode = quota_core::config::DataMode::Mixed;
+        let legacy = model.visible_accounts();
+        assert_eq!(legacy.len(), 1);
+        assert_eq!(legacy[0].source, Source::Live);
+    }
+}

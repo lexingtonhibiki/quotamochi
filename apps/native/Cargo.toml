@@ -1,0 +1,22 @@
+[package]
+name = "ai-quota-native"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+quota-core = { path = "../../crates/quota-core" }
+quota-storage = { path = "../../crates/quota-storage" }
+quota-adapters = { path = "../../crates/quota-adapters" }
+quota-win = { path = "../../crates/quota-win" }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+raw-window-handle = "0.6"
+egui = { version = "0.31", default-features = false }
+egui-winit = { version = "0.31", default-features = false }
+tokio = { version = "1", default-features = false, features = ["rt", "time", "sync"] }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png = "0.18"

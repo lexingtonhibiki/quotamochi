@@ -1,0 +1,186 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:ai-quota-dashboard:display-catalog:1",
+  "title": "Display Catalog v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "items"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/item"
+      }
+    }
+  },
+  "$defs": {
+    "displayId": {
+      "type": "string",
+      "pattern": "^display:[a-z0-9][a-z0-9_-]{0,63}:(?:(?:balance|other):)?[a-z0-9][a-z0-9_-]{0,63}$"
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "label",
+        "defaultEnabled",
+        "metric"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/displayId"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+        },
+        "shortLabel": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 20,
+              "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "defaultEnabled": {
+          "type": "boolean"
+        },
+        "metric": {
+          "$ref": "#/$defs/metric"
+        }
+      }
+    },
+    "metric": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "group"
+          ],
+          "properties": {
+            "kind": {
+              "const": "group"
+            },
+            "group": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "windows"
+              ],
+              "properties": {
+                "windows": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [],
+                  "properties": {
+                    "5h": {
+                      "$ref": "#/$defs/window"
+                    },
+                    "1w": {
+                      "$ref": "#/$defs/window"
+                    },
+                    "1m": {
+                      "$ref": "#/$defs/window"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "meterId"
+          ],
+          "properties": {
+            "kind": {
+              "enum": [
+                "balance",
+                "other"
+              ]
+            },
+            "meterId": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+            }
+          }
+        }
+      ]
+    },
+    "window": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "meterId"
+      ],
+      "properties": {
+        "meterId": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "periodSemantics": {
+          "anyOf": [
+            {
+              "enum": [
+                "rolling_duration",
+                "fixed_duration",
+                "calendar"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "durationSeconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "if": {
+        "required": [
+          "periodSemantics"
+        ],
+        "properties": {
+          "periodSemantics": {
+            "const": "calendar"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "durationSeconds": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  }
+}
