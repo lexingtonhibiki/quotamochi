@@ -1,4 +1,4 @@
-use egui::{Context, Id, Modal, RichText, TextEdit};
+use egui::{Context, Id, Modal, RichText};
 
 use crate::updates::{Status, Updates, VERSION};
 
@@ -15,7 +15,7 @@ pub(super) fn open(ctx: &Context) {
     ctx.data_mut(|data| data.insert_temp(Id::new(ID), true));
 }
 
-pub(super) fn draw(ctx: &Context, updates: &mut Updates, p: Palette, actions: &mut Vec<Action>) {
+pub(super) fn draw(ctx: &Context, updates: &Updates, p: Palette, actions: &mut Vec<Action>) {
     if !is_open(ctx) {
         return;
     }
@@ -24,18 +24,20 @@ pub(super) fn draw(ctx: &Context, updates: &mut Updates, p: Palette, actions: &m
         ui.heading("关于 QuotaMochi");
         ui.label(RichText::new(format!("当前版本 v{VERSION}")).color(p.secondary));
         ui.add_space(10.0);
-        ui.label("GitHub 发布仓库");
+        ui.label("如果 QuotaMochi 对你有帮助，欢迎点个 Star，让更多人看到。谢谢！");
+        if ui.button("★  在 GitHub 点 Star").clicked() {
+            actions.push(Action::OpenProject);
+        }
+        ui.add_space(8.0);
         let checking = matches!(updates.status, Status::Checking);
         let mut closed = false;
-        ui.add_enabled_ui(!checking, |ui| {
-            ui.add(
-                TextEdit::singleline(&mut updates.draft.repository)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(256)
-                    .hint_text("owner/repository 或 Releases 链接"),
-            );
-            ui.checkbox(&mut updates.draft.check_on_startup, "启动时检查更新");
-        });
+        let mut check_on_startup = updates.settings.check_on_startup;
+        if ui
+            .checkbox(&mut check_on_startup, "启动时检查更新")
+            .changed()
+        {
+            actions.push(Action::SetUpdateOnStartup(check_on_startup));
+        }
         ui.add_space(4.0);
         match &updates.status {
             Status::Idle => {}
@@ -65,16 +67,7 @@ pub(super) fn draw(ctx: &Context, updates: &mut Updates, p: Palette, actions: &m
                 .add_enabled(!checking, egui::Button::new("检查更新"))
                 .clicked()
             {
-                actions.push(Action::SaveReleaseSettings { check: true });
-            }
-            if ui
-                .add_enabled(
-                    !checking && updates.draft != updates.settings,
-                    egui::Button::new("保存"),
-                )
-                .clicked()
-            {
-                actions.push(Action::SaveReleaseSettings { check: false });
+                actions.push(Action::CheckRelease);
             }
             if ui.button("关闭").clicked() {
                 closed = true;

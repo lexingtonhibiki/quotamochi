@@ -1,4 +1,8 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use quota_core::Theme;
 use quota_win::{fonts, ipc::View, snap, window as win32};
@@ -17,6 +21,55 @@ pub struct Renderer {
     pub input: egui_winit::State,
     egui: egui::Context,
     styled_theme: Option<Theme>,
+    dock: Option<snap::WidgetDock>,
+    dock_motion: Option<DockMotion>,
+}
+
+pub(crate) const DOCK_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const DOCK_DURATION: Duration = Duration::from_millis(240);
+
+struct DockMotion {
+    start: Instant,
+    next_frame: Instant,
+    from: snap::RectPx,
+    to: snap::RectPx,
+    opening: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DockFrame {
+    pub edge: snap::Edge,
+    pub progress: f32,
+    pub openness: f32,
+    pub opening: bool,
+}
+
+impl DockMotion {
+    fn new(from: snap::RectPx, to: snap::RectPx, opening: bool) -> Self {
+        let now = Instant::now();
+        Self {
+            start: now,
+            next_frame: now,
+            from,
+            to,
+            opening,
+        }
+    }
+
+    fn geometry(&self, progress: f32) -> snap::RectPx {
+        let timing = if self.opening {
+            1.0 - (1.0 - progress).powi(3)
+        } else {
+            progress * progress * (3.0 - 2.0 * progress)
+        };
+        let blend = |from: i32, to: i32| from + ((to - from) as f32 * timing).round() as i32;
+        snap::RectPx {
+            left: blend(self.from.left, self.to.left),
+            top: blend(self.from.top, self.to.top),
+            right: blend(self.from.right, self.to.right),
+            bottom: blend(self.from.bottom, self.to.bottom),
+        }
+    }
 }
 
 impl Renderer {
@@ -48,12 +101,14 @@ impl Renderer {
             window.theme(),
             None,
         );
-        let renderer = Self {
+        let mut renderer = Self {
             painter: SoftwarePainter::default(),
             window,
             input,
             egui,
             styled_theme: None,
+            dock: None,
+            dock_motion: None,
         };
         renderer.configure(
             view,
@@ -78,7 +133,10 @@ impl Renderer {
     }
 
     pub fn window_origin(&self) -> Option<(i32, i32)> {
-        win32::get_window_origin(self.hwnd())
+        match &self.dock {
+            Some(dock) => Some((dock.expanded.left, dock.expanded.top)),
+            None => win32::get_window_origin(self.hwnd()),
+        }
     }
 
     pub fn set_pin(&self, pinned: bool) {
@@ -94,8 +152,113 @@ impl Renderer {
         );
     }
 
-    pub fn snap_to_work_area(&self, threshold_dp: f32) -> bool {
-        snap::snap_window_to_work_area(self.hwnd(), threshold_dp)
+    pub fn docked_edge(&self) -> Option<snap::Edge> {
+        self.dock.as_ref().map(|dock| dock.edge)
+    }
+
+    pub fn settle_widget_drag(&mut self, collapse: bool) {
+        const THRESHOLD_DP: f32 = 12.0;
+        let dock = collapse
+            .then(|| snap::widget_dock(self.hwnd(), THRESHOLD_DP))
+            .flatten();
+        if let Some((dock, from)) = dock.zip(snap::widget_rect(self.hwnd())) {
+            self.window.set_min_inner_size(None::<LogicalSize<u32>>);
+            self.window.set_resizable(false);
+            self.dock_motion = Some(DockMotion::new(from, dock.tab, false));
+            self.dock = Some(dock);
+            self.window.request_redraw();
+            return;
+        }
+        snap::snap_window_to_work_area(self.hwnd(), THRESHOLD_DP);
+    }
+
+    pub fn expand_widget(&mut self, widget: &WidgetOptions, animate: bool) -> bool {
+        let Some(dock) = &self.dock else {
+            return true;
+        };
+        let size = LogicalSize::new(widget.width, widget.height)
+            .to_physical::<i32>(self.window.scale_factor());
+        let Some(target) = snap::widget_expanded_rect(self.hwnd(), dock, size.width, size.height)
+        else {
+            return false;
+        };
+        if animate {
+            if !self
+                .dock_motion
+                .as_ref()
+                .is_some_and(|motion| motion.opening)
+            {
+                let from = snap::widget_rect(self.hwnd()).unwrap_or(dock.tab);
+                self.dock_motion = Some(DockMotion::new(from, target, true));
+            }
+        } else if snap::set_widget_rect(self.hwnd(), target) {
+            self.finish_expansion();
+        } else {
+            return false;
+        }
+        self.window.request_redraw();
+        true
+    }
+
+    fn finish_expansion(&mut self) {
+        self.dock_motion = None;
+        self.dock = None;
+        self.window.set_resizable(true);
+        self.window
+            .set_min_inner_size(Some(LogicalSize::new(WIDGET_MIN.0, WIDGET_MIN.1)));
+    }
+
+    pub fn dock_animating(&self) -> bool {
+        self.dock_motion.is_some()
+    }
+
+    pub fn advance_dock_motion(&mut self, now: Instant) -> Option<DockFrame> {
+        let hwnd = self.hwnd();
+        let dock = self.dock.as_ref()?;
+        let motion = self.dock_motion.as_mut()?;
+        let progress = (now.saturating_duration_since(motion.start).as_secs_f32()
+            / DOCK_DURATION.as_secs_f32())
+        .min(1.0);
+        let rect = motion.geometry(progress);
+        if now >= motion.next_frame || progress == 1.0 {
+            motion.next_frame = now + DOCK_FRAME_INTERVAL;
+            if !snap::set_widget_rect(hwnd, rect) {
+                if motion.opening {
+                    let _ = snap::set_widget_rect(hwnd, dock.tab);
+                    self.dock_motion = None;
+                } else {
+                    let _ = snap::set_widget_rect(hwnd, dock.expanded);
+                    self.finish_expansion();
+                }
+                return None;
+            }
+        }
+        if progress == 1.0 {
+            if motion.opening {
+                self.finish_expansion();
+            } else {
+                self.dock_motion = None;
+            }
+            return None;
+        }
+        let (current, tab, full) = match dock.edge {
+            snap::Edge::Left | snap::Edge::Right => (
+                rect.right - rect.left,
+                dock.tab.right - dock.tab.left,
+                dock.expanded.right - dock.expanded.left,
+            ),
+            snap::Edge::Top | snap::Edge::Bottom => (
+                rect.bottom - rect.top,
+                dock.tab.bottom - dock.tab.top,
+                dock.expanded.bottom - dock.expanded.top,
+            ),
+        };
+        Some(DockFrame {
+            edge: dock.edge,
+            progress,
+            openness: ((current - tab) as f32 / (full - tab).max(1) as f32).clamp(0.0, 1.0),
+            opening: motion.opening,
+        })
     }
 
     pub fn wants_keyboard_input(&self) -> bool {
@@ -103,7 +266,7 @@ impl Renderer {
     }
 
     pub fn configure(
-        &self,
+        &mut self,
         view: View,
         pinned: bool,
         widget_pos: Option<(i32, i32)>,
@@ -117,6 +280,10 @@ impl Renderer {
         }
         if change_shape {
             self.window.set_visible(false);
+            self.dock_motion = None;
+            if self.dock.take().is_some() {
+                self.window.set_resizable(true);
+            }
             self.window.set_maximized(false);
         }
         let (min, max) = if widget {
@@ -287,6 +454,103 @@ mod tests {
     use super::*;
     use crate::app::Model;
     use quota_core::display::{DisplayEdit, Placement};
+
+    #[test]
+    fn dock_motion_preserves_the_dropped_location_and_reopens_to_exact_bounds() {
+        let open = snap::RectPx {
+            left: 1000,
+            top: 315,
+            right: 1428,
+            bottom: 510,
+        };
+        let right = snap::RectPx {
+            left: 1410,
+            top: 386,
+            right: 1428,
+            bottom: 438,
+        };
+        let top = snap::RectPx {
+            left: 1188,
+            top: 315,
+            right: 1240,
+            bottom: 333,
+        };
+        let bounds = |r: snap::RectPx| [r.left, r.top, r.right, r.bottom];
+        for handle in [right, top] {
+            let collapse = DockMotion::new(open, handle, false);
+            let expand = DockMotion::new(handle, open, true);
+            assert_eq!(bounds(collapse.geometry(0.0)), bounds(open));
+            assert_eq!(bounds(collapse.geometry(1.0)), bounds(handle));
+            assert_eq!(bounds(expand.geometry(0.0)), bounds(handle));
+            assert_eq!(bounds(expand.geometry(1.0)), bounds(open));
+            let between = collapse.geometry(0.5);
+            assert!((52..428).contains(&(between.right - between.left)));
+            assert!((52..195).contains(&(between.bottom - between.top)));
+        }
+    }
+
+    #[test]
+    fn docked_tab_moves_on_hover_settles_and_opens_on_click() {
+        let ctx = egui::Context::default();
+        let theme = ui::default_theme();
+        ctx.set_fonts(font_definitions().unwrap());
+        ctx.set_style(ui::style(&theme));
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(18.0, 52.0));
+        let mut time = 0.0;
+        let mut frame = |events| {
+            time += 1.0 / 60.0;
+            let mut actions = Vec::new();
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| ui::draw_docked(ctx, snap::Edge::Left, &theme, &mut actions),
+            );
+            (output, actions)
+        };
+        for _ in 0..3 {
+            frame(Vec::new());
+        }
+        let (idle, _) = frame(Vec::new());
+        assert_eq!(
+            idle.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        let center = rect.center();
+        let (_, actions) = frame(vec![egui::Event::PointerMoved(center)]);
+        assert!(actions.is_empty());
+        let (hover, actions) = frame(Vec::new());
+        assert!(actions.is_empty());
+        assert_ne!(idle.shapes, hover.shapes);
+        assert_eq!(
+            hover.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::ZERO
+        );
+        for _ in 0..12 {
+            let (_, actions) = frame(Vec::new());
+            assert!(actions.is_empty());
+        }
+        let (settled, _) = frame(Vec::new());
+        assert_eq!(
+            settled.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+
+        let button = |pressed| egui::Event::PointerButton {
+            pos: center,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (_, actions) = frame(vec![button(true)]);
+        assert!(actions.is_empty());
+        let (_, actions) = frame(vec![button(false)]);
+        assert!(matches!(&actions[..], [ui::Action::Show(View::Widget)]));
+    }
 
     #[test]
     fn compact_ledger_fixture_supports_hidpi_and_anchor_drag() {

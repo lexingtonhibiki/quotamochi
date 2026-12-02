@@ -1,4 +1,4 @@
-QuotaMochi 1.0.0 third-party licenses and notices
+QuotaMochi 1.1.0 third-party licenses and notices
 
 This inventory covers the Windows and Linux release build graphs, including
 build dependencies. License expressions are supplied by upstream crates.

@@ -1,6 +1,7 @@
 use std::{
     collections::{HashSet, VecDeque},
     env,
+    io::Read,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     sync::{
@@ -23,14 +24,16 @@ use quota_win::{
     dialog,
     ipc::{self, Command, Profile, View},
     tray::Tray,
-    window::write_atomic,
+    window::{cursor_position, write_atomic},
 };
 use serde::Serialize;
 use tokio::sync::mpsc as tokio_mpsc;
 use winit::{
     application::ApplicationHandler,
-    event::{StartCause, WindowEvent},
+    dpi::PhysicalPosition,
+    event::{ElementState, MouseButton, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy},
+    keyboard::{Key, NamedKey},
     window::WindowId,
 };
 
@@ -70,6 +73,12 @@ struct ActiveWindow {
     view: View,
     opening: Option<Instant>,
     burn_visible: bool,
+    pointer: Option<PhysicalPosition<f64>>,
+}
+
+struct WidgetDrag {
+    window: (i32, i32),
+    cursor: (i32, i32),
 }
 
 enum SchedulerMsg {
@@ -204,9 +213,8 @@ struct App {
     startup_to_tray_ms: f64,
     first_frame_ms: Option<f64>,
     repaint_at: Option<Instant>,
-    snap_at: Option<Instant>,
     widget_resize_at: Option<Instant>,
-    drag_pending_snap: bool,
+    widget_drag: Option<WidgetDrag>,
     pending_frame: Option<Command>,
     requests: VecDeque<Request>,
     error: Option<String>,
@@ -254,6 +262,7 @@ pub fn run() -> Result<(), String> {
     let snapshots = storage.snapshots()?;
     let audit_events = storage.audit_events()?;
     let mut model = Model::from_persisted(theme, prefs, configs, snapshots, audit_events);
+    model.profile_isolated = env::var_os("AI_QUOTA_PROFILE_DIR").is_some();
     model.updates = updates::Updates::load(profile.dir());
     let saved_display = storage.display_config()?.unwrap_or_default();
     let catalog = quota_adapters::display::catalog(&model.configured_accounts(), &saved_display);
@@ -335,9 +344,8 @@ pub fn run() -> Result<(), String> {
         startup_to_tray_ms,
         first_frame_ms: None,
         repaint_at: None,
-        snap_at: None,
         widget_resize_at: None,
-        drag_pending_snap: false,
+        widget_drag: None,
         pending_frame: None,
         requests: [Request::new(commands, None)].into(),
         error: None,
@@ -434,6 +442,7 @@ impl App {
 
     fn show(&mut self, event_loop: &ActiveEventLoop, view: View) -> Result<(), String> {
         self.save_widget_size();
+        self.widget_drag = None;
         let widget_pos = self.widget_pos();
         let dashboard_size = (self.model.prefs.dashboard_w, self.model.prefs.dashboard_h);
         if let Some(active) = &mut self.active {
@@ -463,10 +472,17 @@ impl App {
                     true,
                 );
             } else {
+                if !active
+                    .renderer
+                    .expand_widget(&self.model.appearance.widget, true)
+                {
+                    return Err("无法展开悬浮窗。".into());
+                }
                 active.renderer.set_title(view);
             }
             if active.view != view {
                 active.burn_visible = false;
+                active.pointer = None;
             }
             active.view = view;
             active.renderer.window.set_minimized(false);
@@ -489,6 +505,7 @@ impl App {
                 view,
                 opening: Some(opening),
                 burn_visible: false,
+                pointer: None,
             });
             self.recreate_count += 1;
             self.first_frame_ms = None;
@@ -511,15 +528,22 @@ impl App {
     }
 
     fn set_click_through(&mut self, enabled: bool) {
-        let apply = enabled && self.active.as_ref().is_some_and(|a| a.view == View::Widget);
-        self.model.click_through = apply;
-        if let Some(active) = &self.active {
+        self.model.click_through = false;
+        if let Some(active) = &mut self.active {
+            if enabled && active.view == View::Widget {
+                self.widget_drag = None;
+                self.model.click_through = active
+                    .renderer
+                    .expand_widget(&self.model.appearance.widget, false);
+            }
             let opacity = if active.view == View::Widget {
                 self.model.appearance.widget.opacity
             } else {
                 100
             };
-            active.renderer.set_widget_effects(apply, opacity);
+            active
+                .renderer
+                .set_widget_effects(self.model.click_through, opacity);
         }
     }
 
@@ -540,8 +564,7 @@ impl App {
             let _ = self.storage.save_window_prefs(&self.model.prefs);
         }
         self.model.click_through = false;
-        self.drag_pending_snap = false;
-        self.snap_at = None;
+        self.widget_drag = None;
         self.active = None;
         self.repaint_at = None;
         event_loop.set_control_flow(ControlFlow::Wait);
@@ -563,20 +586,29 @@ impl App {
     }
 
     fn finish_widget_drag(&mut self) {
-        self.drag_pending_snap = false;
-        self.snap_at = None;
-        let Some(active) = &self.active else {
+        let Some(drag) = self.widget_drag.take() else {
             return;
         };
-        if active.view == View::Widget {
-            if self.model.prefs.snap_enabled && !self.model.click_through {
-                let _ = active.renderer.snap_to_work_area(12.0);
-            }
-            if let Some((x, y)) = active.renderer.window_origin() {
-                self.model.prefs.widget_x = Some(x);
-                self.model.prefs.widget_y = Some(y);
-                let _ = self.storage.save_window_prefs(&self.model.prefs);
-            }
+        self.save_widget_size();
+        let Some(active) = self
+            .active
+            .as_mut()
+            .filter(|active| active.view == View::Widget)
+        else {
+            return;
+        };
+        if active.renderer.window_origin() == Some(drag.window) {
+            return;
+        }
+        if self.model.prefs.snap_enabled && !self.model.click_through {
+            active
+                .renderer
+                .settle_widget_drag(!self.model.prefs.keep_expanded_at_edge);
+        }
+        if let Some((x, y)) = active.renderer.window_origin() {
+            self.model.prefs.widget_x = Some(x);
+            self.model.prefs.widget_y = Some(y);
+            let _ = self.storage.save_window_prefs(&self.model.prefs);
         }
     }
 
@@ -606,7 +638,7 @@ impl App {
                 Command::ConnectLocal => self.connect_local_accounts().map(|_| self.redraw()),
                 Command::ReloadDisplay => self.reload_display().map(|()| self.redraw()),
                 Command::ReloadAccounts => self.reload_accounts(),
-                Command::ConnectAntigravity => self.connect_antigravity(),
+                Command::ConnectAntigravity => self.connect_antigravity(None),
                 Command::Demo | Command::Configured => {
                     self.set_demo(matches!(command, Command::Demo));
                     Ok(())
@@ -762,10 +794,10 @@ impl App {
     }
 
     fn check_release(&mut self) {
-        let repo = self.model.updates.settings.repository.clone();
-        if repo.is_empty() || matches!(self.model.updates.status, updates::Status::Checking) {
+        if matches!(self.model.updates.status, updates::Status::Checking) {
             return;
         }
+        let repo = updates::release_repository();
         self.model.updates.status = updates::Status::Checking;
         let proxy = self.proxy.clone();
         if thread::Builder::new()
@@ -787,26 +819,10 @@ impl App {
         self.redraw();
     }
 
-    fn save_release_settings(&mut self, check: bool) {
-        if matches!(self.model.updates.status, updates::Status::Checking) {
-            return;
-        }
-        let saved = self.model.updates.draft.normalized().and_then(|settings| {
-            if check && settings.repository.is_empty() {
-                return Err("请先填写 GitHub 发布仓库。");
-            }
-            settings.save(&self.profile_dir)?;
-            Ok(settings)
-        });
-        match saved {
-            Ok(settings) => {
-                self.model.updates.draft = settings.clone();
-                self.model.updates.settings = settings;
-                self.model.updates.status = updates::Status::Idle;
-                if check {
-                    self.check_release();
-                }
-            }
+    fn set_update_on_startup(&mut self, check_on_startup: bool) {
+        let settings = updates::Settings { check_on_startup };
+        match settings.save(&self.profile_dir) {
+            Ok(()) => self.model.updates.settings = settings,
             Err(message) => self.model.updates.status = updates::Status::Error(message),
         }
         self.redraw();
@@ -843,11 +859,11 @@ impl App {
         self.model.appearance = appearance;
         if let Some(active) = self
             .active
-            .as_ref()
+            .as_mut()
             .filter(|active| active.view == View::Widget)
         {
             let widget = &self.model.appearance.widget;
-            if size_changed {
+            if size_changed && active.renderer.expand_widget(widget, false) {
                 self.widget_resize_at = None;
                 let _ = active
                     .renderer
@@ -866,11 +882,9 @@ impl App {
         if self.widget_resize_at.take().is_none() {
             return;
         }
-        let Some(active) = self
-            .active
-            .as_ref()
-            .filter(|active| active.view == View::Widget)
-        else {
+        let Some(active) = self.active.as_ref().filter(|active| {
+            active.view == View::Widget && active.renderer.docked_edge().is_none()
+        }) else {
             return;
         };
         let window = &active.renderer.window;
@@ -1048,13 +1062,21 @@ impl App {
         };
         let theme = self.model.theme.clone();
         let view = active.view;
+        let dock_frame = active.renderer.advance_dock_motion(Instant::now());
+        let dock = active.renderer.docked_edge();
         let mut actions = Vec::new();
         let mut burn_visible = false;
         let result = active.renderer.render(&theme, capture, |ctx| {
             actions.clear();
-            ui::burn::begin_frame(ctx);
-            ui::draw(ctx, view, &mut self.model, &mut actions);
-            burn_visible = ui::burn::was_visible(ctx);
+            if let Some(dock_frame) = dock_frame {
+                ui::draw_widget_motion(ctx, &self.model, dock_frame);
+            } else if let Some(edge) = dock {
+                ui::draw_docked(ctx, edge, &theme, &mut actions);
+            } else {
+                ui::burn::begin_frame(ctx);
+                ui::draw(ctx, view, &mut self.model, &mut actions);
+                burn_visible = ui::burn::was_visible(ctx);
+            }
         });
         match result {
             Ok((delay, captured)) => {
@@ -1065,7 +1087,12 @@ impl App {
                 let now = Instant::now();
                 active.burn_visible =
                     burn_visible && active.renderer.window.is_minimized() != Some(true);
-                if delay.is_zero() {
+                if dock_frame.is_some() {
+                    self.repaint_at = Some(now + crate::renderer::DOCK_FRAME_INTERVAL);
+                } else if dock.is_some() {
+                    self.repaint_at = (delay != Duration::MAX)
+                        .then(|| now + delay.max(Duration::from_millis(16)));
+                } else if delay.is_zero() {
                     self.repaint_at = None;
                     self.redraw();
                 } else {
@@ -1126,11 +1153,26 @@ impl App {
                     self.set_click_through(next);
                     self.redraw();
                 }
+                ui::Action::SetEdgeAutoHide(enabled) => {
+                    let mut prefs = self.model.prefs.clone();
+                    prefs.keep_expanded_at_edge = !enabled;
+                    match self.storage.save_window_prefs(&prefs) {
+                        Ok(()) => {
+                            self.model.prefs = prefs;
+                            self.model.layout_notice = None;
+                        }
+                        Err(text) => {
+                            self.model.layout_notice = Some(Notice {
+                                kind: NoticeKind::Error,
+                                text,
+                            });
+                        }
+                    }
+                    self.redraw();
+                }
                 ui::Action::Drag => {
                     if let Some(active) = &self.active {
-                        self.drag_pending_snap = active.view == View::Widget;
                         let _ = active.renderer.window.drag_window();
-                        self.finish_widget_drag();
                     }
                 }
                 ui::Action::Minimize => {
@@ -1256,7 +1298,20 @@ impl App {
                     }
                     self.change_appearance(layout);
                 }
-                ui::Action::SaveReleaseSettings { check } => self.save_release_settings(check),
+                ui::Action::CheckRelease => self.check_release(),
+                ui::Action::SetUpdateOnStartup(enabled) => self.set_update_on_startup(enabled),
+                ui::Action::OpenProject => {
+                    let owner = self
+                        .active
+                        .as_ref()
+                        .map(|active| active.renderer.hwnd_raw());
+                    let url = format!("https://github.com/{}", updates::release_repository());
+                    if !dialog::open_https_page(owner, &url) {
+                        self.model.updates.status =
+                            updates::Status::Error("无法打开 GitHub 项目页。");
+                        self.redraw();
+                    }
+                }
                 ui::Action::OpenReleasePage => {
                     if let updates::Status::Checked(release) = &self.model.updates.status {
                         let owner = self
@@ -1307,7 +1362,8 @@ impl App {
                     self.model.account_notice = Some(match self.connect_local_accounts() {
                         Ok(0) => Notice {
                             kind: NoticeKind::Info,
-                            text: "已显示配置的账号。".into(),
+                            text: "账号已显示在列表中。要连接其他账号，请选择平台或自定义来源。"
+                                .into(),
                         },
                         Ok(count) => Notice {
                             kind: NoticeKind::Success,
@@ -1321,7 +1377,8 @@ impl App {
                     self.redraw();
                 }
                 ui::Action::ConnectAntigravity => {
-                    if let Err(text) = self.connect_antigravity() {
+                    let path = self.model.account_form.tool_path().map(Path::to_path_buf);
+                    if let Err(text) = self.connect_antigravity(path) {
                         self.model.account_notice = Some(Notice {
                             kind: NoticeKind::Error,
                             text,
@@ -1330,7 +1387,22 @@ impl App {
                     }
                 }
                 ui::Action::OpenAntigravity => {
-                    if let Err(text) = open_antigravity() {
+                    let path = if self.model.account_form.open {
+                        self.model.account_form.tool_path()
+                    } else {
+                        self.model
+                            .configured_configs
+                            .iter()
+                            .find(|config| {
+                                Some(config.account.id.as_str())
+                                    == self.model.account_selection.as_deref()
+                            })
+                            .and_then(|config| config.cli_path.as_deref())
+                    };
+                    let result = antigravity::locate_binary(path)
+                        .ok_or_else(|| "请先安装或选择 Antigravity CLI。".to_owned())
+                        .and_then(|exe| start_local_login(&mut std::process::Command::new(exe)));
+                    if let Err(text) = result {
                         self.model.account_notice = Some(Notice {
                             kind: NoticeKind::Error,
                             text,
@@ -1338,6 +1410,29 @@ impl App {
                         self.redraw();
                     }
                 }
+                ui::Action::OpenCodexLogin => {
+                    if let Err(text) = self.open_codex_login() {
+                        self.model.account_notice = Some(Notice {
+                            kind: NoticeKind::Error,
+                            text,
+                        });
+                        self.redraw();
+                    }
+                }
+                ui::Action::OpenHelp(url) => {
+                    let owner = self
+                        .active
+                        .as_ref()
+                        .map(|active| active.renderer.hwnd_raw());
+                    if !dialog::open_https_page(owner, url) {
+                        self.model.account_notice = Some(Notice {
+                            kind: NoticeKind::Error,
+                            text: "无法打开帮助网页。".into(),
+                        });
+                        self.redraw();
+                    }
+                }
+                ui::Action::BrowseAccountFile(field) => self.browse_account_file(field),
                 ui::Action::SaveAccountForm => {
                     self.save_account_form();
                     self.redraw();
@@ -1387,27 +1482,32 @@ impl App {
     }
 
     fn connect_local_accounts(&mut self) -> Result<usize, String> {
-        let mut configs = self.model.configured_configs.clone();
+        let configs = self.storage.account_configs()?;
         let discovered = discover_local_accounts(&configs);
-        let count = discovered.len();
-        configs.extend(discovered);
-        if !configs.iter().any(|config| config.enabled) {
-            return Err("没有可用的本机连接。请检查提供方登录、环境变量或已停用的账号。".into());
-        }
+        let count = if discovered.is_empty() {
+            0
+        } else {
+            self.storage.add_account_configs(&discovered)?
+        };
         if count > 0 {
-            self.storage.replace_account_configs(&configs)?;
-            self.model.configured_configs = configs;
+            self.reload_accounts()?;
+        }
+        self.model.provider_filter = None;
+        if !self
+            .model
+            .configured_configs
+            .iter()
+            .any(|config| config.enabled)
+        {
+            return Err("暂未找到可复用的登录。请选择左侧平台，按平台步骤登录或粘贴密钥。".into());
         }
         if self.model.is_demo() {
             self.set_demo(false);
-        } else if count > 0 {
-            self.sync_scheduler();
         }
         Ok(count)
     }
 
-    fn connect_antigravity(&mut self) -> Result<(), String> {
-        antigravity::locate_binary().ok_or("请先安装并登录 Antigravity CLI。")?;
+    fn connect_antigravity(&mut self, cli_path: Option<PathBuf>) -> Result<(), String> {
         let existing = self
             .model
             .configured_configs
@@ -1421,15 +1521,23 @@ impl App {
                     "Antigravity 的本机账号 ID 已被使用，请在高级设置中更换现有账号的 ID。".into(),
                 );
             }
-            if !old.enabled {
+            antigravity::locate_binary(cli_path.as_deref().or(old.cli_path.as_deref()))
+                .ok_or("请先安装或选择 Antigravity CLI，再登录 Google 账号。")?;
+            if !old.enabled || (cli_path.is_some() && old.cli_path != cli_path) {
                 let mut config = old.clone();
                 config.enabled = true;
+                if cli_path.is_some() {
+                    config.cli_path = cli_path;
+                }
                 self.storage.save_account_config(&config)?;
                 *old = config;
                 changed = true;
             }
         } else {
-            let config = crate::model::antigravity_account();
+            antigravity::locate_binary(cli_path.as_deref())
+                .ok_or("请先安装或选择 Antigravity CLI，再登录 Google 账号。")?;
+            let mut config = crate::model::antigravity_account();
+            config.cli_path = cli_path;
             self.storage.save_account_config(&config)?;
             self.model.configured_configs.push(config);
             changed = true;
@@ -1452,6 +1560,85 @@ impl App {
         });
         self.redraw();
         Ok(())
+    }
+
+    fn open_codex_login(&self) -> Result<(), String> {
+        let form = &self.model.account_form;
+        let exe = quota_adapters::codex::locate_binary(form.tool_path())
+            .ok_or("请先安装 Codex CLI，或在下方选择它的程序文件。")?;
+        let mut command = std::process::Command::new(exe);
+        command.args(["-c", r#"cli_auth_credentials_store="file""#, "login"]);
+        if form.cred_kind == crate::model::CredentialKind::ProfilePath {
+            let path = Path::new(form.cred_profile_path.trim());
+            if !path.is_absolute() || !path.is_dir() {
+                return Err("请先选择 Codex 登录目录。".into());
+            }
+            command.env("CODEX_HOME", path);
+        }
+        start_local_login(&mut command)
+    }
+
+    fn browse_account_file(&mut self, field: ui::AccountFile) {
+        let owner = self
+            .active
+            .as_ref()
+            .map(|active| active.renderer.hwnd_raw());
+        let selected = match field {
+            ui::AccountFile::CodexLogin | ui::AccountFile::HarnessJson => {
+                dialog::open_json_file(owner)
+            }
+            ui::AccountFile::ProviderCli | ui::AccountFile::HarnessCli => {
+                dialog::open_executable(owner)
+            }
+        };
+        let Some(path) = selected else {
+            return;
+        };
+        let form = &mut self.model.account_form;
+        let selected = path.to_string_lossy().into_owned();
+        match field {
+            ui::AccountFile::CodexLogin => {
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("auth.json"))
+                {
+                    if let Some(directory) = path.parent() {
+                        form.cred_profile_path = directory.to_string_lossy().into_owned();
+                    }
+                } else {
+                    self.model.account_notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: "请选择已有 Codex 登录目录中的 auth.json。".into(),
+                    });
+                }
+            }
+            ui::AccountFile::ProviderCli => form.cli_path = selected,
+            ui::AccountFile::HarnessJson => {
+                form.harness_file = selected;
+                if form.provider == "harness" && form.editing_id.is_none() {
+                    let limit = quota_adapters::RESPONSE_LIMIT;
+                    let snapshot = std::fs::File::open(&path).ok().and_then(|file| {
+                        let mut bytes = Vec::new();
+                        file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+                        (bytes.len() <= limit).then_some(())?;
+                        serde_json::from_slice::<QuotaSnapshot>(&bytes).ok()
+                    });
+                    if let Some(snapshot) = snapshot.filter(|snapshot| {
+                        snapshot.validate().is_ok()
+                            && !quota_adapters::local::BUILTIN_PROVIDERS
+                                .contains(&snapshot.account.provider.as_str())
+                    }) {
+                        form.id = snapshot.account.id;
+                        form.custom_provider = snapshot.account.provider;
+                        if form.alias.is_empty() {
+                            form.alias = snapshot.account.alias;
+                        }
+                    }
+                }
+            }
+            ui::AccountFile::HarnessCli => form.harness_executable = selected,
+        }
+        self.redraw();
     }
 
     fn save_account_form(&mut self) {
@@ -1523,6 +1710,7 @@ impl App {
                         || old.credential != config.credential
                         || old.harness != config.harness
                         || old.base_url != config.base_url
+                        || old.cli_path != config.cli_path
                         || !old.enabled && config.enabled
                 });
         if let (CredentialRef::WindowsCredential { target }, Some(raw_secret)) =
@@ -1633,14 +1821,13 @@ impl App {
     }
 }
 
-fn open_antigravity() -> Result<(), String> {
-    let executable = antigravity::locate_binary().ok_or("请先安装 Antigravity CLI。")?;
-    std::process::Command::new(executable)
+fn start_local_login(command: &mut std::process::Command) -> Result<(), String> {
+    command
         .current_dir(env::temp_dir())
         .creation_flags(0x00000010) // CREATE_NEW_CONSOLE
         .spawn()
         .map(|_| ())
-        .map_err(|_| "无法打开 Antigravity CLI。".into())
+        .map_err(|_| "无法打开本机登录程序。".into())
 }
 
 impl ApplicationHandler<Event> for App {
@@ -1653,9 +1840,6 @@ impl ApplicationHandler<Event> for App {
             let now = Instant::now();
             if self.widget_resize_at.is_some_and(|at| at <= now) {
                 self.save_widget_size();
-            }
-            if self.snap_at.is_some_and(|at| at <= now) {
-                self.finish_widget_drag();
             }
             if self.repaint_at.is_some_and(|at| at <= now) {
                 self.repaint_at = None;
@@ -1706,20 +1890,77 @@ impl ApplicationHandler<Event> for App {
         else {
             return;
         };
+        match &event {
+            WindowEvent::CursorMoved { position, .. } => active.pointer = Some(*position),
+            WindowEvent::CursorLeft { .. } => active.pointer = None,
+            _ => {}
+        }
+        let primary = match &event {
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => Some(*state),
+            _ => None,
+        };
+        let window = &active.renderer.window;
+        if primary == Some(ElementState::Pressed)
+            && active.view == View::Widget
+            && active.renderer.docked_edge().is_none()
+            && !self.model.click_through
+        {
+            if let Some((point, client)) = active.pointer.zip(window.inner_position().ok()) {
+                let scale = window.scale_factor();
+                let logical = point.to_logical::<f32>(scale);
+                let width = window.inner_size().to_logical::<f32>(scale).width;
+                if ui::widget_drag_area(width).contains(egui::pos2(logical.x, logical.y)) {
+                    self.widget_drag = active.renderer.window_origin().map(|origin| WidgetDrag {
+                        window: origin,
+                        cursor: (
+                            client.x + point.x.round() as i32,
+                            client.y + point.y.round() as i32,
+                        ),
+                    });
+                }
+            }
+        }
+        let released = primary == Some(ElementState::Released);
+        let cancel_drag = matches!(&event, WindowEvent::Focused(false))
+            || matches!(&event, WindowEvent::KeyboardInput { event, .. }
+                if event.state == ElementState::Pressed
+                    && event.logical_key == Key::Named(NamedKey::Escape));
+        if cancel_drag {
+            if let Some(drag) = self.widget_drag.take() {
+                window.set_outer_position(PhysicalPosition::<i32>::from(drag.window));
+            }
+        } else if let Some(drag) = self
+            .widget_drag
+            .as_ref()
+            .filter(|_| released || matches!(event, WindowEvent::CursorMoved { .. }))
+        {
+            if let Some((x, y)) = cursor_position() {
+                let (dx, dy) = (x - drag.cursor.0, y - drag.cursor.1);
+                let origin = (drag.window.0 + dx, drag.window.1 + dy);
+                let current = active.renderer.window_origin();
+                let threshold = (4.0 * window.scale_factor()).round() as i32;
+                if current != Some(origin)
+                    && (current != Some(drag.window) || dx.abs().max(dy.abs()) >= threshold)
+                {
+                    window.set_outer_position(PhysicalPosition::<i32>::from(origin));
+                }
+            }
+        }
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 self.close(event_loop);
                 self.process_requests(event_loop);
             }
             WindowEvent::RedrawRequested => self.paint(event_loop),
-            WindowEvent::Moved(_) => {
-                if self.drag_pending_snap {
-                    self.snap_at = Some(Instant::now() + Duration::from_millis(220));
-                }
-            }
             WindowEvent::Occluded(true) => {
                 active.burn_visible = false;
-                self.repaint_at = None;
+                if !active.renderer.dock_animating() {
+                    self.repaint_at = None;
+                }
             }
             WindowEvent::Occluded(false) => self.redraw(),
             _ => {
@@ -1733,20 +1974,24 @@ impl ApplicationHandler<Event> for App {
                 let response = renderer.input.on_window_event(&renderer.window, &event);
                 let suppress_focus_repaint =
                     matches!(event, WindowEvent::Focused(_)) && !renderer.wants_keyboard_input();
-                if (!suppress_focus_repaint && response.repaint)
-                    || matches!(
-                        event,
-                        WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
-                    )
+                if !renderer.dock_animating()
+                    && ((!suppress_focus_repaint && response.repaint)
+                        || matches!(
+                            event,
+                            WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                        ))
                 {
                     renderer.window.request_redraw();
                 }
             }
         }
+        if released {
+            self.finish_widget_drag();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let next = [self.repaint_at, self.snap_at, self.widget_resize_at]
+        let next = [self.repaint_at, self.widget_resize_at]
             .into_iter()
             .flatten()
             .min();

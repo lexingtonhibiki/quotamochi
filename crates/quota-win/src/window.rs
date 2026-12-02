@@ -7,7 +7,7 @@ use std::{
 };
 
 use windows_sys::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::{
         Dwm::DwmSetWindowAttribute,
         Gdi::{
@@ -129,6 +129,11 @@ pub fn get_window_origin(hwnd: HWND) -> Option<(i32, i32)> {
     } else {
         Some((rect.left, rect.top))
     }
+}
+
+pub fn cursor_position() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x, point.y))
 }
 
 pub fn position_widget_at(hwnd: HWND, x: i32, y: i32) {

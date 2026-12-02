@@ -23,9 +23,17 @@ mod widgets;
 
 pub(crate) use ledger::recent_usage;
 pub use tokens::{color, default_theme, migrate_stock_threshold, style};
+pub(crate) use widget_view::{drag_area as widget_drag_area, draw_docked, draw_widget_motion};
 
 use chrome::{at, brand, hit, icon_button, pill, rule, tab, text, Icon};
 use tokens::{semibold, Palette};
+
+pub enum AccountFile {
+    CodexLogin,
+    ProviderCli,
+    HarnessJson,
+    HarnessCli,
+}
 
 pub enum Action {
     Show(View),
@@ -37,6 +45,7 @@ pub enum Action {
     Resize(ResizeDirection),
     TogglePin,
     ToggleClickThrough,
+    SetEdgeAutoHide(bool),
     Drag,
     RefreshAll,
     RefreshAccount(String),
@@ -57,9 +66,9 @@ pub enum Action {
         account_id: String,
         color: Option<[u8; 3]>,
     },
-    SaveReleaseSettings {
-        check: bool,
-    },
+    CheckRelease,
+    SetUpdateOnStartup(bool),
+    OpenProject,
     OpenReleasePage,
     EditDisplay {
         revision: u64,
@@ -69,6 +78,9 @@ pub enum Action {
     ConnectLocal,
     ConnectAntigravity,
     OpenAntigravity,
+    OpenCodexLogin,
+    OpenHelp(&'static str),
+    BrowseAccountFile(AccountFile),
     SaveAccountForm,
     ToggleAccountEnabled {
         id: String,
@@ -128,7 +140,7 @@ pub fn draw(ctx: &egui::Context, view: View, model: &mut Model, actions: &mut Ve
             }
         });
     resize_edges(ctx, actions);
-    about_view::draw(ctx, &mut model.updates, p, actions);
+    about_view::draw(ctx, &model.updates, p, actions);
 }
 
 fn paint_background(ui: &Ui, rect: Rect, model: &Model) {

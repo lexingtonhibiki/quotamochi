@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-native"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "egui",
@@ -59,7 +59,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-tui"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "aqd"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "quota-adapters",
@@ -1698,7 +1698,7 @@ dependencies = [
 
 [[package]]
 name = "quota-adapters"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "httpdate",
@@ -1715,7 +1715,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1724,7 +1724,7 @@ dependencies = [
 
 [[package]]
 name = "quota-storage"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "quota-core",
@@ -1736,7 +1736,7 @@ dependencies = [
 
 [[package]]
 name = "quota-win"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "png",
  "serde",

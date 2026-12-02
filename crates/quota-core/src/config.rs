@@ -51,6 +51,8 @@ pub struct AccountConfig {
     pub credential: CredentialRef,
     pub harness: Option<HarnessConfig>,
     pub base_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_path: Option<PathBuf>,
     pub poll_seconds: u64,
     pub ttl_seconds: u64,
 }
@@ -128,6 +130,8 @@ pub struct WindowPrefs {
     pub dashboard_h: u32,
     pub pinned: bool,
     pub snap_enabled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_expanded_at_edge: bool,
     pub data_mode: DataMode,
     pub onboarding_dismissed: bool,
 }
@@ -142,6 +146,7 @@ impl Default for WindowPrefs {
             dashboard_h: 820,
             pinned: true,
             snap_enabled: true,
+            keep_expanded_at_edge: false,
             data_mode: DataMode::Mock,
             onboarding_dismissed: false,
         }
@@ -163,6 +168,7 @@ mod tests {
             credential: CredentialRef::None,
             harness: None,
             base_url: None,
+            cli_path: None,
             poll_seconds: 300,
             ttl_seconds: 1200,
         };
@@ -204,6 +210,7 @@ mod tests {
                 auth_header_env: None,
             }),
             base_url: None,
+            cli_path: None,
             poll_seconds: 600,
             ttl_seconds: 1200,
         };
@@ -219,10 +226,18 @@ mod tests {
 
         let prefs = WindowPrefs {
             widget_x: Some(-1200),
+            keep_expanded_at_edge: true,
             data_mode: DataMode::Mixed,
             ..Default::default()
         };
-        let wire = serde_json::to_string(&prefs).unwrap();
-        assert_eq!(serde_json::from_str::<WindowPrefs>(&wire).unwrap(), prefs);
+        let mut wire = serde_json::to_value(&prefs).unwrap();
+        assert_eq!(
+            serde_json::from_value::<WindowPrefs>(wire.clone()).unwrap(),
+            prefs
+        );
+        wire.as_object_mut().unwrap().remove("keepExpandedAtEdge");
+        let previous: WindowPrefs = serde_json::from_value(wire).unwrap();
+        assert_eq!(previous.widget_x, prefs.widget_x);
+        assert!(!previous.keep_expanded_at_edge);
     }
 }

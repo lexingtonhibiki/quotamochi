@@ -1,12 +1,14 @@
 use chrono::Utc;
-use egui::{pos2, vec2, Align2, CursorIcon, Rect, ScrollArea, Sense, Stroke, Ui};
+use egui::{
+    pos2, vec2, Align, Align2, CursorIcon, Layout, Rect, ScrollArea, Sense, Stroke, Ui, UiBuilder,
+};
 use quota_core::display::{
     resolve_display_items, DisplayMetric, DisplayScope, ResolvedDisplayItem, WindowKey,
 };
-use quota_win::ipc::View;
+use quota_win::{ipc::View, snap::Edge};
 use winit::window::ResizeDirection;
 
-use crate::{appearance::WidgetOptions, model::Model};
+use crate::{appearance::WidgetOptions, model::Model, renderer::DockFrame};
 
 use super::{
     chrome::{at, brand, hit, icon_control, label_button, pill, rule, text, Icon},
@@ -19,6 +21,153 @@ use super::{
 
 const TITLE: f32 = 26.0;
 const ROW: f32 = 23.0;
+const TOOLBAR_CONTROLS: f32 = 156.0;
+
+pub(crate) fn drag_area(width: f32) -> Rect {
+    Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2(width - TOOLBAR_CONTROLS - 40.0, TITLE - 1.0),
+    )
+}
+
+pub(crate) fn draw_docked(
+    ctx: &egui::Context,
+    edge: Edge,
+    theme: &quota_core::Theme,
+    actions: &mut Vec<Action>,
+) {
+    let p = Palette::new(theme);
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(p.surface))
+        .show(ctx, |ui| {
+            let rect = ui.max_rect();
+            let handle = hit(ui, rect, "widget-edge-tab", "展开悬浮窗")
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hover = ctx.animate_bool_with_time(handle.id, handle.hovered(), 0.14);
+            let painter = ui.painter();
+            painter.rect_filled(rect, 6.0, p.accent.gamma_multiply(0.08 + hover * 0.20));
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                6.0,
+                Stroke::new(1.0_f32, if handle.has_focus() { p.ink } else { p.strong }),
+                egui::StrokeKind::Inside,
+            );
+            let direction = inward(edge);
+            chevron(
+                painter,
+                rect.center() + direction * (hover * 2.5),
+                direction,
+                if hover > 0.0 { p.accent } else { p.ink },
+            );
+            if handle.clicked() {
+                actions.push(Action::Show(View::Widget));
+            }
+        });
+}
+
+fn inward(edge: Edge) -> egui::Vec2 {
+    match edge {
+        Edge::Left => vec2(1.0, 0.0),
+        Edge::Right => vec2(-1.0, 0.0),
+        Edge::Top => vec2(0.0, 1.0),
+        Edge::Bottom => vec2(0.0, -1.0),
+    }
+}
+
+fn chevron(painter: &egui::Painter, center: egui::Pos2, inward: egui::Vec2, color: egui::Color32) {
+    let across = vec2(-inward.y, inward.x);
+    let tail = center - inward * 2.0;
+    painter.add(egui::Shape::line(
+        vec![
+            tail + across * 4.0,
+            center + inward * 2.0,
+            tail - across * 4.0,
+        ],
+        Stroke::new(1.6_f32, color),
+    ));
+}
+
+pub(crate) fn draw_widget_motion(ctx: &egui::Context, model: &Model, motion: DockFrame) {
+    let p = Palette::new(&model.theme);
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(p.surface))
+        .show(ctx, |ui| {
+            let rect = ui.max_rect();
+            let direction = inward(motion.edge);
+            let across = vec2(-direction.y, direction.x);
+            let side = direction.x != 0.0;
+            let depth = if side { rect.width() } else { rect.height() };
+            let span = if side { rect.height() } else { rect.width() };
+            if motion.openness > 0.18 {
+                let full = vec2(
+                    model.appearance.widget.width as f32,
+                    model.appearance.widget.height as f32,
+                );
+                let extra = rect.size() - full;
+                let shift = match motion.edge {
+                    Edge::Left => vec2(extra.x, extra.y * 0.5),
+                    Edge::Right => vec2(0.0, extra.y * 0.5),
+                    Edge::Top => vec2(extra.x * 0.5, extra.y),
+                    Edge::Bottom => vec2(extra.x * 0.5, 0.0),
+                };
+                let bounds = Rect::from_min_size(rect.min + shift, full);
+                let mut ledger = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt("traveling-ledger")
+                        .max_rect(bounds)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                ledger.set_clip_rect(rect);
+                super::paint_background(&ledger, bounds, model);
+                draw(&mut ledger, model, &mut Vec::new());
+            }
+            let painter = ui.painter().with_clip_rect(rect);
+            let fade = (1.0 - motion.openness).powi(2);
+            painter.rect_filled(rect, 5.0, p.surface.gamma_multiply(fade));
+            let pulse = (std::f32::consts::PI * motion.progress).sin().max(0.0);
+            let anchor = rect.center() - direction * (depth * 0.5);
+            let sweep = depth * (0.22 + motion.openness * 0.48);
+            let stripe = anchor + direction * sweep;
+            painter.line_segment(
+                [stripe - across * span * 0.42, stripe + across * span * 0.42],
+                Stroke::new(
+                    if side { 1.0 } else { 1.6_f32 },
+                    p.accent.gamma_multiply(0.58 * pulse),
+                ),
+            );
+            for i in 0..if side { 15 } else { 22 } {
+                let lane = ((i * 47 + 11) % 97) as f32 / 96.0 - 0.5;
+                let step = ((i * 37 + 23) % 89) as f32 / 88.0;
+                let distance = sweep * (0.26 + step) + 2.0;
+                let spread = span * (0.44 + motion.openness * 0.44);
+                let head = anchor + direction * distance + across * (lane * spread);
+                let flight = if motion.opening {
+                    direction
+                } else {
+                    -direction
+                };
+                let tint = if i % 4 == 0 { p.on_accent } else { p.accent };
+                let alpha = pulse * (0.44 + step * 0.44);
+                painter.line_segment(
+                    [
+                        head - flight * (2.0 + step * if side { 6.0 } else { 9.0 }),
+                        head,
+                    ],
+                    Stroke::new(0.8 + step, tint.gamma_multiply(alpha * 0.66)),
+                );
+                painter.circle_filled(head, 0.7 + step * 0.8, tint.gamma_multiply(alpha));
+            }
+            if motion.openness < 0.30 {
+                let alpha = 1.0 - motion.openness / 0.30;
+                chevron(
+                    &painter,
+                    rect.center(),
+                    direction,
+                    p.ink.gamma_multiply(alpha),
+                );
+            }
+        });
+}
 
 pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -88,7 +237,11 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
             if let Some(notice) = &model.display_notice {
                 ui.label(egui::RichText::new(notice).color(p.warning));
             }
-            if let Some(notice) = &model.layout_notice {
+            if let Some(notice) = model
+                .layout_notice
+                .as_ref()
+                .filter(|notice| notice.kind == crate::model::NoticeKind::Error)
+            {
                 ui.label(egui::RichText::new(&notice.text).color(p.warning));
             }
             if rows.is_empty() {
@@ -152,11 +305,12 @@ fn toolbar(
         semibold(12.0),
         p.ink,
     );
-    if model.is_demo() {
+    if model.is_demo() || model.profile_isolated {
+        let label = if model.is_demo() { "演示" } else { "独立" };
         pill(
             ui,
             at(rect, 100.0, 5.0, 38.0, 18.0),
-            "演示",
+            label,
             p.demo,
             p.demo_tint,
         );
@@ -185,7 +339,7 @@ fn toolbar(
         ("打开总览", Icon::Open, false, Action::Show(View::Dashboard)),
         ("关闭悬浮窗", Icon::Close, false, Action::Close),
     ];
-    let start = rect.width() - 156.0;
+    let start = rect.width() - TOOLBAR_CONTROLS;
     let month = at(rect, start - 39.0, 2.0, 37.0, 22.0);
     if label_button(
         ui,
@@ -202,13 +356,6 @@ fn toolbar(
     .clicked()
     {
         actions.push(Action::ToggleMonthly);
-    }
-    let drag = at(rect, 0.0, 0.0, start - 40.0, TITLE - 1.0);
-    if ui
-        .interact(drag, ui.id().with("widget-drag"), Sense::drag())
-        .drag_started()
-    {
-        actions.push(Action::Drag);
     }
     let settings = icon_control(
         ui,
@@ -236,7 +383,7 @@ pub(super) fn settings(
     actions: &mut Vec<Action>,
 ) {
     let mut transparency = 100 - widget.opacity;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("透明度");
         if ui
             .add(egui::Slider::new(&mut transparency, 0..=65).suffix("%"))
@@ -245,6 +392,16 @@ pub(super) fn settings(
             widget.opacity = 100 - transparency;
         }
         ui.checkbox(&mut widget.show_reset, "重置时间");
+        let mut auto_hide = !model.prefs.keep_expanded_at_edge;
+        if ui
+            .add_enabled(
+                model.prefs.snap_enabled,
+                egui::Checkbox::new(&mut auto_hide, "贴边收起"),
+            )
+            .changed()
+        {
+            actions.push(Action::SetEdgeAutoHide(auto_hide));
+        }
     });
     let snapshots = model.visible_accounts();
     let catalog = model.display_catalog(&snapshots);

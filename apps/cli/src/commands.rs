@@ -11,22 +11,28 @@ use quota_core::{
     display::{resolve_display_items, DisplayEdit, DisplayMetric, DisplayScope, Placement},
     format::provider_meta,
     state_machine::FetchOutcome,
+    valid_id, Source,
 };
 use quota_storage::{AccountEdit, Storage};
 use serde_json::{json, Value};
 
 const HELP: &str = "aqd --version
 aqd source discover
+aqd source templates
 aqd account list
 aqd account add --provider PROVIDER [--id ID] [--alias NAME] [--auth local|env|credman|profile]
 aqd account update --id ID [--alias NAME] [--enabled true|false] [--auth ...]
 aqd harness add --id ID --name NAME (--exec EXE | --file FILE | --url URL)
+aqd harness update --id ID [--name NAME] [--exec EXE | --file FILE | --url URL]
+aqd harness template --id ID --name NAME [--provider ID]
 aqd display group list [--account ID]
 aqd display order
 aqd display show|hide --item ID [--in widget]
 aqd display move --item ID (--before ID | --after ID)
 
 Use --key-env NAME with env and --profile PATH with a Codex profile.
+Use --cli-path PATH with Codex or Antigravity, or auto to restore discovery.
+Use source templates --json for external provider examples and the snapshot contract.
 The credman option is available on Windows.
 Use --json for one line. Mutations accept --dry-run and --if-revision N.";
 
@@ -134,7 +140,10 @@ fn execute(args: &[String]) -> Result<Value> {
         .unwrap_or(args.len());
     let verb: Vec<_> = args[..split].iter().map(String::as_str).collect();
     let (allowed, mutation): (&[&str], bool) = match verb.as_slice() {
-        ["source", "discover"] | ["account", "list"] | ["display", "order"] => (&[], false),
+        ["source", "discover" | "templates"] | ["account", "list"] | ["display", "order"] => {
+            (&[], false)
+        }
+        ["harness", "template"] => (&["--id", "--name", "--provider"], false),
         ["display", "group", "list"] => (&["--account"], false),
         ["display", "show" | "hide"] => (&["--item", "--in"], true),
         ["display", "move"] => (&["--item", "--before", "--after"], true),
@@ -146,6 +155,7 @@ fn execute(args: &[String]) -> Result<Value> {
                 "--auth",
                 "--key-env",
                 "--profile",
+                "--cli-path",
             ],
             true,
         ),
@@ -157,14 +167,18 @@ fn execute(args: &[String]) -> Result<Value> {
                 "--auth",
                 "--key-env",
                 "--profile",
+                "--cli-path",
             ],
             true,
         ),
-        ["harness", "add"] => (
+        ["harness", "add" | "update"] => (
             &[
                 "--id",
                 "--name",
+                "--provider",
+                "--template",
                 "--exec",
+                "--args-json",
                 "--file",
                 "--url",
                 "--auth-header-env",
@@ -176,6 +190,16 @@ fn execute(args: &[String]) -> Result<Value> {
         _ => return Err("INVALID_COMMAND"),
     };
     let opts = Options::parse(&args[split..], allowed, mutation)?;
+    if verb == ["source", "templates"] {
+        return Ok(source_templates());
+    }
+    if verb == ["harness", "template"] {
+        let account = harness_identity(&opts)?;
+        account.account.validate().map_err(|_| "INVALID_ACCOUNT")?;
+        let mut template = account.display_snapshot(None, Utc::now());
+        template.source = Source::Harness;
+        return serde_json::to_value(template).map_err(|_| "INVALID_HARNESS");
+    }
     let expected = opts.revision()?;
     let profile = quota_storage::profile_dir().map_err(|_| "PROFILE_UNAVAILABLE")?;
     let mut storage = Storage::open(&profile).map_err(storage_error)?;
@@ -184,7 +208,7 @@ fn execute(args: &[String]) -> Result<Value> {
         let mut sources: Vec<_> = local::discover_local_accounts(&accounts).iter().map(|cfg| {
             json!({"provider":cfg.account.provider,"suggestedId":cfg.account.id,"state":"available"})
         }).collect();
-        if antigravity::locate_binary().is_some() {
+        if antigravity::locate_binary(None).is_some() {
             sources.push(json!({"provider":"antigravity","suggestedId":antigravity::LOCAL_ACCOUNT_ID,"state":"installed"}));
         }
         return Ok(json!({"ok":true,"operation":"source.discover","sources":sources}));
@@ -305,7 +329,45 @@ fn execute(args: &[String]) -> Result<Value> {
     }
 
     let (config, previous) = match operation.as_str() {
-        "harness.add" => (harness(&opts)?, None),
+        "harness.add" => {
+            let mut config = harness_identity(&opts)?;
+            config.harness = Some(harness_transport(&opts)?);
+            (config, None)
+        }
+        "harness.update" => {
+            let id = opts.require("--id")?;
+            let current = accounts
+                .iter()
+                .find(|cfg| cfg.account.id == id && cfg.harness.is_some())
+                .ok_or("ACCOUNT_NOT_FOUND")?;
+            if opts
+                .get("--provider")
+                .is_some_and(|provider| provider != current.account.provider)
+            {
+                return Err("INVALID_PROVIDER");
+            }
+            let mut changed = current.clone();
+            if let Some(name) = opts.get("--name") {
+                changed.account.name = name.into();
+                changed.account.alias = name.chars().take(20).collect();
+            }
+            if [
+                "--exec",
+                "--file",
+                "--url",
+                "--auth-header-env",
+                "--args-json",
+                "--template",
+                "--protocol",
+                "--timeout",
+            ]
+            .iter()
+            .any(|flag| opts.get(flag).is_some())
+            {
+                changed.harness = Some(harness_transport(&opts)?);
+            }
+            (changed, Some(current))
+        }
         "account.add" => (add_account(&opts, &accounts)?, None),
         _ => {
             let id = opts.require("--id")?;
@@ -326,6 +388,9 @@ fn execute(args: &[String]) -> Result<Value> {
             {
                 changed.credential = auth(&opts, &changed.account.provider, id)?;
             }
+            if let Some(path) = opts.get("--cli-path") {
+                changed.cli_path = cli_path(&changed.account.provider, path)?;
+            }
             (changed, Some(current))
         }
     };
@@ -338,7 +403,12 @@ fn execute(args: &[String]) -> Result<Value> {
         return Err("ACCOUNT_ALREADY_EXISTS");
     }
     let probe = config.enabled
-        && previous.is_none_or(|old| old.credential != config.credential || !old.enabled);
+        && previous.is_none_or(|old| {
+            old.credential != config.credential
+                || old.cli_path != config.cli_path
+                || old.harness != config.harness
+                || !old.enabled
+        });
     let observation = if probe && !opts.dry_run() {
         let mut configs: Vec<_> = accounts
             .iter()
@@ -379,21 +449,37 @@ fn execute(args: &[String]) -> Result<Value> {
 
 fn add_account(opts: &Options<'_>, existing: &[AccountConfig]) -> Result<AccountConfig> {
     let provider = opts.require("--provider")?;
-    if !matches!(
-        provider,
-        "codex" | "opencode-go" | "opendesign" | "deepseek" | antigravity::PROVIDER
-    ) {
+    if !local::BUILTIN_PROVIDERS.contains(&provider) {
         return Err("INVALID_PROVIDER");
     }
+    let tool = opts
+        .get("--cli-path")
+        .map(|path| cli_path(provider, path))
+        .transpose()?
+        .flatten();
     let local_auth = opts.get("--auth").unwrap_or("local") == "local"
         && opts.get("--key-env").is_none()
         && opts.get("--profile").is_none();
     if local_auth {
         let mut config = if provider == antigravity::PROVIDER {
-            if antigravity::locate_binary().is_none() {
+            if antigravity::locate_binary(tool.as_deref()).is_none() {
                 return Err("ACCOUNT_AUTH_FAILED");
             }
             local::antigravity_account()
+        } else if provider == "codex" && tool.is_some() {
+            if existing
+                .iter()
+                .any(|cfg| cfg.credential == CredentialRef::LocalCodex && cfg.harness.is_none())
+            {
+                return Err("ACCOUNT_ALREADY_EXISTS");
+            }
+            local::local_account(
+                "codex",
+                "codex-local",
+                "Codex",
+                600,
+                CredentialRef::LocalCodex,
+            )
         } else {
             local::discover_local_accounts(existing)
                 .into_iter()
@@ -406,6 +492,7 @@ fn add_account(opts: &Options<'_>, existing: &[AccountConfig]) -> Result<Account
         if let Some(alias) = opts.get("--alias") {
             config.account.alias = alias.into();
         }
+        config.cli_path = tool;
         return Ok(config);
     }
     let id = opts.get("--id").map(str::to_owned).unwrap_or_else(|| {
@@ -415,13 +502,31 @@ fn add_account(opts: &Options<'_>, existing: &[AccountConfig]) -> Result<Account
             .unwrap()
     });
     let title = provider_meta(provider).name;
-    Ok(local::local_account(
+    let mut config = local::local_account(
         provider,
         &id,
         opts.get("--alias").unwrap_or(&title),
         0,
         auth(opts, provider, &id)?,
-    ))
+    );
+    config.cli_path = tool;
+    Ok(config)
+}
+
+fn cli_path(provider: &str, value: &str) -> Result<Option<PathBuf>> {
+    let lookup = match provider {
+        "codex" => quota_adapters::codex::locate_binary,
+        antigravity::PROVIDER => antigravity::locate_binary,
+        _ => return Err("INVALID_CLI_PATH"),
+    };
+    if value == "auto" {
+        return Ok(None);
+    }
+    let path = PathBuf::from(value);
+    if !path.is_absolute() || lookup(Some(&path)).is_none() {
+        return Err("INVALID_CLI_PATH");
+    }
+    Ok(Some(path))
 }
 
 fn auth(opts: &Options<'_>, provider: &str, id: &str) -> Result<CredentialRef> {
@@ -448,7 +553,20 @@ fn auth(opts: &Options<'_>, provider: &str, id: &str) -> Result<CredentialRef> {
     }
 }
 
-fn harness(opts: &Options<'_>) -> Result<AccountConfig> {
+fn harness_identity(opts: &Options<'_>) -> Result<AccountConfig> {
+    let id = opts.require("--id")?;
+    let name = opts.require("--name")?;
+    let provider = opts.get("--provider").unwrap_or("harness");
+    if !valid_id(provider) || local::BUILTIN_PROVIDERS.contains(&provider) {
+        return Err("INVALID_PROVIDER");
+    }
+    let alias: String = name.chars().take(20).collect();
+    let mut config = local::local_account(provider, id, &alias, 300, CredentialRef::None);
+    config.account.name = name.into();
+    Ok(config)
+}
+
+fn harness_transport(opts: &Options<'_>) -> Result<HarnessConfig> {
     if opts
         .get("--protocol")
         .is_some_and(|protocol| protocol != "quota-snapshot-v1")
@@ -458,12 +576,11 @@ fn harness(opts: &Options<'_>) -> Result<AccountConfig> {
     {
         return Err("INVALID_HARNESS");
     }
-    let id = opts.require("--id")?;
-    let name = opts.require("--name")?;
-    let alias: String = name.chars().take(20).collect();
-    let mut config = local::local_account("harness", id, &alias, 300, CredentialRef::None);
-    config.account.name = name.into();
     let auth_env = opts.get("--auth-header-env");
+    let args = opts
+        .get("--args-json")
+        .map(|raw| serde_json::from_str::<Vec<String>>(raw).map_err(|_| "INVALID_HARNESS"))
+        .transpose()?;
     let file = |arg: &str| {
         let path = PathBuf::from(arg);
         if path.is_absolute() && path.is_file() {
@@ -472,25 +589,60 @@ fn harness(opts: &Options<'_>) -> Result<AccountConfig> {
             Err("INVALID_HARNESS")
         }
     };
-    config.harness = Some(
-        match (opts.get("--exec"), opts.get("--file"), opts.get("--url")) {
-            (Some(exe), None, None) if auth_env.is_none() => HarnessConfig::Cli {
+    let (template, transport) = match (opts.get("--exec"), opts.get("--file"), opts.get("--url")) {
+        (Some(exe), None, None) if auth_env.is_none() => (
+            "command",
+            HarnessConfig::Cli {
                 executable: file(exe)?,
-                args: vec![],
+                args: args.unwrap_or_default(),
             },
-            (None, Some(path), None) if auth_env.is_none() => {
-                HarnessConfig::File { path: file(path)? }
-            }
-            (None, None, Some(url)) if !url.contains(['@', '?', '#']) => HarnessConfig::Http {
+        ),
+        (None, Some(path), None) if auth_env.is_none() && args.is_none() => {
+            ("file", HarnessConfig::File { path: file(path)? })
+        }
+        (None, None, Some(url)) if args.is_none() && !url.contains(['@', '?', '#']) => (
+            "http",
+            HarnessConfig::Http {
                 url: url.into(),
                 auth_header_env: auth_env.map(str::to_owned),
             },
-            _ => return Err("INVALID_HARNESS"),
-        },
-    );
-    Ok(config)
+        ),
+        _ => return Err("INVALID_HARNESS"),
+    };
+    if opts
+        .get("--template")
+        .is_some_and(|expected| expected != template)
+    {
+        return Err("INVALID_HARNESS");
+    }
+    Ok(transport)
 }
 
+fn source_templates() -> Value {
+    let schema: Value = serde_json::from_str(include_str!(
+        "../../../contracts/quota-snapshot.v1.schema.json"
+    ))
+    .expect("quota snapshot schema");
+    json!({
+        "ok": true,
+        "operation": "source.templates",
+        "builtIn": local::BUILTIN_PROVIDERS,
+        "protocol": "quota-snapshot-v1",
+        "schema": schema,
+        "starter": ["aqd", "harness", "template", "--id", "my-ai", "--name", "My AI", "--provider", "my-provider", "--json"],
+        "templates": [
+            {"id":"file","arguments":["--template","file","--file","<absolute-quota.json>"]},
+            {"id":"http","arguments":["--template","http","--url","https://example.com/quota"], "optional":["--auth-header-env","<ENV_NAME>"]},
+            {"id":"command","arguments":["--template","command","--exec","<absolute-executable>"], "optional":["--args-json","[]"]}
+        ],
+        "add": ["aqd", "harness", "add", "--id", "my-ai", "--name", "My AI", "--provider", "my-provider", "--json"],
+        "notes": [
+            "Use an identical account.id and account.provider in the snapshot and add command.",
+            "The starter snapshot has no observation. Populate meters and timestamps from real usage, then mark it healthy.",
+            "Pass Authorization values by environment variable name. Keep secrets out of source URLs, arguments and snapshots."
+        ]
+    })
+}
 enum Reload {
     Accounts,
     Display,
@@ -523,6 +675,7 @@ fn storage_error(error: String) -> &'static str {
         "ACCOUNT_CONFLICT" => "ACCOUNT_CONFLICT",
         "invalid credential reference" => "INVALID_AUTH",
         "invalid harness credential reference" => "INVALID_HARNESS",
+        "invalid CLI path" => "INVALID_CLI_PATH",
         _ => "STORAGE_UNAVAILABLE",
     }
 }
@@ -546,6 +699,9 @@ fn message(code: &str) -> &'static str {
         }
         "INVALID_AUTH" => {
             "Specify a compatible credential reference. Keep the secret outside the command."
+        }
+        "INVALID_CLI_PATH" => {
+            "Specify an installed Codex or Antigravity executable by absolute path."
         }
         _ => "Check the command and required options with aqd --help.",
     }

@@ -1,8 +1,12 @@
-use std::{collections::HashMap, time::Instant};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Instant,
+};
 
 use chrono::Utc;
 pub use quota_adapters::local::{antigravity_account, discover_local_accounts};
-use quota_adapters::{antigravity, credentials};
+use quota_adapters::{antigravity, codex, credentials, local::BUILTIN_PROVIDERS};
 use quota_core::{
     config::{AccountConfig, CredentialRef, HarnessConfig, WindowPrefs},
     display::{DisplayCatalog, DisplayConfig},
@@ -102,7 +106,7 @@ pub enum HarnessKind {
     File,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AccountForm {
     pub open: bool,
     pub editing_id: Option<String>,
@@ -110,10 +114,12 @@ pub struct AccountForm {
     pub alias: String,
     pub name: String,
     pub provider: String,
+    pub custom_provider: String,
     pub enabled: bool,
     pub poll_seconds: String,
     pub ttl_seconds: String,
     pub base_url: String,
+    pub cli_path: String,
     pub cred_kind: CredentialKind,
     pub cred_env_var: String,
     pub cred_profile_path: String,
@@ -140,6 +146,7 @@ impl AccountForm {
             "opencode-go" => (CredentialKind::LocalOpenCodeGo, "300"),
             "opendesign" => (CredentialKind::LocalOpenDesign, "300"),
             antigravity::PROVIDER => (CredentialKind::None, "300"),
+            "harness" => (CredentialKind::None, "300"),
             _ => (CredentialKind::WindowsCredential, "300"),
         };
         Self {
@@ -149,15 +156,21 @@ impl AccountForm {
             alias: String::new(),
             name: String::new(),
             provider: provider.into(),
+            custom_provider: String::new(),
             enabled: true,
             poll_seconds: poll_seconds.into(),
             ttl_seconds: "1200".into(),
             base_url: String::new(),
+            cli_path: String::new(),
             cred_kind,
             cred_env_var: String::new(),
             cred_profile_path: String::new(),
             cred_secret_input: String::new(),
-            harness_kind: HarnessKind::None,
+            harness_kind: if provider == "harness" {
+                HarnessKind::File
+            } else {
+                HarnessKind::None
+            },
             harness_executable: String::new(),
             harness_args: String::new(),
             harness_url: String::new(),
@@ -187,6 +200,15 @@ impl AccountForm {
         self.provider != "opendesign"
             && self.provider != antigravity::PROVIDER
             && self.cred_kind != CredentialKind::LocalOpenCodeGo
+    }
+
+    pub fn is_external(&self) -> bool {
+        !BUILTIN_PROVIDERS.contains(&self.provider.as_str())
+    }
+
+    pub fn tool_path(&self) -> Option<&Path> {
+        let path = self.cli_path.trim();
+        (!path.is_empty()).then(|| Path::new(path))
     }
 
     pub fn from_config(config: &AccountConfig) -> Self {
@@ -236,7 +258,7 @@ impl AccountForm {
             Some(HarnessConfig::Cli { executable, args }) => (
                 HarnessKind::Cli,
                 executable.to_string_lossy().into_owned(),
-                args.join(" "),
+                serde_json::to_string(args).expect("string arguments serialize"),
                 String::new(),
                 String::new(),
                 String::new(),
@@ -268,10 +290,15 @@ impl AccountForm {
             alias: config.account.alias.clone(),
             name: config.account.name.clone(),
             provider: config.account.provider.clone(),
+            custom_provider: String::new(),
             enabled: config.enabled,
             poll_seconds: config.poll_seconds.to_string(),
             ttl_seconds: config.ttl_seconds.to_string(),
             base_url: config.base_url.clone().unwrap_or_default(),
+            cli_path: config
+                .cli_path
+                .as_ref()
+                .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
             cred_kind,
             cred_env_var,
             cred_profile_path,
@@ -289,7 +316,18 @@ impl AccountForm {
         &self,
         existing: &[AccountConfig],
     ) -> Result<(AccountConfig, Option<String>), String> {
-        let provider = self.provider.trim().to_owned();
+        let external = self.is_external();
+        let provider = if self.provider == "harness" && !self.custom_provider.trim().is_empty() {
+            self.custom_provider.trim().to_owned()
+        } else {
+            self.provider.clone()
+        };
+        if external && BUILTIN_PROVIDERS.contains(&provider.as_str()) {
+            return Err("此来源 ID 属于内置平台。请选择其他 ID。".into());
+        }
+        if external && self.harness_kind == HarnessKind::None {
+            return Err("请选择文件、接口或命令作为用量来源。".into());
+        }
         if self.editing_id.as_deref() != Some(antigravity::LOCAL_ACCOUNT_ID)
             && self.id.trim() == antigravity::LOCAL_ACCOUNT_ID
         {
@@ -345,6 +383,22 @@ impl AccountForm {
         }
         let base = self.base_url.trim();
         let base_url = (self.supports_base_url() && !base.is_empty()).then(|| base.to_owned());
+        let cli_path = if let Some(path) = self.tool_path() {
+            if !path.is_absolute() {
+                return Err("请填写 CLI 程序的绝对路径。".into());
+            }
+            let found = match provider.as_str() {
+                "codex" => codex::locate_binary(Some(path)),
+                antigravity::PROVIDER => antigravity::locate_binary(Some(path)),
+                _ => None,
+            };
+            if found.is_none() {
+                return Err("找不到所选的 CLI。请选择本机已安装的可执行文件。".into());
+            }
+            Some(path.to_path_buf())
+        } else {
+            None
+        };
         if let Some(url) = &base_url {
             if !url.starts_with("https://")
                 && !url.starts_with("http://127.0.0.1")
@@ -411,7 +465,7 @@ impl AccountForm {
                     return Err("请填写 Codex Profile 目录的绝对路径。".into());
                 }
                 CredentialRef::ProfilePath {
-                    path: std::path::PathBuf::from(path),
+                    path: PathBuf::from(path),
                 }
             }
         };
@@ -419,16 +473,18 @@ impl AccountForm {
             HarnessKind::None => None,
             HarnessKind::Cli => {
                 let exe = self.harness_executable.trim();
-                if exe.is_empty() {
+                if !Path::new(exe).is_absolute() {
                     return Err("请填写本地命令的可执行文件绝对路径。".into());
                 }
-                let args = self
-                    .harness_args
-                    .split_whitespace()
-                    .map(str::to_owned)
-                    .collect();
+                let raw_args = self.harness_args.trim();
+                let args = if raw_args.starts_with('[') {
+                    serde_json::from_str(raw_args)
+                        .map_err(|_| "命令参数必须是 JSON 字符串数组。")?
+                } else {
+                    raw_args.split_whitespace().map(str::to_owned).collect()
+                };
                 Some(HarnessConfig::Cli {
-                    executable: std::path::PathBuf::from(exe),
+                    executable: PathBuf::from(exe),
                     args,
                 })
             }
@@ -436,6 +492,13 @@ impl AccountForm {
                 let url = self.harness_url.trim();
                 if url.is_empty() {
                     return Err("请填写提供用量 JSON 的 Web 地址。".into());
+                }
+                if url.contains(['@', '?', '#'])
+                    && !old.is_some_and(|config| matches!(
+                        &config.harness, Some(HarnessConfig::Http { url: saved, .. }) if saved == url
+                    ))
+                {
+                    return Err("请使用干净的用量接口地址。授权信息通过下方环境变量传入。".into());
                 }
                 let auth_header_env = (!self.harness_auth_env.trim().is_empty())
                     .then(|| self.harness_auth_env.trim().to_owned());
@@ -446,11 +509,11 @@ impl AccountForm {
             }
             HarnessKind::File => {
                 let path = self.harness_file.trim();
-                if path.is_empty() {
+                if !Path::new(path).is_absolute() {
                     return Err("请填写用量 JSON 文件的绝对路径。".into());
                 }
                 Some(HarnessConfig::File {
-                    path: std::path::PathBuf::from(path),
+                    path: PathBuf::from(path),
                 })
             }
         };
@@ -461,6 +524,7 @@ impl AccountForm {
                 credential,
                 harness,
                 base_url,
+                cli_path,
                 poll_seconds,
                 ttl_seconds,
             },
@@ -481,6 +545,7 @@ fn available_name(base: &str, used: impl Fn(&str) -> bool, separator: &str) -> S
 
 pub struct Model {
     pub demo_open: bool,
+    pub profile_isolated: bool,
     pub mock_batch: Batch,
     pub configured_configs: Vec<AccountConfig>,
     pub configured_snapshots: HashMap<String, QuotaSnapshot>,
@@ -553,6 +618,7 @@ impl Model {
         ));
         Self {
             demo_open: false,
+            profile_isolated: false,
             mock_batch,
             configured_configs,
             configured_snapshots,
@@ -719,6 +785,7 @@ mod tests {
             credential: CredentialRef::None,
             harness: None,
             base_url: None,
+            cli_path: None,
             poll_seconds: 300,
             ttl_seconds: 1200,
         });

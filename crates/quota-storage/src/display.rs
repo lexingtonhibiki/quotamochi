@@ -80,6 +80,7 @@ impl Storage {
                 before.credential != edit.candidate.credential
                     || before.harness != edit.candidate.harness
                     || before.base_url != edit.candidate.base_url
+                    || before.cli_path != edit.candidate.cli_path
                     || (!before.enabled && edit.candidate.enabled)
             });
             if rebind {

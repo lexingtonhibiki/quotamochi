@@ -32,6 +32,10 @@ pub fn open_json_file(owner: Option<HWND>) -> Option<PathBuf> {
     file_dialog(owner, None, "JSON (*.json)\0*.json\0", "json")
 }
 
+pub fn open_executable(owner: Option<HWND>) -> Option<PathBuf> {
+    file_dialog(owner, None, "Windows executable (*.exe)\0*.exe\0", "exe")
+}
+
 pub fn open_png_file(owner: Option<HWND>) -> Option<PathBuf> {
     file_dialog(owner, None, "PNG (*.png)\0*.png\0", "png")
 }

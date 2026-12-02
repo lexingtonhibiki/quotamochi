@@ -80,7 +80,8 @@ async fn read(
         CredentialRef::LocalCodex => local_login_home().ok_or(Fault::Auth("auth_required"))?,
         _ => validate_profile_path(config, accounts).map_err(Fault::Adapter)?,
     };
-    let executable = locate_binary(override_bin).ok_or(Fault::Adapter("process_unavailable"))?;
+    let executable = locate_binary(override_bin.or(config.cli_path.as_deref()))
+        .ok_or(Fault::Adapter("process_unavailable"))?;
     let mut child = isolated_command(&executable)
         .args(["app-server", "-c", r#"cli_auth_credentials_store="file""#])
         .env("CODEX_HOME", profile)
@@ -93,7 +94,7 @@ async fn read(
     normalize(limits)
 }
 
-fn locate_binary(override_bin: Option<&Path>) -> Option<PathBuf> {
+pub fn locate_binary(override_bin: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = override_bin {
         return native_executable(path);
     }

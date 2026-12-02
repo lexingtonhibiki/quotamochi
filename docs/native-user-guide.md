@@ -5,7 +5,7 @@
 ## 1. 安装与启动
 
 ### 方式 A：运行安装程序
-运行 `QuotaMochi-1.0.0-windows-x86_64-setup.exe`。向导提供简体中文、繁体中文和英语，首次安装可选择目录，默认是 `%LOCALAPPDATA%\Programs\QuotaMochi`。原地升级沿用现有目录并保留本机配置。桌面客户端界面为简体中文。
+运行 [最新发行版](https://github.com/lexingtonhibiki/quotamochi/releases/latest) 的 Windows 安装包。向导提供简体中文、繁体中文和英语，首次安装可选择目录，默认是 `%LOCALAPPDATA%\Programs\QuotaMochi`。原地升级沿用现有目录并保留本机配置。桌面客户端界面为简体中文。
 
 - **QuotaMochi**：打开详细看板（`--dashboard`）
 - **QuotaMochi (悬浮窗)**：打开紧凑悬浮组件（`--widget`）
@@ -32,12 +32,14 @@
 
 账号、主题和额度快照默认保存在 `%LOCALAPPDATA%\AIQuotaDashboardNative\quota.db`，组件布局保存在同目录的 `native-layout.json`。设置环境变量 `AI_QUOTA_PROFILE_DIR=<绝对路径>` 可使用独立配置目录。
 
+账号页会标明独立配置档。日常配置可以从开始菜单打开 QuotaMochi。主题试播使用主题工作室自己的示例额度，版本检查使用独立的设置文件。
+
 ## 2. 首次启动与双视图协同
 
 1. 首次使用默认配置时，应用会尝试发现 OpenCode Go 保存的账号和环境变量、OpenDesign 的 Vela 登录、DeepSeek 环境变量及当前用户的 Codex CLI 登录。有可用连接时自动创建相应账号并采集用量。没有可用连接时，总览提供账号设置入口。用 `AI_QUOTA_PROFILE_DIR` 选择独立目录时，可显式点击「接入本机」。
 2. 总览把每个账号、模型额度组或独立余额列为一项。5h、1w、1m 各用固定列，缺少的窗口显示短横线。OpenDesign 等按时间窗口重置的积分显示百分比，余额保留原币种或单位。Codex 备用 Credits 默认收起，可在总览勾选。紧迫阈值默认 10%，由主题工作室调节，余额保持中性色。
 3. 点击顶部 **「悬浮窗」** 打开紧凑账本，单击额度行可打开总览详情。
-   - **拖拽顶部标题区**：支持工作区边缘 12dp 自动吸附，可在「主题工作室」关闭。
+   - **把标题栏拖到工作区边缘并松手**。左右收成竖向把手，上下沿边展开成横向把手。收起和展开沿停靠位置播放短促的粒子反馈。悬停时箭头会亮起，点击把手或从托盘打开可恢复原来的尺寸。可在「…」中关闭「贴边收起」，也可在主题工作室关闭边缘自动吸附。
    - **拖拽右下角**：调整悬浮窗大小。窗口记住尺寸，可纵向滚动查看更多账号。
    - **「…」设置**可逐项选择要常驻的额度、调整透明度和切换重置时间。点色块为账号选色，点「还原」可恢复主题色。同账号的模型组在悬浮窗、总览和主题预览中使用同一颜色。
    - 点击标题栏的 **`1m −` / `1m +`** 收起或展开月额度列。悬浮窗与总览共用这个设置，重启后仍然有效。
@@ -61,14 +63,14 @@
 在 **「账号与连接」** 查看连接结果。已经在电脑上登录的平台，可以先用 **「接入本机」**，也可以点 **「添加账号」** 选择平台。手动添加时，账号昵称选填，添加后可随时点「测试连接」。点「查看演示」可进入独立场景。返回总览顶部的「退出」按钮可回到自己的账号。
 
 - **OpenCode Go** 可用本机登录或粘贴 API 密钥，给不同账号起容易区分的昵称。「接入本机」也能读取 OpenCode 保存的账号及 `OpenCodeGoKeyG`，分别显示为「OpenCode Go」和「OpenCode GoG」。
-- **DeepSeek API** 可直接粘贴 API 密钥。已设置 `DEEPSEEK_API_KEY` 时也可从「接入本机」发现。余额显示官方返回的币种。
-- **Codex** 选择「使用本机登录」即可复用已登录的 CLI。已有单独的 `CODEX_HOME` 时，可在高级设置中选择「独立目录」。
+- **DeepSeek API** 通过表单里的入口在 DeepSeek 开放平台创建密钥，再粘贴到应用。保存后只显示已保存状态。已设置 `DEEPSEEK_API_KEY` 时也可从「接入本机」发现。
+- **Codex** 选择「使用本机登录」即可复用已登录的 CLI。首次使用可打开登录窗口。已有单独的 `CODEX_HOME` 时，可选择该目录里的 `auth.json`，应用只记录目录。CLI 放在自定义位置时可浏览选择可执行文件。
 - **OpenDesign** 可以复用本机的 Vela 登录。要添加另一个账号，选择 **「添加账号 → OpenDesign → 粘贴额度授权密钥」**，粘贴已开通用量权限、以 `vela_ctrl_` 开头的密钥，再点「连接账号」。`sk-amr-` 开头的 Cloud API 密钥用于调用模型。额度授权存放在 Windows 安全存储，每个账号独立保存。 [官方额度规格](https://github.com/nexu-io/open-design/blob/main/specs/current/coding-plan-client-billing.md) · [Cloud API](https://open-design.ai/help/cloud-api/)
-- **Antigravity** 在本机 Antigravity CLI 完成 Google 登录后，选择 **「添加账号 → Antigravity → 连接 Antigravity」**。账本的 Agy-Gemini 和 Agy-Others 各有一行，两组可分别勾选和排序。读数通过官方用量命令自动刷新。 [官方安装与登录](https://antigravity.google/docs/cli) · [官方用量文档](https://antigravity.google/docs/cli/commands/usage)
+- **Antigravity** 可自动查找 CLI，也可浏览选择它的位置。通过表单的登录按钮完成 Google 登录后，点「连接 Antigravity」。Agy-Gemini 和 Agy-Others 各占一行，可分别勾选和排序。 [官方安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
 
 ### 外部用量来源（Harness）
 
-如果你已经有一个脚本或服务能查询其他平台的额度，可以让仪表盘读它输出的用量。入口在添加或编辑账号的「高级设置」。本地文件读取保存好的 JSON，本地命令读取程序打印的 JSON，Web 地址读取接口返回的 JSON。常用平台直接使用上面的连接步骤。 [外部用量格式](native-adapters.md#harness)
+在「添加账号」中选择「自定义来源」，可用 JSON 文件、HTTP 接口或本地命令接入其他工具。用量数据使用同一份 QuotaSnapshot v1 格式。选择本地 JSON 时，应用可以带入其中的账号 ID、来源 ID 和昵称。 [外部用量格式](native-adapters.md#harness)
 
 > 应用通过已有登录、环境变量或 Windows 凭据管理器读取凭据。SQLite 保存凭据引用和规范化额度快照，审计日志只保存脱敏事件。
 
@@ -86,6 +88,7 @@
 
 ```powershell
 ./aqd.exe source discover --json
+./aqd.exe source templates --json
 ./aqd.exe account list --json
 ./aqd.exe account add --provider antigravity --auth local --json
 ./aqd.exe account add --provider opencode-go --id ocg-work --alias '工作账号' --auth env --key-env MY_OPENCODE_KEY --json
@@ -98,8 +101,10 @@
 
 添加或切换认证方式时，CLI 先做一次额度采集。成功后保存并通知正在运行的桌面应用。修改支持 `--dry-run` 和 `--if-revision`。自动化可先读 `display order --json`，用返回的 `revision` 提交，遇到 `DISPLAY_REVISION_CONFLICT` 时重新读取。
 
-自定义来源可用 `aqd harness add --id my-agent --name 'My Agent' --file 'C:\Tools\quota.json' --protocol quota-snapshot-v1 --json`。也可指定 `--exec` 或 `--url`。外部输出的账号 ID 应与 `--id` 一致，提供方为 `harness`。例子中的 `MY_OPENCODE_KEY` 是环境变量名称，密钥值应存放在环境或 Windows 安全存储。 [额度快照与 Harness 协议](native-adapters.md#harness)
+`aqd source templates --json` 提供三类接入参数及完整 JSON Schema。用 `aqd harness template --id my-ai --name "我的用量" --provider my-tool --json` 生成无观测值的起始 JSON。由你的工具填入实测值并写入文件，再运行 `aqd harness add --template file --id my-ai --name "我的用量" --provider my-tool --file <绝对路径> --json`。已有自定义账号可用 `aqd harness update` 变更来源。
 
 ## 7. 关于与更新
 
-在总览顶部打开「关于」，点击「检查更新」即可查询 QuotaMochi 的最新正式版本。也可以更换为其他公开 GitHub 仓库名 `owner/repository` 或其 Releases 链接。默认手动检查，可勾选「启动时检查更新」。发现新版时，应用会提供发布页入口，由你决定是否下载并安装。 [QuotaMochi 最新发布](https://github.com/lexingtonhibiki/quotamochi/releases/latest)
+在总览顶部打开「关于」，点击「检查更新」可查询 QuotaMochi 的最新正式版本。默认手动检查，也可勾选「启动时检查更新」。发现新版后，页面会提供发布页入口，下载和安装由你决定。 [QuotaMochi 最新发布](https://github.com/lexingtonhibiki/quotamochi/releases/latest)
+
+自行构建时，开发者可在编译前设定 `AQD_RELEASE_REPOSITORY=owner/repo`，为该构建指定版本来源。

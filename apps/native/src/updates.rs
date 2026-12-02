@@ -7,23 +7,17 @@ use serde::{Deserialize, Serialize};
 const FILE: &str = "native-release.json";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-pub struct Settings {
-    pub repository: String,
-    pub check_on_startup: bool,
+pub fn release_repository() -> String {
+    option_env!("AQD_RELEASE_REPOSITORY")
+        .and_then(repository)
+        .or_else(|| repository(env!("CARGO_PKG_REPOSITORY")))
+        .expect("valid workspace GitHub repository")
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            repository: option_env!("AQD_RELEASE_REPOSITORY")
-                .or(Some("lexingtonhibiki/quotamochi"))
-                .and_then(repository)
-                .unwrap_or_default(),
-            check_on_startup: false,
-        }
-    }
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub check_on_startup: bool,
 }
 
 impl Settings {
@@ -33,20 +27,7 @@ impl Settings {
             .ok()
             .and_then(|file| file.take(2048).read_to_end(&mut content).ok())
             .and_then(|_| serde_json::from_slice::<Self>(&content).ok())
-            .and_then(|settings| settings.normalized().ok())
             .unwrap_or_default()
-    }
-
-    pub fn normalized(&self) -> Result<Self, &'static str> {
-        let repo = if self.repository.trim().is_empty() {
-            String::new()
-        } else {
-            repository(&self.repository).ok_or("请输入 GitHub 仓库名或 Releases 链接。")?
-        };
-        Ok(Self {
-            check_on_startup: self.check_on_startup && !repo.is_empty(),
-            repository: repo,
-        })
     }
 
     pub fn save(&self, directory: &Path) -> Result<(), &'static str> {
@@ -69,17 +50,31 @@ pub enum Status {
 #[derive(Default)]
 pub struct Updates {
     pub settings: Settings,
-    pub draft: Settings,
     pub status: Status,
 }
 
 impl Updates {
     pub fn load(directory: &Path) -> Self {
-        let settings = Settings::load(directory);
         Self {
-            draft: settings.clone(),
-            settings,
+            settings: Settings::load(directory),
             status: Status::Idle,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_repository_edits_do_not_override_build_settings() {
+        let legacy = r#"{"repository":"","checkOnStartup":true}"#;
+        let settings: Settings = serde_json::from_str(legacy).unwrap();
+        assert!(settings.check_on_startup);
+        assert_eq!(
+            serde_json::to_string(&settings).unwrap(),
+            r#"{"checkOnStartup":true}"#
+        );
+        assert!(!release_repository().is_empty());
     }
 }

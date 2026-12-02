@@ -111,6 +111,28 @@ try {
     $app = Start-Native
     $restarted = Get-State
     Check 'order_and_widget_choice_survive_restart' ($restarted.displayRevision -eq $rename.revision -and ($restarted.displayOrder -join ',') -eq "$b,$a" -and ($restarted.widgetDisplayOrder -join ',') -eq $a)
+    $templates = Invoke-Aqd source templates
+    Check 'machine_readable_source_templates' ($templates.ok -and ($templates.templates.id -join ',') -eq 'file,http,command' -and $templates.schema.properties.schemaVersion.const -eq 1)
+    $custom = & $cli harness template --id qa-custom --name 'Custom usage' --provider my-tool --json | ConvertFrom-Json
+    $templateCode = $LASTEXITCODE
+    Check 'starter_snapshot_has_no_observed_usage' ($templateCode -eq 0 -and $custom.account.provider -eq 'my-tool' -and $null -eq $custom.observedAt -and $custom.meters.Count -eq 0)
+    $custom.status = 'healthy'
+    $custom.problem = $null
+    $custom.observedAt = $stamp
+    $custom.attemptedAt = $stamp
+    $custom.meters = @($fixtures[0].meters[0])
+    $customPath = Join-Path $testDir 'custom.json'
+    [IO.File]::WriteAllText($customPath, ($custom | ConvertTo-Json -Depth 12))
+    $added = Invoke-Aqd harness add --id qa-custom --name 'Custom usage' --provider my-tool --template file --file $customPath
+    $updated = Invoke-Aqd harness update --id qa-custom --name 'Updated usage' --if-revision $added.revision
+    $read = (Invoke-Aqd account list).accounts | Where-Object { $_.id -eq 'qa-custom' }
+    Check 'custom_provider_name_and_snapshot_survive_cli_update' ($added.ok -and $updated.ok -and $updated.desktopNotified -and $read.provider -eq 'my-tool' -and $read.alias -eq 'Updated usage')
+    $themePath = Join-Path $repo 'contracts/fixtures/theme.v1.default.json'
+    & $native --import-theme $themePath --theme --preview-burn | Out-Null
+    $themeCode = $LASTEXITCODE
+    & $native --accounts | Out-Null
+    $accountsState = Get-State
+    Check 'theme_and_particle_preview_keep_configured_accounts' ($themeCode -eq 0 -and $accountsState.view -eq 'accounts' -and $accountsState.dataMode -eq 'configured' -and $accountsState.configuredAccountsCount -eq 3 -and $accountsState.displayRevision -eq $updated.revision)
     $result.passed = $true
 } catch {
     $result.error = $_.Exception.Message

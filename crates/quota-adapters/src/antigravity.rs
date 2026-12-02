@@ -1,4 +1,9 @@
-use std::{env, path::PathBuf, process::Stdio, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
 
 use chrono::{DateTime, Utc};
 use quota_core::{
@@ -82,12 +87,20 @@ struct Bucket {
     disabled: bool,
 }
 
-pub fn locate_binary() -> Option<PathBuf> {
+pub fn locate_binary(override_bin: Option<&Path>) -> Option<PathBuf> {
+    if let Some(path) = override_bin {
+        return native_executable(path);
+    }
     let path = env::var_os("PATH").unwrap_or_default();
     let name = if cfg!(windows) { "agy.exe" } else { "agy" };
     let local =
         env::var_os("LOCALAPPDATA").map(|dir| PathBuf::from(dir).join("agy/bin").join(name));
-    let home = env::home_dir().map(|dir| dir.join(".gemini/bin").join(name));
+    let home = env::home_dir().into_iter().flat_map(|dir| {
+        [
+            dir.join(".gemini/bin").join(name),
+            dir.join(".local/bin").join(name),
+        ]
+    });
     local
         .into_iter()
         .chain(home)
@@ -101,11 +114,17 @@ pub fn locate_binary() -> Option<PathBuf> {
 
 pub async fn fetch(config: &AccountConfig) -> FetchOutcome {
     let attempted_at = Utc::now();
-    sample(config, Source::Live, attempted_at, read_usage().await)
+    sample(
+        config,
+        Source::Live,
+        attempted_at,
+        read_usage(config.cli_path.as_deref()).await,
+    )
 }
 
-async fn read_usage() -> Result<Vec<Meter>, Fault> {
-    let executable = locate_binary().ok_or(Fault::Adapter("antigravity_cli_missing"))?;
+async fn read_usage(override_bin: Option<&Path>) -> Result<Vec<Meter>, Fault> {
+    let executable =
+        locate_binary(override_bin).ok_or(Fault::Adapter("antigravity_cli_missing"))?;
     let mut command = isolated_command(&executable);
     // AGY uses the current Windows user's own login. The child needs only the profile
     // directories, not the dashboard's provider API keys and other environment values.

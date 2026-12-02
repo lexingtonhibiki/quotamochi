@@ -3,6 +3,47 @@ use super::*;
 use quota_core::{config::DataMode, Batch};
 
 #[test]
+fn adding_discovered_accounts_keeps_existing_names_and_observations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut storage = Storage::open(dir.path()).unwrap();
+    let mut demo = Batch::demo_at(Utc::now()).accounts;
+    let original = demo.remove(0);
+    let config = |account| AccountConfig {
+        account,
+        enabled: true,
+        credential: CredentialRef::None,
+        harness: None,
+        base_url: None,
+        cli_path: None,
+        poll_seconds: 300,
+        ttl_seconds: 800,
+    };
+    storage
+        .save_account_config(&config(original.account.clone()))
+        .unwrap();
+    storage.save_snapshot(&original).unwrap();
+    let mut duplicate = original.account.clone();
+    duplicate.alias = "discovered".into();
+    assert_eq!(
+        storage
+            .add_account_configs(&[config(duplicate), config(demo.remove(0).account)])
+            .unwrap(),
+        1
+    );
+    let accounts = storage.account_configs().unwrap();
+    let existing = accounts
+        .iter()
+        .find(|item| item.account.id == original.account.id)
+        .unwrap();
+    assert_eq!(existing.account.alias, original.account.alias);
+    assert_eq!(accounts.len(), 2);
+    assert_eq!(
+        storage.snapshots().unwrap()[0].account.id,
+        original.account.id
+    );
+}
+
+#[test]
 fn database_uses_wal_and_persists_each_record_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Storage::open(dir.path()).unwrap();
@@ -30,6 +71,7 @@ fn database_uses_wal_and_persists_each_record_across_reopen() {
         },
         harness: None,
         base_url: None,
+        cli_path: None,
         poll_seconds: 0,
         ttl_seconds: 650,
     };

@@ -1,5 +1,5 @@
 use egui::{vec2, Align, Align2, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
-use quota_adapters::antigravity;
+use quota_adapters::{antigravity, codex, local::BUILTIN_PROVIDERS};
 use quota_core::{
     config::{AccountConfig, CredentialRef},
     format::provider_meta,
@@ -11,7 +11,7 @@ use super::{
     ledger::{self, observed_label, short_time, status_label},
     tokens::{font, number, semibold, Palette},
     widgets::{draw_notice, muted_text, problem_hint, section_title},
-    Action,
+    AccountFile, Action,
 };
 use crate::model::{AccountForm, CredentialKind, HarnessKind, Model};
 
@@ -57,7 +57,7 @@ pub fn draw(ui: &mut Ui, model: &mut Model, actions: &mut Vec<Action>) {
         p,
         false,
     )
-    .on_hover_text("检测现有提供方登录与环境变量")
+    .on_hover_text("复用其他 AI 工具在这台电脑上的登录和已配置的密钥")
     .clicked()
     {
         actions.push(Action::ConnectLocal);
@@ -78,13 +78,20 @@ pub fn draw(ui: &mut Ui, model: &mut Model, actions: &mut Vec<Action>) {
     let explanation = if model.is_demo() {
         "演示期间已暂停采集。"
     } else {
-        "已登录的平台可直接接入。也可以添加账号，填入该平台给你的密钥。"
+        "这台电脑已登录的工具可以直接接入。第一次连接可选择平台，按步骤登录或获取密钥。"
     };
     ui.label(
         RichText::new(explanation)
             .font(font(12.0))
             .color(p.secondary),
     );
+    if model.profile_isolated {
+        ui.label(
+            RichText::new("独立配置档 · 日常账号请从开始菜单打开 QuotaMochi。")
+                .font(font(12.0))
+                .color(p.warning),
+        );
+    }
     if model.account_notice.is_some() {
         draw_notice(ui, model.account_notice.as_ref());
     }
@@ -192,6 +199,7 @@ fn list(ui: &mut Ui, model: &mut Model, accounts: &[QuotaSnapshot], p: Palette) 
             "opendesign" => "账号授权",
             "codex" => "本机登录",
             antigravity::PROVIDER => "本机登录",
+            id if !BUILTIN_PROVIDERS.contains(&id) => "外部用量",
             _ => "密钥连接",
         };
         text(
@@ -332,7 +340,8 @@ fn detail(
                         .color(p.ink),
                 );
                 ui.add_space(6.0);
-                muted_text(ui, "接入本机账号，或选择提供方手动添加。", 13.0);
+                muted_text(ui, "已在这台电脑登录过 AI 工具？点「接入本机」。", 13.0);
+                muted_text(ui, "第一次用？在左边选平台，跟着登录或获取密钥。", 13.0);
                 return;
             };
             let meta = provider_meta(&account.account.provider);
@@ -478,7 +487,7 @@ fn detail(
                     if antigravity && config.enabled {
                         match account.problem.as_deref() {
                             Some("antigravity_cli_missing" | "antigravity_usage_unavailable") => {
-                                antigravity_install(ui);
+                                antigravity_install(ui, actions);
                             }
                             Some("antigravity_login_required") => {
                                 if ui.button("打开 Antigravity 登录").clicked() {
@@ -594,17 +603,51 @@ fn draw_account_form(
             .width(220.0)
             .selected_text(provider_meta(&provider).name)
             .show_ui(ui, |ui| {
-                for id in ledger::PROVIDERS {
+                for &id in BUILTIN_PROVIDERS {
                     ui.selectable_value(&mut provider, id.to_owned(), provider_meta(id).name);
                 }
+                ui.selectable_value(
+                    &mut provider,
+                    "harness".into(),
+                    "自定义来源 · 文件 / 接口 / 命令",
+                );
             });
         if provider != form.provider {
             *form = AccountForm::for_add(&provider, existing);
         }
     }
 
+    if form.is_external() {
+        draw_external_form(ui, form, p, actions);
+        return;
+    }
+
     if form.provider == antigravity::PROVIDER {
         ui.add_space(6.0);
+        muted_text(
+            ui,
+            "先完成 Antigravity CLI 的 Google 登录，再回来读取额度。",
+            13.0,
+        );
+        ui.horizontal_wrapped(|ui| {
+            antigravity_install(ui, actions);
+            help_link(
+                ui,
+                "Google 登录步骤",
+                "https://antigravity.google/docs/install?tab=cli",
+                actions,
+            );
+        });
+        if ui
+            .add_enabled(
+                antigravity::locate_binary(form.tool_path()).is_some(),
+                egui::Button::new("打开 Antigravity 登录"),
+            )
+            .clicked()
+        {
+            actions.push(Action::OpenAntigravity);
+        }
+        cli_path_field(ui, form, actions);
         if editing {
             form_field(
                 ui,
@@ -615,14 +658,6 @@ fn draw_account_form(
             );
             form_buttons(ui, p, form, actions, "保存设置", Action::SaveAccountForm);
         } else {
-            muted_text(
-                ui,
-                "用这台电脑上已登录的 Google 账号读取额度。同步后，在总览和悬浮窗都能看到。",
-                13.0,
-            );
-            if antigravity::locate_binary().is_none() {
-                antigravity_install(ui);
-            }
             form_buttons(
                 ui,
                 p,
@@ -670,6 +705,18 @@ fn draw_account_form(
                 form.cred_secret_input.clear();
             }
         }
+        if form.provider == "codex"
+            && ui
+                .selectable_label(
+                    form.cred_kind == CredentialKind::ProfilePath,
+                    "选择其他登录目录",
+                )
+                .clicked()
+        {
+            form.cred_kind = CredentialKind::ProfilePath;
+            form.harness_kind = HarnessKind::None;
+            form.cred_secret_input.clear();
+        }
         if form.provider != "codex" || form.cred_kind == CredentialKind::WindowsCredential {
             let label = if form.provider == "opendesign" {
                 "粘贴额度授权密钥"
@@ -687,7 +734,7 @@ fn draw_account_form(
                 form.harness_kind = HarnessKind::None;
             }
         }
-        if advanced_connection(form) {
+        if advanced_connection(form) && form.cred_kind != CredentialKind::ProfilePath {
             muted_text(ui, "当前使用高级连接方式", 12.0);
         }
     });
@@ -700,38 +747,103 @@ fn draw_account_form(
                         && matches!(config.credential, CredentialRef::WindowsCredential { .. })
                 });
                 let placeholder = if has_key {
-                    "留空可保留当前密钥"
+                    "密钥已保存 · 留空保留"
                 } else if form.provider == "opendesign" {
                     "vela_ctrl_…"
                 } else {
                     "粘贴平台提供的 API 密钥"
                 };
                 form_field(ui, "密钥", &mut form.cred_secret_input, placeholder, true);
-                let hint = if form.provider == "opendesign" {
-                    "请使用以 vela_ctrl_ 开头、已开通用量查询权限的密钥。"
-                } else {
-                    "密钥保存在 Windows 的安全存储中。"
-                };
-                muted_text(ui, hint, 12.0);
-            }
-            CredentialKind::LocalCodex => {
-                muted_text(ui, "在这台电脑登录 Codex CLI 后，即可读取订阅用量。", 12.0)
+                key_guide(ui, &form.provider, actions);
+                muted_text(
+                    ui,
+                    "密钥由 Windows 凭据管理器保管，保存后只显示已保存状态。",
+                    12.0,
+                );
             }
             CredentialKind::LocalOpenCodeGo => {
-                muted_text(ui, "使用这台电脑上 OpenCode 保存的 Go 账号。", 12.0)
+                muted_text(
+                    ui,
+                    "在 OpenCode 里用 /connect 连接 Go 后，这里就能复用该账号。",
+                    12.0,
+                );
+                help_link(
+                    ui,
+                    "OpenCode Go 接入步骤",
+                    "https://opencode.ai/docs/console/go/",
+                    actions,
+                );
             }
             CredentialKind::LocalOpenDesign => {
-                muted_text(ui, "使用这台电脑上已经登录的 Vela 账号。", 12.0)
+                muted_text(
+                    ui,
+                    "先在 OpenDesign 登录有订阅的工作区，再回到这里连接。",
+                    12.0,
+                );
+                help_link(
+                    ui,
+                    "OpenDesign 安装与登录",
+                    "https://open-design.ai/help/getting-started/",
+                    actions,
+                );
             }
             _ => {}
         }
     }
 
+    if form.provider == "codex"
+        && form.harness_kind == HarnessKind::None
+        && matches!(
+            form.cred_kind,
+            CredentialKind::LocalCodex | CredentialKind::ProfilePath
+        )
+    {
+        if form.cred_kind == CredentialKind::ProfilePath {
+            form_field(
+                ui,
+                "Codex 登录目录",
+                &mut form.cred_profile_path,
+                r"C:\…\codex-work",
+                false,
+            );
+            browse_button(ui, "选择已有的 auth.json", AccountFile::CodexLogin, actions);
+            muted_text(
+                ui,
+                "选择后只保存所在目录。每个独立登录目录可连接一个账号。",
+                12.0,
+            );
+        } else {
+            muted_text(
+                ui,
+                "已登录过 Codex CLI 可直接连接。首次使用先登录 ChatGPT 账号。",
+                12.0,
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    codex::locate_binary(form.tool_path()).is_some(),
+                    egui::Button::new("打开 Codex 登录"),
+                )
+                .clicked()
+            {
+                actions.push(Action::OpenCodexLogin);
+            }
+            help_link(
+                ui,
+                "Codex 安装与登录",
+                "https://developers.openai.com/codex/auth",
+                actions,
+            );
+        });
+        cli_path_field(ui, form, actions);
+    }
+
     ui.add_space(5.0);
     egui::CollapsingHeader::new("高级设置")
         .id_salt(("account-advanced", &form.provider))
-        .default_open(advanced_connection(form))
-        .show(ui, |ui| advanced_settings(ui, form, local));
+        .default_open(advanced_connection(form) && form.cred_kind != CredentialKind::ProfilePath)
+        .show(ui, |ui| advanced_settings(ui, form, local, actions));
 
     form_buttons(
         ui,
@@ -747,8 +859,119 @@ fn draw_account_form(
     );
 }
 
-fn antigravity_install(ui: &mut Ui) {
-    ui.hyperlink_to("官方安装与登录步骤", "https://antigravity.google/docs/cli");
+fn help_link(ui: &mut Ui, label: &str, url: &'static str, actions: &mut Vec<Action>) {
+    if ui.link(label).clicked() {
+        actions.push(Action::OpenHelp(url));
+    }
+}
+
+fn antigravity_install(ui: &mut Ui, actions: &mut Vec<Action>) {
+    help_link(
+        ui,
+        "安装 Antigravity CLI",
+        "https://antigravity.google/docs/getting-started?tab=cli",
+        actions,
+    );
+}
+
+fn key_guide(ui: &mut Ui, provider: &str, actions: &mut Vec<Action>) {
+    match provider {
+        "opendesign" => {
+            muted_text(ui, "另一个工作区需要以 vela_ctrl_ 开头、拥有用量权限的额度授权。普通 Cloud API 密钥用于调用模型。", 12.0);
+            ui.horizontal_wrapped(|ui| {
+                help_link(
+                    ui,
+                    "打开 OpenDesign 工作区",
+                    "https://open-design.ai/cloud/dashboard",
+                    actions,
+                );
+                help_link(
+                    ui,
+                    "查看额度与权限说明",
+                    "https://open-design.ai/help/billing/",
+                    actions,
+                );
+            });
+        }
+        "opencode-go" => {
+            muted_text(
+                ui,
+                "在已订阅 Go 的工作区创建或复制 API 密钥，再粘贴到这里。",
+                12.0,
+            );
+            help_link(
+                ui,
+                "打开 OpenCode Console",
+                "https://opencode.ai/console/go",
+                actions,
+            );
+        }
+        "deepseek" => {
+            muted_text(
+                ui,
+                "在 DeepSeek 开放平台创建 API 密钥，复制后粘贴到这里。",
+                12.0,
+            );
+            help_link(
+                ui,
+                "前往 DeepSeek 创建 API 密钥",
+                "https://platform.deepseek.com/api_keys",
+                actions,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn browse_button(ui: &mut Ui, label: &str, field: AccountFile, actions: &mut Vec<Action>) {
+    if ui.button(label).clicked() {
+        actions.push(Action::BrowseAccountFile(field));
+    }
+}
+
+fn cli_path_field(ui: &mut Ui, form: &mut AccountForm, actions: &mut Vec<Action>) {
+    egui::CollapsingHeader::new("选择 CLI 程序位置")
+        .default_open(!form.cli_path.is_empty())
+        .show(ui, |ui| {
+            form_field(ui, "CLI 路径", &mut form.cli_path, "留空会自动查找", false);
+            browse_button(ui, "浏览 .exe", AccountFile::ProviderCli, actions);
+        });
+}
+
+fn draw_external_form(ui: &mut Ui, form: &mut AccountForm, p: Palette, actions: &mut Vec<Action>) {
+    muted_text(
+        ui,
+        "连接任意能输出用量 JSON 的工具。选择一种模板开始。",
+        13.0,
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(&mut form.harness_kind, HarnessKind::File, "JSON 文件");
+        ui.selectable_value(&mut form.harness_kind, HarnessKind::Http, "HTTP 接口");
+        ui.selectable_value(&mut form.harness_kind, HarnessKind::Cli, "CLI 命令");
+    });
+    harness_fields(ui, form, actions);
+    form_field(ui, "账号昵称", &mut form.alias, "例如 我的用量", false);
+    if form.editing_id.is_none() {
+        form_field(
+            ui,
+            "账号 ID",
+            &mut form.id,
+            "对应 JSON 的 account.id",
+            false,
+        );
+        form_field(
+            ui,
+            "来源 ID（选填）",
+            &mut form.custom_provider,
+            "对应 account.provider，默认 harness",
+            false,
+        );
+    }
+    if ui.button("复制 Agent 模板命令").clicked() {
+        ui.ctx().copy_text("aqd source templates --json".into());
+    }
+    egui::CollapsingHeader::new("刷新与数据有效期").show(ui, |ui| polling_fields(ui, form));
+    form_buttons(ui, p, form, actions, "保存来源", Action::SaveAccountForm);
 }
 
 fn form_field(ui: &mut Ui, label: &str, value: &mut String, hint: &str, password: bool) {
@@ -788,7 +1011,12 @@ fn form_buttons(
     });
 }
 
-fn advanced_settings(ui: &mut Ui, form: &mut AccountForm, local: Option<CredentialKind>) {
+fn advanced_settings(
+    ui: &mut Ui,
+    form: &mut AccountForm,
+    local: Option<CredentialKind>,
+    actions: &mut Vec<Action>,
+) {
     let editing = form.editing_id.is_some();
     ui.horizontal_wrapped(|ui| {
         muted_text(ui, "连接方式", 12.0);
@@ -851,6 +1079,22 @@ fn advanced_settings(ui: &mut Ui, form: &mut AccountForm, local: Option<Credenti
         ui.selectable_value(&mut form.harness_kind, HarnessKind::Cli, "本地命令");
         ui.selectable_value(&mut form.harness_kind, HarnessKind::Http, "Web 地址");
     });
+    harness_fields(ui, form, actions);
+    polling_fields(ui, form);
+    ui.add_space(4.0);
+    ui.add_enabled_ui(!editing, |ui| {
+        form_field(ui, "账号 ID（选填）", &mut form.id, "留空自动生成", false);
+    });
+    form_field(
+        ui,
+        "详情显示名（选填）",
+        &mut form.name,
+        "留空使用昵称",
+        false,
+    );
+}
+
+fn harness_fields(ui: &mut Ui, form: &mut AccountForm, actions: &mut Vec<Action>) {
     match form.harness_kind {
         HarnessKind::Cli => {
             form_field(
@@ -860,7 +1104,14 @@ fn advanced_settings(ui: &mut Ui, form: &mut AccountForm, local: Option<Credenti
                 r"C:\tools\quota.exe",
                 false,
             );
-            form_field(ui, "命令参数（选填）", &mut form.harness_args, "", false);
+            browse_button(ui, "浏览 .exe", AccountFile::HarnessCli, actions);
+            form_field(
+                ui,
+                "命令参数（选填，JSON 数组）",
+                &mut form.harness_args,
+                r#"["--usage", "work account"]"#,
+                false,
+            );
         }
         HarnessKind::Http => {
             form_field(
@@ -878,15 +1129,21 @@ fn advanced_settings(ui: &mut Ui, form: &mut AccountForm, local: Option<Credenti
                 false,
             );
         }
-        HarnessKind::File => form_field(
-            ui,
-            "用量 JSON 文件",
-            &mut form.harness_file,
-            r"C:\tools\quota.json",
-            false,
-        ),
+        HarnessKind::File => {
+            form_field(
+                ui,
+                "用量 JSON 文件",
+                &mut form.harness_file,
+                r"C:\tools\quota.json",
+                false,
+            );
+            browse_button(ui, "选择 JSON 文件", AccountFile::HarnessJson, actions);
+        }
         HarnessKind::None => {}
     }
+}
+
+fn polling_fields(ui: &mut Ui, form: &mut AccountForm) {
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         muted_text(ui, "刷新间隔（秒）", 12.0);
@@ -895,15 +1152,4 @@ fn advanced_settings(ui: &mut Ui, form: &mut AccountForm, local: Option<Credenti
         ui.add(egui::TextEdit::singleline(&mut form.ttl_seconds).desired_width(55.0));
         ui.checkbox(&mut form.enabled, "自动刷新");
     });
-    ui.add_space(4.0);
-    ui.add_enabled_ui(!editing, |ui| {
-        form_field(ui, "账号 ID（选填）", &mut form.id, "留空自动生成", false);
-    });
-    form_field(
-        ui,
-        "详情显示名（选填）",
-        &mut form.name,
-        "留空使用昵称",
-        false,
-    );
 }

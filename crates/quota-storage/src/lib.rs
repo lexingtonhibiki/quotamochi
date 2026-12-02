@@ -180,6 +180,25 @@ impl Storage {
         db(transaction.commit())
     }
 
+    pub fn add_account_configs(&mut self, configs: &[AccountConfig]) -> Result<usize> {
+        let transaction = db(self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate))?;
+        let mut added = 0;
+        for config in configs {
+            validate_config(config)?;
+            added += db(transaction.execute(
+                "INSERT OR IGNORE INTO account_configs(account_id,json) VALUES (?1,?2)",
+                params![config.account.id, encode(config)?],
+            ))?;
+        }
+        if added > 0 {
+            display::bump_revision(&transaction)?;
+        }
+        db(transaction.commit())?;
+        Ok(added)
+    }
+
     pub fn delete_account_config(&self, account_id: &str) -> Result<()> {
         let transaction = db(rusqlite::Transaction::new_unchecked(
             &self.connection,
@@ -332,6 +351,11 @@ impl Storage {
 
 fn validate_config(config: &AccountConfig) -> Result<()> {
     config.account.validate()?;
+    if config.cli_path.as_ref().is_some_and(|path| {
+        !path.is_absolute() || !matches!(config.account.provider.as_str(), "codex" | "antigravity")
+    }) {
+        return Err("invalid CLI path".into());
+    }
     let name_is_valid = |name: &str| {
         let mut bytes = name.bytes();
         bytes

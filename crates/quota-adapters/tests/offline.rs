@@ -35,6 +35,7 @@ fn config(id: &str, provider: &str) -> AccountConfig {
         credential: CredentialRef::None,
         harness: None,
         base_url: None,
+        cli_path: None,
         poll_seconds: 0,
         ttl_seconds: 900,
     }

@@ -5,6 +5,14 @@ use quota_core::{
 
 use crate::{antigravity, credentials};
 
+pub const BUILTIN_PROVIDERS: &[&str] = &[
+    "opencode-go",
+    "codex",
+    "opendesign",
+    "deepseek",
+    antigravity::PROVIDER,
+];
+
 pub fn discover_local_accounts(existing: &[AccountConfig]) -> Vec<AccountConfig> {
     let env = |name: &str| CredentialRef::Environment {
         var_name: name.into(),
@@ -107,6 +115,7 @@ pub fn local_account(
         credential,
         harness: None,
         base_url: None,
+        cli_path: None,
         poll_seconds,
         ttl_seconds: 1200,
     }
