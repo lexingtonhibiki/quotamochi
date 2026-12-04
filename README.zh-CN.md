@@ -6,7 +6,7 @@
   <a href="LICENSE"><img alt="Apache 2.0 开源协议" src="https://img.shields.io/badge/license-Apache%202.0-326a8e?style=flat-square"></a>
   <a href="https://github.com/lexingtonhibiki/quotamochi/stargazers"><img alt="GitHub 星标" src="https://img.shields.io/github/stars/lexingtonhibiki/quotamochi?style=flat-square"></a>
 </p>
-<p align="center"><a href="#下载">下载</a> · <a href="#支持的数据源">支持的数据源</a> · <a href="#自定义来源与自动化">自动化</a> · <a href="README.md">English</a></p>
+<p align="center"><a href="#下载">下载</a> · <a href="#支持的数据源">支持的数据源</a> · <a href="#工具集成">工具集成</a> · <a href="#自定义来源与自动化">自动化</a> · <a href="README.md">English</a></p>
 
 ![QuotaMochi 悬浮窗向右贴边收起，点击把手原位展开的动图](assets/demo/edge-dock.gif)
 
@@ -68,6 +68,14 @@ cd QuotaMochi-1.1.0-linux-x86_64
 | 自定义来源 | 由你的工具提供额度窗口或余额 | JSON 文件、HTTP 接口或本地可执行程序 |
 
 实际窗口和重置时间取决于服务商返回的数据。[适配器与连接说明](docs/native-adapters.md)
+
+## 工具集成
+
+- **Claude Code** 将 5h 和 1w 的额度同步到 QuotaMochi。[配置与演示](integrations/claude-code/README.zh-CN.md)
+- **OpenCode** 可以用 `/quotamochi` 查看已保存的 Go 额度或获取接入指引。[安装插件](integrations/README.zh-CN.md#opencode)
+- **Codex** 可以让 `codex-quota` 技能连接本机登录并查看已保存额度。[安装插件](integrations/README.zh-CN.md#codex)
+
+[开发自己的集成](integrations/README.zh-CN.md#开发自己的集成)
 
 ## 自定义来源与自动化
 
