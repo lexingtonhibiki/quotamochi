@@ -44,6 +44,8 @@ node demo.cjs | node statusline.cjs --account claude-code-demo --output "./claud
 node demo.cjs updated | node statusline.cjs --account claude-code-demo --output "./claude-code-demo.json"
 ```
 
-The input has usage percentages, so the bridge writes remaining percentages. Missing windows stay empty. A genuinely exhausted window shows 0%. The bridge preserves the last observation if Claude Code supplies no eligible windows or repeats the same values and resets. This lets QuotaMochi age the reading normally when the session is idle. The bridge makes no network requests and saves no status-line session metadata.
+The input has usage percentages, so the bridge writes remaining percentages. Missing windows stay empty. A genuinely exhausted window shows 0%. The bridge preserves the observation when there are no reported windows or no evidence of a new sample. This lets QuotaMochi age the reading normally when the session is idle. The bridge makes no network requests.
+
+Local per-output writer tickets serialize publishing, so a slower status-line process cannot replace a newer observation with an older one. Tickets are short-lived and recover after an interrupted write. A repeated percentage normally keeps its original observation time. Equal meters may be refreshed when completed API duration increases in the same session; a different `prompt_id` alone is not enough. Only the hashed session ID and completed API duration are saved in a local sidecar metadata file; raw session IDs, prompts, monetary costs, and workspace data are excluded. The snapshot schema is unchanged. If API duration is unavailable or its metadata was interrupted, repeated equal percentages remain at their previous observation time.
 
 [Claude Code status-line documentation](https://code.claude.com/docs/en/statusline)

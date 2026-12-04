@@ -44,6 +44,8 @@ node demo.cjs | node statusline.cjs --account claude-code-demo --output "./claud
 node demo.cjs updated | node statusline.cjs --account claude-code-demo --output "./claude-code-demo.json"
 ```
 
-桥接器把已用比例转成剩余比例。缺失的窗口留空，已耗尽的窗口显示 0%。上游缺少额度或重复上次的数值和重置时间时，保留上一份快照，由 QuotaMochi 根据采样时间判断是否过期。桥接器仅读写本地数据，快照只保留额度相关字段。
+桥接器把已用比例转成剩余比例。缺失的窗口留空，已耗尽的窗口显示 0%。没有上报的窗口，或没有新采样的证据时，桥接器保留上一次观测。这样会话空闲时，QuotaMochi 仍能按采样时间正常判断过期。桥接器不发起网络请求。
+
+每个输出文件使用本地写入票据，发布过程串行执行，较慢的旧进程不会用较早的观测覆盖较新的观测。票据只在写入期间短暂存在，中断后可以恢复。重复的百分比通常保留原采样时间。同一会话的已完成 API 时长增加时，相同的额度百分比可以刷新为新观测；只有新的 `prompt_id` 不足以判定。本地旁路元数据文件只保存会话 ID 的单向哈希和已完成 API 时长，不保存原始会话 ID、提示内容、费用金额和工作区数据。快照结构不变。若 API 时长不可用或元数据写入中断，重复的相同百分比会保留之前的采样时间。
 
 [Claude Code 状态栏文档](https://code.claude.com/docs/en/statusline)

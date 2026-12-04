@@ -112,20 +112,36 @@ pub fn apply_outcome(
     Ok(snapshot)
 }
 
+// Small allowance for clock drift between the machine that recorded an
+// observation and the one displaying it. Anything further ahead cannot be a
+// normal sample and must not stay healthy until local time catches up.
+const MAX_CLOCK_SKEW_SECS: i64 = 5 * 60;
+
+fn max_clock_skew() -> TimeDelta {
+    TimeDelta::seconds(MAX_CLOCK_SKEW_SECS)
+}
+
 pub fn apply_staleness(
     snapshot: &QuotaSnapshot,
     ttl_secs: u64,
     now: DateTime<Utc>,
 ) -> Option<QuotaSnapshot> {
-    let ttl = TimeDelta::try_seconds(i64::try_from(ttl_secs).ok()?)?;
-    if snapshot.status != Status::Healthy
-        || now - snapshot.observed_at? <= ttl
-        || snapshot.revision >= MAX_REVISION
-    {
+    if snapshot.status != Status::Healthy {
         return None;
     }
+    let observed = snapshot.observed_at?;
+    // Future-skew checking is independent of TTL, so even a very permissive
+    // TTL cannot keep an impossible timestamp healthy.
+    if observed.signed_duration_since(now) <= max_clock_skew() {
+        let ttl = TimeDelta::try_seconds(i64::try_from(ttl_secs).ok()?)?;
+        if now.signed_duration_since(observed) <= ttl {
+            return None;
+        }
+    }
     let mut stale = snapshot.clone();
-    stale.revision += 1;
+    // At the revision ceiling the counter cannot advance, but the status and
+    // problem still change, so the sample never remains Healthy indefinitely.
+    stale.revision = stale.revision.saturating_add(1).min(MAX_REVISION);
     stale.status = Status::StaleCache;
     stale.problem = Some("cache_stale".into());
     Some(stale)
@@ -259,5 +275,48 @@ mod tests {
         assert_eq!(stale.attempted_at, snapshot.attempted_at);
         assert_eq!(stale.revision, snapshot.revision + 1);
         assert!(apply_staleness(&snapshot, u64::MAX, boundary).is_none());
+    }
+
+    #[test]
+    fn future_timestamps_beyond_tolerance_are_stale() {
+        let now = Utc::now();
+        let snapshot = Batch::demo_at(now).accounts.remove(0);
+        let observed = snapshot.observed_at.expect("sample observation");
+        let skew = max_clock_skew();
+        // Timestamps slightly ahead of the local clock tolerate small skew.
+        assert!(
+            apply_staleness(&snapshot, 3600, observed - skew).is_none(),
+            "the documented skew boundary is inclusive"
+        );
+        let ahead = apply_staleness(&snapshot, 3600, observed - skew - TimeDelta::nanoseconds(1))
+            .expect("an observation beyond the skew allowance is stale");
+        assert_eq!(ahead.status, Status::StaleCache);
+        assert_eq!(ahead.problem.as_deref(), Some("cache_stale"));
+        assert_eq!(ahead.observed_at, snapshot.observed_at);
+        assert_eq!(ahead.revision, snapshot.revision + 1);
+
+        let far = apply_staleness(&snapshot, u64::MAX, observed - TimeDelta::hours(2))
+            .expect("a far-future observation ignores even an unrepresentable TTL");
+        assert_eq!(far.status, Status::StaleCache);
+        assert_eq!(far.revision, snapshot.revision + 1);
+
+        // Normal recent samples keep their existing strict TTL behavior.
+        assert!(apply_staleness(&snapshot, 3600, observed + TimeDelta::seconds(1)).is_none());
+        assert!(apply_staleness(&snapshot, 3600, observed + TimeDelta::seconds(3600)).is_none());
+        let old = apply_staleness(&snapshot, 3600, observed + TimeDelta::seconds(3601))
+            .expect("an old sample still expires");
+        assert_eq!(old.status, Status::StaleCache);
+    }
+
+    #[test]
+    fn revision_ceiling_does_not_keep_expired_samples_healthy() {
+        let now = Utc::now();
+        let mut snapshot = Batch::demo_at(now).accounts.remove(0);
+        snapshot.revision = MAX_REVISION;
+        let stale = apply_staleness(&snapshot, 0, now + TimeDelta::seconds(1))
+            .expect("a sample at the revision ceiling still becomes stale");
+        assert_eq!(stale.status, Status::StaleCache);
+        assert_eq!(stale.revision, MAX_REVISION);
+        stale.validate().expect("the stale snapshot stays valid");
     }
 }
