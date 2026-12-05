@@ -35,14 +35,30 @@ pub fn problem_hint(code: Option<&str>) -> String {
         "opendesign_control_required" => {
             "请使用 Vela 登录，或粘贴已开通用量权限且以 vela_ctrl_ 开头的额度授权密钥。".into()
         }
-        "antigravity_cli_missing" => "先安装并登录 Antigravity CLI，然后点击「测试连接」。".into(),
-        "antigravity_login_required" => "登录你的 Google 账号，然后回来点击「测试连接」。".into(),
+        "antigravity_cli_missing" => {
+            "未找到官方 Antigravity CLI。请安装 CLI 后重试，或选择 agy 程序位置。".into()
+        }
+        "antigravity_login_required" => {
+            "CLI 尚未登录。请打开 Antigravity 完成 Google 登录，再点「测试并连接」。".into()
+        }
         "antigravity_usage_unavailable" => {
-            "当前 CLI 未提供可读取的额度数据。请更新 Antigravity CLI，再测试连接。".into()
+            "当前 CLI 未返回结构化额度。请更新官方 Antigravity CLI（agy usage --json）后重试。"
+                .into()
         }
         "antigravity_no_quota" => {
-            "当前账号暂未返回可查看的额度。可在 Antigravity 的 /usage 中确认。".into()
+            "已连接，但官方 CLI 未返回可用额度。请在 CLI 中确认账号与套餐状态。".into()
         }
+        "antigravity_timeout" => {
+            "读取 Antigravity 额度超时。请确认官方 CLI 能正常运行后重试。".into()
+        }
+        "antigravity_process_failed" => {
+            "Antigravity CLI 未能正常完成。请更新或重新登录官方 CLI 后重试。".into()
+        }
+        "antigravity_account_conflict" => {
+            "账号配置在验证期间已变化。请再次测试并连接，以使用最新配置。".into()
+        }
+        "storage_unavailable" => "已验证登录，但账号保存失败。请重试。".into(),
+        "probe_unavailable" => "无法启动 Antigravity 验证。请重启应用后重试。".into(),
         "not_fetched" => "读取用量需要几秒。也可以点击「测试连接」重试。".into(),
         "disabled" => "此账号已停用。重新启用后会采集新的用量。".into(),
         "http_429" => "上游限制了请求频率。采集会按照退避时间恢复。".into(),

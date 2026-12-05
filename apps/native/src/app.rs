@@ -17,9 +17,10 @@ use quota_adapters::{antigravity, credentials, scheduler::Scheduler};
 use quota_core::{
     config::{AccountConfig, CredentialRef, DataMode},
     display::{resolve_display_items, DisplayEdit},
+    state_machine::FetchOutcome,
     Density, QuotaSnapshot, Reset, Status,
 };
-use quota_storage::Storage;
+use quota_storage::{AccountEdit, Storage};
 use quota_win::{
     dialog,
     ipc::{self, Command, Profile, View},
@@ -64,8 +65,16 @@ impl Request {
 enum Event {
     Request(Request),
     SnapshotUpdated(u64, QuotaSnapshot),
+    AntigravityProbe { token: u64, outcome: FetchOutcome },
     ReleaseChecked(Result<quota_adapters::releases::Release, &'static str>),
     QuitAcknowledged,
+}
+
+struct PendingAntigravity {
+    token: u64,
+    from_form: bool,
+    config: AccountConfig,
+    previous: Option<AccountConfig>,
 }
 
 struct ActiveWindow {
@@ -217,6 +226,8 @@ struct App {
     widget_drag: Option<WidgetDrag>,
     pending_frame: Option<Command>,
     requests: VecDeque<Request>,
+    antigravity_probe_serial: u64,
+    antigravity_probe: Option<PendingAntigravity>,
     error: Option<String>,
 }
 
@@ -348,6 +359,8 @@ pub fn run() -> Result<(), String> {
         widget_drag: None,
         pending_frame: None,
         requests: [Request::new(commands, None)].into(),
+        antigravity_probe_serial: 0,
+        antigravity_probe: None,
         error: None,
     };
     if !launch_demo {
@@ -638,7 +651,9 @@ impl App {
                 Command::ConnectLocal => self.connect_local_accounts().map(|_| self.redraw()),
                 Command::ReloadDisplay => self.reload_display().map(|()| self.redraw()),
                 Command::ReloadAccounts => self.reload_accounts(),
-                Command::ConnectAntigravity => self.connect_antigravity(None),
+                Command::ConnectAntigravity => {
+                    self.start_antigravity_probe(false).map(|()| self.redraw())
+                }
                 Command::Demo | Command::Configured => {
                     self.set_demo(matches!(command, Command::Demo));
                     Ok(())
@@ -1377,8 +1392,7 @@ impl App {
                     self.redraw();
                 }
                 ui::Action::ConnectAntigravity => {
-                    let path = self.model.account_form.tool_path().map(Path::to_path_buf);
-                    if let Err(text) = self.connect_antigravity(path) {
+                    if let Err(text) = self.start_antigravity_probe(true) {
                         self.model.account_notice = Some(Notice {
                             kind: NoticeKind::Error,
                             text,
@@ -1507,59 +1521,223 @@ impl App {
         Ok(count)
     }
 
-    fn connect_antigravity(&mut self, cli_path: Option<PathBuf>) -> Result<(), String> {
-        let existing = self
-            .model
-            .configured_configs
-            .iter()
-            .position(|old| old.account.id == antigravity::LOCAL_ACCOUNT_ID);
-        let mut changed = false;
-        if let Some(index) = existing {
-            let old = &mut self.model.configured_configs[index];
-            if old.account.provider != antigravity::PROVIDER || old.harness.is_some() {
-                return Err(
-                    "Antigravity 的本机账号 ID 已被使用，请在高级设置中更换现有账号的 ID。".into(),
-                );
+    fn start_antigravity_probe(&mut self, from_form: bool) -> Result<(), String> {
+        if from_form {
+            let already_pending =
+                self.model
+                    .account_form
+                    .antigravity_pending
+                    .is_some_and(|token| {
+                        self.antigravity_probe
+                            .as_ref()
+                            .is_some_and(|pending| pending.from_form && pending.token == token)
+                    });
+            if already_pending {
+                return Ok(());
             }
-            antigravity::locate_binary(cli_path.as_deref().or(old.cli_path.as_deref()))
-                .ok_or("请先安装或选择 Antigravity CLI，再登录 Google 账号。")?;
-            if !old.enabled || (cli_path.is_some() && old.cli_path != cli_path) {
-                let mut config = old.clone();
-                config.enabled = true;
-                if cli_path.is_some() {
-                    config.cli_path = cli_path;
-                }
-                self.storage.save_account_config(&config)?;
-                *old = config;
-                changed = true;
+        } else if self
+            .antigravity_probe
+            .as_ref()
+            .is_some_and(|pending| pending.from_form)
+        {
+            // A GUI probe owns its form; let it finish instead of replacing it.
+            return Ok(());
+        }
+        let persisted = self.storage.account_configs()?;
+        let config = if from_form {
+            if self.model.account_form.editing_id.is_some() {
+                self.model.account_form.build_config(&persisted)?.0
+            } else {
+                self.model.account_form.antigravity_config(&persisted)?
             }
         } else {
-            antigravity::locate_binary(cli_path.as_deref())
-                .ok_or("请先安装或选择 Antigravity CLI，再登录 Google 账号。")?;
-            let mut config = crate::model::antigravity_account();
-            config.cli_path = cli_path;
-            self.storage.save_account_config(&config)?;
-            self.model.configured_configs.push(config);
-            changed = true;
+            crate::model::antigravity_connection(&persisted, None, None)?
+        };
+        if !from_form && antigravity::locate_binary(config.cli_path.as_deref()).is_none() {
+            return Err("请先安装或选择 Antigravity CLI，再登录 Google 账号。".into());
         }
-        if self.model.is_demo() {
-            self.set_demo(false);
-        } else if changed || self.scheduler.is_none() {
-            self.sync_scheduler();
+        let previous = persisted
+            .into_iter()
+            .find(|old| old.account.id == config.account.id);
+        self.antigravity_probe_serial = self.antigravity_probe_serial.wrapping_add(1);
+        let token = self.antigravity_probe_serial;
+        if from_form {
+            self.model.account_form.antigravity_pending = Some(token);
+            self.model.account_form.antigravity_error = None;
         }
-        if let Some(scheduler) = &self.scheduler {
-            scheduler.refresh_one(antigravity::LOCAL_ACCOUNT_ID.into(), true);
+        let proxy = self.proxy.clone();
+        let probe_config = config.clone();
+        let spawned = thread::Builder::new()
+            .name("quota-antigravity-probe".into())
+            .spawn(move || {
+                let outcome = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_or_else(
+                        |_| FetchOutcome::TransientError {
+                            code: "probe_unavailable".into(),
+                            attempted_at: Utc::now(),
+                        },
+                        |runtime| runtime.block_on(antigravity::fetch(&probe_config)),
+                    );
+                let _ = proxy.send_event(Event::AntigravityProbe { token, outcome });
+            });
+        if spawned.is_err() {
+            if from_form {
+                self.model.account_form.antigravity_pending = None;
+                self.model.account_form.antigravity_error = Some("probe_unavailable".into());
+            }
+            return Err("无法启动 Antigravity 验证。请重启应用后重试。".into());
         }
-        self.model.account_selection = Some(antigravity::LOCAL_ACCOUNT_ID.into());
-        self.model.account_selection_expanded = true;
-        self.model.provider_filter = None;
-        self.model.account_form.open = false;
-        self.model.account_notice = Some(Notice {
-            kind: NoticeKind::Info,
-            text: "已添加 Antigravity。额度同步后会出现在总览和悬浮窗。".into(),
+        self.antigravity_probe = Some(PendingAntigravity {
+            token,
+            from_form,
+            config,
+            previous,
         });
         self.redraw();
         Ok(())
+    }
+
+    fn finish_antigravity_probe(&mut self, token: u64, outcome: FetchOutcome) {
+        if self
+            .antigravity_probe
+            .as_ref()
+            .is_none_or(|pending| pending.token != token)
+        {
+            return;
+        }
+        let pending = self.antigravity_probe.take().expect("matching probe");
+        if pending.from_form {
+            let form = &mut self.model.account_form;
+            if form.antigravity_pending != Some(token)
+                || !form.open
+                || form.provider != antigravity::PROVIDER
+            {
+                if form.antigravity_pending == Some(token) {
+                    form.antigravity_pending = None;
+                }
+                return;
+            }
+            form.antigravity_pending = None;
+        }
+        match outcome {
+            FetchOutcome::Success(observation) => {
+                if pending.from_form {
+                    self.model.account_form.antigravity_error = None;
+                }
+                match self.apply_antigravity_connection(
+                    &pending.config,
+                    pending.previous.as_ref(),
+                    &observation,
+                ) {
+                    Ok(alias) => {
+                        if pending.from_form {
+                            self.model.account_form.open = false;
+                            self.model.account_form.antigravity_error = None;
+                        }
+                        self.model.account_notice = Some(Notice {
+                            kind: NoticeKind::Success,
+                            text: format!(
+                                "已验证本机 Antigravity 登录并连接「{alias}」，读取到 {} 项额度。",
+                                observation.meters.len()
+                            ),
+                        });
+                    }
+                    Err(code) => {
+                        if pending.from_form {
+                            self.model.account_form.antigravity_error = Some(code.into());
+                        } else {
+                            self.model.account_notice = Some(Notice {
+                                kind: NoticeKind::Error,
+                                text: if code == "antigravity_account_conflict" {
+                                    "Antigravity 账号配置在验证期间已变化，请重新连接。".into()
+                                } else {
+                                    "已验证登录，但保存 Antigravity 账号失败。请重试。".into()
+                                },
+                            });
+                        }
+                    }
+                }
+            }
+            other => {
+                let code = fetch_failure_code(&other);
+                if pending.from_form {
+                    self.model.account_form.antigravity_error = Some(code.into());
+                } else {
+                    self.model.account_notice = Some(Notice {
+                        kind: NoticeKind::Error,
+                        text: format!(
+                            "Antigravity 验证失败（{code}）。请检查官方 CLI 安装与登录后重试。"
+                        ),
+                    });
+                }
+            }
+        }
+        self.redraw();
+    }
+
+    fn apply_antigravity_connection(
+        &mut self,
+        config: &AccountConfig,
+        previous: Option<&AccountConfig>,
+        observation: &QuotaSnapshot,
+    ) -> Result<String, &'static str> {
+        let display = self
+            .storage
+            .display_config()
+            .map_err(|_| "storage_unavailable")?
+            .unwrap_or_default();
+        let catalog = quota_adapters::display::catalog(std::slice::from_ref(observation), &display);
+        self.scheduler = None;
+        let edited = self
+            .storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous,
+                    candidate: config,
+                    observation: Some(observation),
+                    catalog: &catalog,
+                },
+                false,
+            )
+            .map_err(|error| match error.as_str() {
+                "ACCOUNT_ALREADY_EXISTS" | "ACCOUNT_CONFLICT" => "antigravity_account_conflict",
+                _ => "storage_unavailable",
+            });
+        let (new_display, _) = match edited {
+            Ok(pair) => pair,
+            Err(code) => {
+                self.sync_scheduler();
+                return Err(code);
+            }
+        };
+        self.model.display_config = new_display;
+        if let Some(index) = self
+            .model
+            .configured_configs
+            .iter()
+            .position(|old| old.account.id == config.account.id)
+        {
+            self.model.configured_configs[index] = config.clone();
+        } else {
+            self.model.configured_configs.push(config.clone());
+        }
+        self.model
+            .configured_snapshots
+            .insert(config.account.id.clone(), observation.clone());
+        self.model.previous_snapshots.remove(&config.account.id);
+        self.model.heat.remove(&config.account.id);
+        self.model.account_selection = Some(config.account.id.clone());
+        self.model.account_selection_expanded = true;
+        self.model.provider_filter = None;
+        if self.model.is_demo() {
+            self.set_demo(false);
+        } else {
+            self.sync_scheduler();
+        }
+        Ok(config.account.alias.clone())
     }
 
     fn open_codex_login(&self) -> Result<(), String> {
@@ -1699,6 +1877,29 @@ impl App {
             });
             return;
         }
+        if config.account.provider == antigravity::PROVIDER
+            && config.harness.is_none()
+            && self
+                .model
+                .account_form
+                .editing_id
+                .as_deref()
+                .is_some_and(|id| {
+                    self.model
+                        .configured_configs
+                        .iter()
+                        .find(|old| old.account.id.as_str() == id)
+                        .is_some_and(|old| old.cli_path != config.cli_path)
+                })
+        {
+            if let Err(err) = self.start_antigravity_probe(true) {
+                self.model.account_notice = Some(Notice {
+                    kind: NoticeKind::Error,
+                    text: err,
+                });
+            }
+            return;
+        }
         let reset_observation = secret.is_some()
             || self
                 .model
@@ -1821,6 +2022,16 @@ impl App {
     }
 }
 
+fn fetch_failure_code(outcome: &FetchOutcome) -> &str {
+    match outcome {
+        FetchOutcome::AuthExpired { code, .. }
+        | FetchOutcome::AdapterError { code, .. }
+        | FetchOutcome::TransientError { code, .. }
+        | FetchOutcome::RateLimited { code, .. } => code,
+        FetchOutcome::Success(_) => "invalid_response",
+    }
+}
+
 fn start_local_login(command: &mut std::process::Command) -> Result<(), String> {
     command
         .current_dir(env::temp_dir())
@@ -1871,6 +2082,9 @@ impl ApplicationHandler<Event> for App {
                 self.redraw();
             }
             Event::SnapshotUpdated(_, _) => {}
+            Event::AntigravityProbe { token, outcome } => {
+                self.finish_antigravity_probe(token, outcome)
+            }
             Event::ReleaseChecked(result) => {
                 self.model.updates.status = match result {
                     Ok(release) => updates::Status::Checked(release),

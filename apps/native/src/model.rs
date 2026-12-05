@@ -120,6 +120,8 @@ pub struct AccountForm {
     pub ttl_seconds: String,
     pub base_url: String,
     pub cli_path: String,
+    pub antigravity_pending: Option<u64>,
+    pub antigravity_error: Option<String>,
     pub cred_kind: CredentialKind,
     pub cred_env_var: String,
     pub cred_profile_path: String,
@@ -162,6 +164,8 @@ impl AccountForm {
             ttl_seconds: "1200".into(),
             base_url: String::new(),
             cli_path: String::new(),
+            antigravity_pending: None,
+            antigravity_error: None,
             cred_kind,
             cred_env_var: String::new(),
             cred_profile_path: String::new(),
@@ -299,6 +303,8 @@ impl AccountForm {
                 .cli_path
                 .as_ref()
                 .map_or_else(String::new, |path| path.to_string_lossy().into_owned()),
+            antigravity_pending: None,
+            antigravity_error: None,
             cred_kind,
             cred_env_var,
             cred_profile_path,
@@ -310,6 +316,10 @@ impl AccountForm {
             harness_auth_env,
             harness_file,
         }
+    }
+
+    pub fn antigravity_config(&self, existing: &[AccountConfig]) -> Result<AccountConfig, String> {
+        antigravity_connection(existing, Some(&self.alias), self.tool_path())
     }
 
     pub fn build_config(
@@ -533,6 +543,43 @@ impl AccountForm {
     }
 }
 
+pub fn antigravity_connection(
+    existing: &[AccountConfig],
+    alias: Option<&str>,
+    cli_path: Option<&Path>,
+) -> Result<AccountConfig, String> {
+    let old = existing
+        .iter()
+        .find(|config| config.account.id == antigravity::LOCAL_ACCOUNT_ID);
+    if old.is_some_and(|config| {
+        config.account.provider != antigravity::PROVIDER || config.harness.is_some()
+    }) {
+        return Err("Antigravity 的本机账号 ID 已被使用，请在高级设置中更换现有账号的 ID。".into());
+    }
+    let mut config = old.cloned().unwrap_or_else(antigravity_account);
+    if let Some(path) = cli_path {
+        if !path.is_absolute() {
+            return Err("请填写 CLI 程序的绝对路径。".into());
+        }
+        if antigravity::locate_binary(Some(path)).is_none() {
+            return Err("找不到所选的 Antigravity CLI。请选择本机已安装的 agy 可执行文件。".into());
+        }
+        config.cli_path = Some(path.to_path_buf());
+    }
+    if let Some(alias) = alias.map(str::trim).filter(|alias| !alias.is_empty()) {
+        config.account.alias = alias.to_owned();
+        if old.is_none() {
+            config.account.name = alias.to_owned();
+        }
+    }
+    config.enabled = true;
+    config
+        .account
+        .validate()
+        .map_err(|_| "账号昵称需为 1~20 字。".to_owned())?;
+    Ok(config)
+}
+
 fn available_name(base: &str, used: impl Fn(&str) -> bool, separator: &str) -> String {
     if !used(base) {
         return base.to_owned();
@@ -714,6 +761,77 @@ mod tests {
     use quota_core::Source;
 
     use super::*;
+
+    #[test]
+    fn antigravity_connection_keeps_the_local_identity_and_existing_settings() {
+        let mut old = antigravity_account();
+        old.account.alias = "我的 Antigravity".into();
+        old.account.name = "我的 Antigravity".into();
+        old.cli_path = Some(PathBuf::from(r"C:\Tools\agy.exe"));
+        let existing = [old.clone()];
+        let reused = antigravity_connection(&existing, None, None).unwrap();
+        assert_eq!(reused.account.id, antigravity::LOCAL_ACCOUNT_ID);
+        assert_eq!(reused.account.alias, "我的 Antigravity");
+        assert_eq!(reused.cli_path, old.cli_path);
+        assert!(reused.enabled);
+
+        let renamed = antigravity_connection(&existing, Some("工作 Antigravity"), None).unwrap();
+        assert_eq!(renamed.account.id, antigravity::LOCAL_ACCOUNT_ID);
+        assert_eq!(renamed.account.alias, "工作 Antigravity");
+        assert_eq!(renamed.account.name, "我的 Antigravity");
+
+        let mut form = AccountForm::for_add("antigravity", &[]);
+        form.alias = "新的 Antigravity".into();
+        let added = form.antigravity_config(&[]).unwrap();
+        assert_eq!(added.account.id, antigravity::LOCAL_ACCOUNT_ID);
+        assert_eq!(added.account.alias, "新的 Antigravity");
+        assert_eq!(added.account.name, "新的 Antigravity");
+
+        let mut conflict = old;
+        conflict.account.provider = "codex".into();
+        assert!(antigravity_connection(&[conflict], None, None).is_err());
+    }
+
+    #[test]
+    fn antigravity_edit_keeps_cli_created_id_and_can_restore_discovery() {
+        let dir = std::env::temp_dir().join(format!(
+            "quota-antigravity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("agy.exe");
+        std::fs::write(&exe, b"").unwrap();
+
+        let mut config = antigravity_account();
+        config.account.id = "antigravity-cli".into();
+        config.account.alias = "CLI Antigravity".into();
+        config.account.name = "CLI Antigravity".into();
+        config.cli_path = Some(exe.clone());
+        let existing = [config.clone()];
+
+        let mut form = AccountForm::from_config(&config);
+        form.alias = "改名".into();
+        let (renamed, _) = form.build_config(&existing).unwrap();
+        assert_eq!(renamed.account.id, "antigravity-cli");
+        assert_eq!(renamed.account.name, "CLI Antigravity");
+        assert_eq!(renamed.cli_path, Some(exe.clone()));
+
+        form.cli_path.clear();
+        let (autodiscovered, _) = form.build_config(&existing).unwrap();
+        assert_eq!(autodiscovered.account.id, "antigravity-cli");
+        assert_eq!(autodiscovered.cli_path, None);
+
+        let mut local = antigravity_account();
+        local.cli_path = Some(exe.clone());
+        let added = antigravity_connection(std::slice::from_ref(&local), None, None).unwrap();
+        assert_eq!(added.cli_path, Some(exe));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn additional_opendesign_accounts_use_separate_keys_and_generated_ids() {

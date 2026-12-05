@@ -490,7 +490,10 @@ fn detail(
                                 antigravity_install(ui, actions);
                             }
                             Some("antigravity_login_required") => {
-                                if ui.button("打开 Antigravity 登录").clicked() {
+                                if ui
+                                    .button("仅在 CLI 未登录时：打开 Antigravity 登录")
+                                    .clicked()
+                                {
                                     actions.push(Action::OpenAntigravity);
                                 }
                             }
@@ -623,32 +626,23 @@ fn draw_account_form(
     }
 
     if form.provider == antigravity::PROVIDER {
+        let pending = form.antigravity_pending.is_some();
+        let located = antigravity::locate_binary(form.tool_path()).is_some();
         ui.add_space(6.0);
-        muted_text(
-            ui,
-            "先完成 Antigravity CLI 的 Google 登录，再回来读取额度。",
-            13.0,
-        );
-        ui.horizontal_wrapped(|ui| {
-            antigravity_install(ui, actions);
-            help_link(
+        if located {
+            muted_text(ui, "App 或 CLI 已登录？直接测试并连接。", 13.0);
+        } else {
+            muted_text(
                 ui,
-                "Google 登录步骤",
-                "https://antigravity.google/docs/install?tab=cli",
-                actions,
+                "读取额度需要官方 Antigravity CLI，并会复用 App 的登录。",
+                13.0,
             );
-        });
-        if ui
-            .add_enabled(
-                antigravity::locate_binary(form.tool_path()).is_some(),
-                egui::Button::new("打开 Antigravity 登录"),
-            )
-            .clicked()
-        {
-            actions.push(Action::OpenAntigravity);
+            ui.horizontal_wrapped(|ui| {
+                antigravity_install(ui, actions);
+            });
         }
-        cli_path_field(ui, form, actions);
-        if editing {
+        ui.add_enabled_ui(!pending, |ui| {
+            cli_path_field(ui, form, actions);
             form_field(
                 ui,
                 "账号昵称（选填）",
@@ -656,14 +650,41 @@ fn draw_account_form(
                 "Antigravity",
                 false,
             );
-            form_buttons(ui, p, form, actions, "保存设置", Action::SaveAccountForm);
+        });
+        if pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted_text(ui, "正在通过本机 Antigravity 登录只读验证额度…", 12.0);
+            });
+        } else if let Some(code) = form.antigravity_error.as_deref() {
+            ui.label(
+                RichText::new(problem_hint(Some(code)))
+                    .font(font(12.0))
+                    .color(p.critical),
+            );
+            if code == "antigravity_usage_unavailable" && located {
+                ui.horizontal_wrapped(|ui| {
+                    antigravity_install(ui, actions);
+                });
+            }
+            if code == "antigravity_login_required" && located {
+                ui.horizontal_wrapped(|ui| {
+                    muted_text(ui, "CLI 未登录时：", 12.0);
+                    if ui.link("打开 Antigravity 登录").clicked() {
+                        actions.push(Action::OpenAntigravity);
+                    }
+                });
+            }
+        }
+        if editing {
+            antigravity_form_buttons(ui, p, form, actions, "保存设置", Action::SaveAccountForm);
         } else {
-            form_buttons(
+            antigravity_form_buttons(
                 ui,
                 p,
                 form,
                 actions,
-                "连接 Antigravity",
+                "测试并连接 Antigravity",
                 Action::ConnectAntigravity,
             );
         }
@@ -764,12 +785,12 @@ fn draw_account_form(
             CredentialKind::LocalOpenCodeGo => {
                 muted_text(
                     ui,
-                    "在 OpenCode 里用 /connect 连接 Go 后，这里就能复用该账号。",
+                    "在 OpenCode 里用 /connect 连接 Go 或 Go Plus 后，可复用该工作区登录；其他工作区请添加各自的密钥。",
                     12.0,
                 );
                 help_link(
                     ui,
-                    "OpenCode Go 接入步骤",
+                    "OpenCode Go / Go Plus 接入说明",
                     "https://opencode.ai/docs/console/go/",
                     actions,
                 );
@@ -868,10 +889,40 @@ fn help_link(ui: &mut Ui, label: &str, url: &'static str, actions: &mut Vec<Acti
 fn antigravity_install(ui: &mut Ui, actions: &mut Vec<Action>) {
     help_link(
         ui,
-        "安装 Antigravity CLI",
-        "https://antigravity.google/docs/getting-started?tab=cli",
+        "安装官方 Antigravity CLI",
+        "https://antigravity.google/docs/install?tab=cli",
         actions,
     );
+}
+
+fn antigravity_form_buttons(
+    ui: &mut Ui,
+    p: Palette,
+    form: &mut AccountForm,
+    actions: &mut Vec<Action>,
+    label: &str,
+    submit: Action,
+) {
+    let pending = form.antigravity_pending.is_some();
+    ui.add_space(9.0);
+    ui.horizontal(|ui| {
+        let text = if pending { "正在验证…" } else { label };
+        let button = egui::Button::new(RichText::new(text).font(semibold(13.0)).color(p.on_accent))
+            .fill(p.accent)
+            .min_size(vec2(110.0, 32.0));
+        if ui.add_enabled(!pending, button).clicked() {
+            actions.push(submit);
+        }
+        if ui
+            .add(egui::Button::new("取消").min_size(vec2(66.0, 32.0)))
+            .clicked()
+        {
+            form.cred_secret_input.clear();
+            form.antigravity_pending = None;
+            form.antigravity_error = None;
+            form.open = false;
+        }
+    });
 }
 
 fn key_guide(ui: &mut Ui, provider: &str, actions: &mut Vec<Action>) {
@@ -896,15 +947,23 @@ fn key_guide(ui: &mut Ui, provider: &str, actions: &mut Vec<Action>) {
         "opencode-go" => {
             muted_text(
                 ui,
-                "在已订阅 Go 的工作区创建或复制 API 密钥，再粘贴到这里。",
+                "OpenCode Go 与 Go Plus 使用同一用量接口。请在对应工作区创建或复制订阅密钥；一个工作区使用一个密钥，另一个工作区请单独添加账号。",
                 12.0,
             );
-            help_link(
-                ui,
-                "打开 OpenCode Console",
-                "https://opencode.ai/console/go",
-                actions,
-            );
+            ui.horizontal_wrapped(|ui| {
+                help_link(
+                    ui,
+                    "打开 OpenCode Go / Go Plus 控制台",
+                    "https://opencode.ai/console/go",
+                    actions,
+                );
+                help_link(
+                    ui,
+                    "查看用量接口说明",
+                    "https://opencode.ai/docs/console/go/",
+                    actions,
+                );
+            });
         }
         "deepseek" => {
             muted_text(

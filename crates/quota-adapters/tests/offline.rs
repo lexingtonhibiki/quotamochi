@@ -7,7 +7,8 @@ use std::{
 
 use chrono::{TimeDelta, Utc};
 use quota_adapters::{
-    codex, credentials, deepseek, harness, opencode_go, scheduler::Scheduler, RESPONSE_LIMIT,
+    antigravity, codex, credentials, deepseek, harness, opencode_go, scheduler::Scheduler,
+    RESPONSE_LIMIT,
 };
 use quota_core::{
     config::{AccountConfig, CredentialRef, HarnessConfig},
@@ -247,6 +248,59 @@ async fn opencode_maps_windows_auth_entitlement_retry_and_malformed_json() {
     finalize(server).await;
 }
 
+const OPENCODE_GO_PLUS_RESPONSE: &str = r#"{
+    "plan": "go_plus",
+    "usage": {
+        "rolling": {"percent":12.5,"resetsAt":"2026-12-01T15:00:00Z"},
+        "weekly": {"percent":45,"resetsAt":"2026-12-05T15:00:00Z"},
+        "monthly": {"percent":100}
+    }
+}"#;
+
+#[tokio::test]
+async fn opencode_go_and_go_plus_share_the_documented_usage_shape() {
+    let (url, server) = serve(
+        "/inference/go/v1/usage",
+        Some(format!("Bearer {}", env::var(test_env()).unwrap())),
+        vec![
+            HttpReply::new(200, OPENCODE_RESPONSE),
+            HttpReply::new(200, OPENCODE_GO_PLUS_RESPONSE),
+        ],
+    )
+    .await;
+    let mut config = config("oc-plans", "opencode-go");
+    set_http(&mut config, url);
+    let go = success(opencode_go::fetch(&config).await);
+    let plus = success(opencode_go::fetch(&config).await);
+    for sample in [&go, &plus] {
+        assert_eq!(
+            sample
+                .meters
+                .iter()
+                .map(|meter| meter.id.as_str())
+                .collect::<Vec<_>>(),
+            ["5h", "1w", "1m"]
+        );
+    }
+    assert!(matches!(
+        go.meters[2].limit,
+        Limit::Ratio {
+            remaining_percent: 81.0
+        }
+    ));
+    assert!(matches!(
+        plus.meters[0].limit,
+        Limit::Ratio {
+            remaining_percent: 87.5
+        }
+    ));
+    assert!(
+        matches!(plus.meters[2].limit, Limit::Ratio { remaining_percent } if remaining_percent == 0.0)
+    );
+    assert!(matches!(plus.meters[2].reset, Reset::Unknown));
+    finalize(server).await;
+}
+
 const DEEPSEEK_RESPONSE: &str = r#"{
     "is_available":false,
     "balance_infos":[
@@ -323,6 +377,75 @@ fn fixture_process(dir: &Path) -> PathBuf {
         .unwrap()
         .success());
     output
+}
+
+fn antigravity_usage_process(dir: &Path) -> PathBuf {
+    let output = dir.join(if cfg!(windows) {
+        "agy-usage-fixture.exe"
+    } else {
+        "agy-usage-fixture"
+    });
+    let source_file = dir.join("agy_usage_fixture.rs");
+    fs::write(
+        &source_file,
+        r##"fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    assert_eq!(args.as_slice(), ["usage", "--json"]);
+    assert!(std::env::var_os("PATH").is_none());
+    assert!(std::env::var_os("OPENAI_API_KEY").is_none());
+    print!(r#"{{"status":"SUCCESS","num_turns":0,"usage":{{"total_tokens":0}},
+    "command":{{"name":"usage","data":{{"groups":[
+        {{"buckets":[{{"id":"gemini-5h","window":"5h","remaining_fraction":0.75,
+            "reset_time":"2026-12-02T02:30:00Z"}}]}},
+        {{"buckets":[{{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5,
+            "reset_time":"2026-12-06T10:00:00Z"}}]}},
+        {{"buckets":[{{"id":"3p-5h","window":"5h","remaining_fraction":0.25,
+            "reset_time":"2026-12-02T02:30:00Z"}}]}},
+        {{"buckets":[{{"id":"3p-weekly","window":"weekly","remaining_fraction":0.125,
+            "reset_time":"2026-12-06T10:00:00Z"}}]}}
+    ]}}}}}}"#);
+}"##,
+    )
+    .unwrap();
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let mut compile = Command::new(rustc);
+    if cfg!(all(windows, target_env = "msvc")) {
+        compile.args(["-C", "target-feature=+crt-static"]);
+    }
+    assert!(compile
+        .arg(&source_file)
+        .arg("-o")
+        .arg(&output)
+        .status()
+        .unwrap()
+        .success());
+    output
+}
+
+#[tokio::test]
+async fn antigravity_uses_structured_read_only_usage_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(antigravity::LOCAL_ACCOUNT_ID, antigravity::PROVIDER);
+    config.cli_path = Some(antigravity_usage_process(dir.path()));
+    let sample = success(antigravity::fetch(&config).await);
+    assert_eq!(
+        sample
+            .meters
+            .iter()
+            .map(|meter| meter.id.as_str())
+            .collect::<Vec<_>>(),
+        ["gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"]
+    );
+    assert!(matches!(
+        sample.meters[0].limit,
+        Limit::Ratio {
+            remaining_percent: 75.0
+        }
+    ));
+    assert!(sample
+        .meters
+        .iter()
+        .all(|meter| matches!(meter.reset, Reset::At { .. })));
 }
 
 fn with_profile(id: &str, path: &Path, payload: &str) -> AccountConfig {

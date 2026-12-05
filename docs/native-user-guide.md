@@ -66,7 +66,7 @@
 - **DeepSeek API** 通过表单里的入口在 DeepSeek 开放平台创建密钥，再粘贴到应用。保存后只显示已保存状态。已设置 `DEEPSEEK_API_KEY` 时也可从「接入本机」发现。
 - **Codex** 选择「使用本机登录」即可复用已登录的 CLI。首次使用可打开登录窗口。已有单独的 `CODEX_HOME` 时，可选择该目录里的 `auth.json`，应用只记录目录。CLI 放在自定义位置时可浏览选择可执行文件。
 - **OpenDesign** 可以复用本机的 Vela 登录。要添加另一个账号，选择 **「添加账号 → OpenDesign → 粘贴额度授权密钥」**，粘贴已开通用量权限、以 `vela_ctrl_` 开头的密钥，再点「连接账号」。`sk-amr-` 开头的 Cloud API 密钥用于调用模型。额度授权存放在 Windows 安全存储，每个账号独立保存。 [官方额度规格](https://github.com/nexu-io/open-design/blob/main/specs/current/coding-plan-client-billing.md) · [Cloud API](https://open-design.ai/help/cloud-api/)
-- **Antigravity** 可自动查找 CLI，也可浏览选择它的位置。通过表单的登录按钮完成 Google 登录后，点「连接 Antigravity」。Agy-Gemini 和 Agy-Others 各占一行，可分别勾选和排序。 [官方安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
+- **Antigravity** 会自动查找官方 CLI。已安装时，App 或 CLI 登录后点「测试并连接 Antigravity」即可只读验证并连接；未安装时需要安装官方 CLI 才能读取额度，它会复用 App 的登录。CLI 在自定义位置时，可在高级设置选择程序位置。Agy-Gemini 和 Agy-Others 各占一行，可分别勾选和排序。 [官方安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
 
 ### 外部用量来源（Harness）
 
