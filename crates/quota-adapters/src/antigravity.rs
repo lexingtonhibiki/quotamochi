@@ -18,6 +18,7 @@ use crate::{bounded_read, isolated_command, native_executable, sample, Fault};
 
 pub const PROVIDER: &str = "antigravity";
 pub const LOCAL_ACCOUNT_ID: &str = "antigravity-local";
+const USAGE_ARGS: [&str; 2] = ["usage", "--json"];
 
 pub(crate) struct DisplayGroupSpec {
     pub id: &'static str,
@@ -140,16 +141,10 @@ async fn read_usage(override_bin: Option<&Path>) -> Result<Vec<Meter>, Fault> {
             command.env(key, value);
         }
     }
+    // `agy usage --json` is the dedicated read-only command. Do not fall back to
+    // sending `/usage` as a model prompt: older or unsupported CLIs must fail closed.
     let mut child = command
-        .args([
-            "-p",
-            "/usage",
-            "--output-format",
-            "json",
-            "--disable-slash-commands=false",
-            "--print-timeout",
-            "14s",
-        ])
+        .args(USAGE_ARGS)
         .current_dir(env::temp_dir())
         .stderr(Stdio::piped())
         .spawn()
@@ -161,15 +156,15 @@ async fn read_usage(override_bin: Option<&Path>) -> Result<Vec<Meter>, Fault> {
             child
                 .wait()
                 .await
-                .map_err(|_| Fault::Transient("process_failed"))
+                .map_err(|_| Fault::Transient("antigravity_process_failed"))
         })
     })
     .await
-    .map_err(|_| Fault::Transient("timeout"))??;
+    .map_err(|_| Fault::Transient("antigravity_timeout"))??;
     let result = if status.success() {
         normalize(&output)
     } else {
-        Err(Fault::Transient("process_failed"))
+        Err(Fault::Transient("antigravity_process_failed"))
     };
     if result.is_err() {
         let needs_login = [output.as_slice(), diagnostics.as_slice()]

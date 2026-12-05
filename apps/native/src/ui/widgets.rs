@@ -59,6 +59,26 @@ pub fn problem_hint(code: Option<&str>) -> String {
         "not_fetched" => crate::i18n::tr("读取用量需要几秒。也可以点击「测试连接」重试。").into(),
         "disabled" => crate::i18n::tr("此账号已停用。重新启用后会采集新的用量。").into(),
         "http_429" => crate::i18n::tr("上游限制了请求频率。采集会按照退避时间恢复。").into(),
+        "antigravity_timeout" => crate::i18n::text(
+            "读取 Antigravity 额度超时。请确认官方 CLI 能运行后重试。",
+            "Reading Antigravity quota timed out. Check the official CLI and retry.",
+        ).into(),
+        "antigravity_process_failed" => crate::i18n::text(
+            "Antigravity CLI 未能完成读取。请更新或重新登录后重试。",
+            "The Antigravity CLI could not read quota. Update it or sign in again.",
+        ).into(),
+        "antigravity_account_conflict" => crate::i18n::text(
+            "验证期间账号配置已变化，请再次测试连接。",
+            "Account settings changed during verification. Test the connection again.",
+        ).into(),
+        "storage_unavailable" => crate::i18n::text(
+            "已验证登录，但保存失败。请重试。",
+            "Sign-in verified. Saving failed. Try again.",
+        ).into(),
+        "probe_unavailable" => crate::i18n::text(
+            "无法启动 Antigravity 验证。请重启应用后重试。",
+            "Could not start Antigravity verification. Restart the app and retry.",
+        ).into(),
         "auth_required" | "credential_missing" | "credential_unavailable" => {
             crate::i18n::tr("认证失效或缺少凭据。更新环境变量、登录或密钥后，重新启用账号。").into()
         }

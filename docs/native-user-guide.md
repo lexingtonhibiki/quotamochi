@@ -78,7 +78,7 @@
 - **Command Code** 在 Studio 的 **API keys** 创建密钥，也可复用 `COMMAND_CODE_API_KEY`。订阅时间窗口和按量 Credits 以独立条目展示。 [Command Code 密钥说明](https://commandcode.ai/docs/studio#api-keys)
 - **Codex** 选择「使用本机登录」即可复用已登录的 CLI。首次使用可打开登录窗口。已有单独的 `CODEX_HOME` 时，可选择该目录里的 `auth.json`，应用只记录目录。CLI 放在自定义位置时可浏览选择可执行文件。
 - **OpenDesign** 点「在浏览器授权并连接」，登录后选择要追踪的工作区并批准。网页要求验证码时，从 QuotaMochi 复制。应用会自动验证额度并保存连接。已有的额度授权可从「其他连接方式」粘贴或复用本机 Vela 授权。 [OpenDesign 用量说明](https://open-design.ai/help/billing/)
-- **Antigravity** 已在本机登录时直接点「测试并连接」。首次使用可先点「通过 Google 登录」，在官方程序引导下完成后回来测试。高级设置支持指定 CLI 路径。Agy-Gemini 和 Agy-Others 可分别勾选和排序。 [官方安装与登录](https://antigravity.google/docs/install/)
+- **Antigravity** 会自动查找官方 CLI。已安装时，App 或 CLI 登录后点「测试并连接 Antigravity」即可只读验证并连接；未安装时需要安装官方 CLI 才能读取额度，它会复用 App 的登录。CLI 在自定义位置时，可在高级设置选择程序位置。Agy-Gemini 和 Agy-Others 各占一行，可分别勾选和排序。 [官方安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
 
 ### 外部用量来源（Harness）
 

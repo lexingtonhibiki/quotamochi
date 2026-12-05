@@ -1,0 +1,6 @@
+{
+  "name": "quotamochi",
+  "version": "1.0.0",
+  "description": "Connect a local Codex sign-in to QuotaMochi and read saved Codex quota windows.",
+  "skills": "./skills/"
+}

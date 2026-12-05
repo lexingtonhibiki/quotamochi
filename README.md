@@ -6,7 +6,7 @@
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-326a8e?style=flat-square"></a>
   <a href="https://github.com/lexingtonhibiki/quotamochi/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/lexingtonhibiki/quotamochi?style=flat-square"></a>
 </p>
-<p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">Chinese</a></p>
+<p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#integrations">Integrations</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">Chinese</a></p>
 
 ![QuotaMochi's floating widget playing the burn effect in demo mode](assets/demo/widget-burn-en.gif)
 
@@ -73,6 +73,14 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 | Custom source | Quota windows and balances your own tool provides | JSON file, HTTP endpoint, or executable |
 
 Window and reset information depend on what each provider reports. See the connection options and account requirements in the [Windows user guide](docs/native-user-guide.en.md).
+
+## Integrations
+
+- **Claude Code** sends its 5h and 1w readings to the QuotaMochi ledger. [Setup and demo](integrations/claude-code/README.md)
+- **OpenCode** uses `/quotamochi` to check saved Go quota or guide account setup. [Install the plugin](integrations/README.md#opencode)
+- **Codex** uses the `codex-quota` skill to connect a local sign-in and check its saved quota. [Install the plugin](integrations/README.md#codex)
+
+[Build your own integration](integrations/README.md#build-an-integration)
 
 ## Custom sources and automation
 

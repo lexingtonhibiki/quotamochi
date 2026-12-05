@@ -22,6 +22,7 @@ aqd source templates
 aqd account list
 aqd account add --provider PROVIDER [--id ID] [--alias NAME] [--auth local|env|credman|profile]
 aqd account update --id ID [--alias NAME] [--enabled true|false] [--auth ...]
+aqd quota list [--provider PROVIDER]
 aqd harness add --id ID --name NAME (--exec EXE | --file FILE | --url URL)
 aqd harness update --id ID [--name NAME] [--exec EXE | --file FILE | --url URL]
 aqd harness template --id ID --name NAME [--provider ID]
@@ -144,6 +145,7 @@ fn execute(args: &[String]) -> Result<Value> {
             (&[], false)
         }
         ["harness", "template"] => (&["--id", "--name", "--provider"], false),
+        ["quota", "list"] => (&["--provider"], false),
         ["display", "group", "list"] => (&["--account"], false),
         ["display", "show" | "hide"] => (&["--item", "--in"], true),
         ["display", "move"] => (&["--item", "--before", "--after"], true),
@@ -212,6 +214,32 @@ fn execute(args: &[String]) -> Result<Value> {
             sources.push(json!({"provider":"antigravity","suggestedId":antigravity::LOCAL_ACCOUNT_ID,"state":"installed"}));
         }
         return Ok(json!({"ok":true,"operation":"source.discover","sources":sources}));
+    }
+    if verb == ["quota", "list"] {
+        let provider = opts.get("--provider");
+        if provider.is_some_and(|id| !valid_id(id)) {
+            return Err("INVALID_PROVIDER");
+        }
+        let cached = storage.snapshots().map_err(storage_error)?;
+        let now = Utc::now();
+        let accounts: Vec<_> = accounts
+            .iter()
+            .filter(|cfg| provider.is_none_or(|id| id == cfg.account.provider.as_str()))
+            .map(|cfg| {
+                let snapshot = cfg
+                    .display_snapshot(cached.iter().find(|s| s.account.id == cfg.account.id), now);
+                json!({
+                    "id": cfg.account.id,
+                    "alias": cfg.account.alias,
+                    "provider": cfg.account.provider,
+                    "enabled": cfg.enabled,
+                    "status": snapshot.status,
+                    "observedAt": snapshot.observed_at,
+                    "meters": snapshot.meters,
+                })
+            })
+            .collect();
+        return Ok(json!({"ok":true,"operation":"quota.list","accounts":accounts}));
     }
 
     let mut display = storage

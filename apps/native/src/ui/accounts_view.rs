@@ -608,7 +608,7 @@ fn detail(
                             }
                             Some("antigravity_login_required") => {
                                 if ui
-                                    .button(crate::i18n::tr("打开 Antigravity 登录"))
+                                    .button(i18n::text("仅在 CLI 未登录时：打开 Antigravity 登录", "Open Antigravity if the CLI is signed out"))
                                     .clicked()
                                 {
                                     actions.push(Action::OpenAntigravity);
@@ -798,40 +798,23 @@ fn draw_account_form(
     }
 
     if form.provider == antigravity::PROVIDER {
+        let pending = form.antigravity_pending.is_some();
+        let located = antigravity::locate_binary(form.tool_path()).is_some();
         ui.add_space(6.0);
-        muted_text(
-            ui,
-            i18n::text(
-                "已在本机登录 Antigravity？直接点「测试并连接」。首次使用请先通过 Google 登录，完成后回来连接。",
-                "Already signed in to Antigravity on this computer? Choose Test & Connect. For a first connection, sign in with Google, then return here.",
-            ),
-            13.0,
-        );
-        ui.horizontal_wrapped(|ui| {
-            antigravity_install(ui, actions);
-            help_link(
+        if located {
+            muted_text(ui, i18n::text("App 或 CLI 已登录？直接测试并连接。", "Signed in through the app or CLI? Test and connect."), 13.0);
+        } else {
+            muted_text(
                 ui,
-                crate::i18n::tr("Google 登录步骤"),
-                "https://antigravity.google/docs/install?tab=cli",
-                actions,
+                i18n::text("读取额度需要官方 Antigravity CLI，并会复用 App 的登录。", "Reading quota requires the official Antigravity CLI, which can reuse your app sign-in."),
+                13.0,
             );
-        });
-        let found = antigravity::locate_binary(form.tool_path()).is_some();
-        if ui
-            .add_enabled(
-                found,
-                egui::Button::new(i18n::text("通过 Google 登录", "Sign in with Google")),
-            )
-            .clicked()
-        {
-            actions.push(Action::OpenAntigravity);
+            ui.horizontal_wrapped(|ui| {
+                antigravity_install(ui, actions);
+            });
         }
-        muted_text(ui, i18n::text(
-            "QuotaMochi 复用 Antigravity 的本机登录。",
-            "QuotaMochi reuses Antigravity’s local sign-in.",
-        ), 12.0);
-        cli_path_field(ui, form, !found, actions);
-        if editing {
+        ui.add_enabled_ui(!pending, |ui| {
+            cli_path_field(ui, form, !located, actions);
             form_field(
                 ui,
                 crate::i18n::tr("账号昵称（选填）"),
@@ -839,22 +822,42 @@ fn draw_account_form(
                 "Antigravity",
                 false,
             );
-            form_buttons(
-                ui,
-                p,
-                form,
-                actions,
-                crate::i18n::tr("保存设置"),
-                Some(Action::SaveAccountForm),
+        });
+        if pending {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                muted_text(ui, i18n::text("正在通过本机 Antigravity 登录只读验证额度…", "Reading quota through your local Antigravity sign-in…"), 12.0);
+            });
+        } else if let Some(code) = form.antigravity_error.as_deref() {
+            ui.label(
+                RichText::new(problem_hint(Some(code)))
+                    .font(font(12.0))
+                    .color(p.critical),
             );
+            if code == "antigravity_usage_unavailable" && located {
+                ui.horizontal_wrapped(|ui| {
+                    antigravity_install(ui, actions);
+                });
+            }
+            if code == "antigravity_login_required" && located {
+                ui.horizontal_wrapped(|ui| {
+                    muted_text(ui, i18n::text("CLI 未登录时：", "If the CLI is signed out:"), 12.0);
+                    if ui.link(crate::i18n::tr("打开 Antigravity 登录")).clicked() {
+                        actions.push(Action::OpenAntigravity);
+                    }
+                });
+            }
+        }
+        if editing {
+            antigravity_form_buttons(ui, p, form, actions, crate::i18n::tr("保存设置"), Action::SaveAccountForm);
         } else {
-            form_buttons(
+            antigravity_form_buttons(
                 ui,
                 p,
                 form,
                 actions,
-                i18n::text("测试并连接", "Test & Connect"),
-                found.then_some(Action::ConnectAntigravity),
+                i18n::text("测试并连接 Antigravity", "Test & connect Antigravity"),
+                Action::ConnectAntigravity,
             );
         }
         return;
@@ -1051,14 +1054,14 @@ fn draw_credential_form(
                 muted_text(
                     ui,
                     i18n::text(
-                        "测试时会尝试读取这台电脑已连接的 Go 额度。要添加另一个账号，请粘贴对应工作区的 API 密钥。",
-                        "The test reads Go usage from your existing OpenCode connection. To add another account, paste a key for its workspace.",
+                        "在 OpenCode 里用 /connect 连接 Go 或 Go Plus 后，可复用该工作区登录。其他工作区请分别添加密钥。",
+                        "After connecting Go or Go Plus with /connect in OpenCode, reuse that workspace sign-in. Add a separate key for each other workspace.",
                     ),
                     12.0,
                 );
                 help_link(
                     ui,
-                    crate::i18n::tr("OpenCode Go 接入步骤"),
+                    i18n::text("OpenCode Go / Go Plus 接入说明", "OpenCode Go and Go Plus setup"),
                     "https://opencode.ai/docs/console/go/",
                     actions,
                 );
@@ -1186,6 +1189,36 @@ fn antigravity_install(ui: &mut Ui, actions: &mut Vec<Action>) {
     );
 }
 
+fn antigravity_form_buttons(
+    ui: &mut Ui,
+    p: Palette,
+    form: &mut AccountForm,
+    actions: &mut Vec<Action>,
+    label: &str,
+    submit: Action,
+) {
+    let pending = form.antigravity_pending.is_some();
+    ui.add_space(9.0);
+    ui.horizontal(|ui| {
+        let text = if pending { i18n::text("正在验证…", "Verifying…") } else { label };
+        let button = egui::Button::new(RichText::new(text).font(semibold(13.0)).color(p.on_accent))
+            .fill(p.accent)
+            .min_size(vec2(110.0, 32.0));
+        if ui.add_enabled(!pending, button).clicked() {
+            actions.push(submit);
+        }
+        if ui
+            .add(egui::Button::new(crate::i18n::tr("取消")).min_size(vec2(66.0, 32.0)))
+            .clicked()
+        {
+            form.cred_secret_input.clear();
+            form.antigravity_pending = None;
+            form.antigravity_error = None;
+            form.open = false;
+        }
+    });
+}
+
 fn key_guide(ui: &mut Ui, provider: &str, actions: &mut Vec<Action>) {
     match provider {
         "opendesign" => {
@@ -1204,8 +1237,8 @@ fn key_guide(ui: &mut Ui, provider: &str, actions: &mut Vec<Action>) {
             muted_text(
                 ui,
                 i18n::text(
-                    "登录 Console，进入 Account → Personal API keys。创建时选择订阅了 Go 的工作区，复制后贴到这里。",
-                    "Sign in to the Console and go to Account → Personal API keys. Choose the workspace subscribed to Go, then copy and paste the key here.",
+                    "登录 Console，进入 Account → Personal API keys。创建时选择订阅了 Go 或 Go Plus 的工作区，复制后贴到这里。",
+                    "Sign in to the Console and go to Account → Personal API keys. Choose the workspace subscribed to Go or Go Plus, then copy and paste the key here.",
                 ),
                 12.0,
             );
