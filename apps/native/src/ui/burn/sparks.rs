@@ -38,6 +38,11 @@ pub(super) fn emit(
     let buoyancy = (f32::from(preset.gravity) / 100.0).clamp(0.0, 1.8);
     let life = (0.45 + f32::from(preset.trail_millis) / 1000.0 * 0.55).clamp(0.45, 1.20);
     let reach = [10.0_f32, 16.0, 26.0][motion.level.index()] * gain * spread * boost;
+    let reach = if preset.intensity == EffectPreset::MAX_INTENSITY && motion.level == Level::Blaze {
+        (reach * 2.25).min(MAX_REACH / 1.5)
+    } else {
+        reach
+    };
     let count = usize::from(preset.particles).min(16);
     let flash = (1.0 - (motion.elapsed / 0.32).clamp(0.0, 1.0)).powi(2);
 
