@@ -4,18 +4,18 @@ use std::{
     time::Instant,
 };
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 pub use quota_adapters::local::{antigravity_account, discover_local_accounts};
 use quota_adapters::{antigravity, codex, credentials, local::BUILTIN_PROVIDERS};
 use quota_core::{
-    config::{AccountConfig, CredentialRef, HarnessConfig, WindowPrefs},
+    config::{AccountConfig, CredentialRef, HarnessConfig, StudioPreset, WindowPrefs, DEFAULT_POLL_SECONDS},
     display::{DisplayCatalog, DisplayConfig},
     format::provider_meta,
     valid_id, Account, Batch, Density, QuotaSnapshot, Theme, ValueMode,
 };
 use quota_storage::AuditEvent;
 
-use crate::{appearance::Appearance, ui::burn::AccountHeat, updates::Updates};
+use crate::{appearance::Appearance, ui::burn::{AccountHeat, Preview}, updates::Updates};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoticeKind {
@@ -131,6 +131,16 @@ pub struct AccountForm {
     pub harness_url: String,
     pub harness_auth_env: String,
     pub harness_file: String,
+    pub agent_source: String,
+    pub manual_source: bool,
+    pub probe_id: Option<u64>,
+    pub browser_login: Option<BrowserLogin>,
+}
+
+#[derive(Clone)]
+pub struct BrowserLogin {
+    pub approval: Option<(String, String)>,
+    pub _cancel_when_closed: tokio::sync::watch::Sender<()>,
 }
 
 impl Default for AccountForm {
@@ -141,13 +151,11 @@ impl Default for AccountForm {
 
 impl AccountForm {
     pub fn new_for_provider(provider: &str) -> Self {
-        let (cred_kind, poll_seconds) = match provider {
-            "codex" => (CredentialKind::LocalCodex, "600"),
-            "opencode-go" => (CredentialKind::LocalOpenCodeGo, "300"),
-            "opendesign" => (CredentialKind::LocalOpenDesign, "300"),
-            antigravity::PROVIDER => (CredentialKind::None, "300"),
-            "harness" => (CredentialKind::None, "300"),
-            _ => (CredentialKind::WindowsCredential, "300"),
+        let cred_kind = match provider {
+            "codex" => CredentialKind::LocalCodex,
+            "opencode-go" => CredentialKind::LocalOpenCodeGo,
+            antigravity::PROVIDER | "harness" => CredentialKind::None,
+            _ => CredentialKind::WindowsCredential,
         };
         Self {
             open: false,
@@ -158,7 +166,7 @@ impl AccountForm {
             provider: provider.into(),
             custom_provider: String::new(),
             enabled: true,
-            poll_seconds: poll_seconds.into(),
+            poll_seconds: DEFAULT_POLL_SECONDS.to_string(),
             ttl_seconds: "1200".into(),
             base_url: String::new(),
             cli_path: String::new(),
@@ -176,6 +184,10 @@ impl AccountForm {
             harness_url: String::new(),
             harness_auth_env: String::new(),
             harness_file: String::new(),
+            agent_source: String::new(),
+            manual_source: false,
+            probe_id: None,
+            browser_login: None,
         }
     }
 
@@ -189,7 +201,9 @@ impl AccountForm {
                     CredentialRef::LocalOpenCodeGo | CredentialRef::LocalOpenDesign
                 )
         });
-        if local_already_connected {
+        if local_already_connected
+            || (provider == "opencode-go" && !quota_adapters::opencode_go::local_login_available())
+        {
             form.cred_kind = CredentialKind::WindowsCredential;
         }
         form.open = true;
@@ -309,6 +323,10 @@ impl AccountForm {
             harness_url,
             harness_auth_env,
             harness_file,
+            agent_source: String::new(),
+            manual_source: true,
+            probe_id: None,
+            browser_login: None,
         }
     }
 
@@ -316,6 +334,29 @@ impl AccountForm {
         &self,
         existing: &[AccountConfig],
     ) -> Result<(AccountConfig, Option<String>), String> {
+        self.build_config_inner(existing, false)
+    }
+
+    pub fn build_opendesign_browser_config(
+        &self,
+        existing: &[AccountConfig],
+    ) -> Result<AccountConfig, String> {
+        let mut form = self.clone();
+        form.cred_kind = CredentialKind::WindowsCredential;
+        form.harness_kind = HarnessKind::None;
+        form.cred_secret_input.clear();
+        form.enabled = true;
+        form.build_config_inner(existing, true).map(|(config, _)| config)
+    }
+
+    fn build_config_inner(
+        &self,
+        existing: &[AccountConfig],
+        browser_login: bool,
+    ) -> Result<(AccountConfig, Option<String>), String> {
+        if self.provider == "harness" && !self.manual_source {
+            return crate::agent_source::parse(&self.agent_source, existing).map(|config| (config, None));
+        }
         let external = self.is_external();
         let provider = if self.provider == "harness" && !self.custom_provider.trim().is_empty() {
             self.custom_provider.trim().to_owned()
@@ -323,15 +364,17 @@ impl AccountForm {
             self.provider.clone()
         };
         if external && BUILTIN_PROVIDERS.contains(&provider.as_str()) {
-            return Err("此来源 ID 属于内置平台。请选择其他 ID。".into());
+            return Err(crate::i18n::tr("此来源 ID 属于内置平台。请选择其他 ID。").into());
         }
         if external && self.harness_kind == HarnessKind::None {
-            return Err("请选择文件、接口或命令作为用量来源。".into());
+            return Err(crate::i18n::tr("请选择文件、接口或命令作为用量来源。").into());
         }
         if self.editing_id.as_deref() != Some(antigravity::LOCAL_ACCOUNT_ID)
             && self.id.trim() == antigravity::LOCAL_ACCOUNT_ID
         {
-            return Err("此标识已保留给 Antigravity。请留空自动生成账号 ID。".into());
+            return Err(
+                crate::i18n::tr("此标识已保留给 Antigravity。请留空自动生成账号 ID。").into(),
+            );
         }
         let id = if self.id.trim().is_empty() {
             available_name(
@@ -363,29 +406,30 @@ impl AccountForm {
             provider: provider.clone(),
         };
         account.validate().map_err(|_| {
-            "账号 ID/数据源需为小写字母数字及 _/-，别称 1~20 字、名称 1~96 字。".to_owned()
+            crate::i18n::tr("账号 ID/数据源需为小写字母数字及 _/-，别称 1~20 字、名称 1~96 字。")
+                .to_owned()
         })?;
         if !valid_id(&id) {
-            return Err("账号 ID 格式无效。".into());
+            return Err(crate::i18n::tr("账号 ID 格式无效。").into());
         }
         let poll_seconds: u64 = self
             .poll_seconds
             .trim()
             .parse()
-            .map_err(|_| "轮询周期需为非负整数秒。".to_owned())?;
+            .map_err(|_| crate::i18n::tr("轮询周期需为非负整数秒。").to_owned())?;
         let ttl_seconds: u64 = self
             .ttl_seconds
             .trim()
             .parse()
-            .map_err(|_| "缓存有效期 TTL 需为正整数秒。".to_owned())?;
+            .map_err(|_| crate::i18n::tr("缓存有效期 TTL 需为正整数秒。").to_owned())?;
         if ttl_seconds == 0 {
-            return Err("缓存有效期 TTL 需大于 0 秒。".into());
+            return Err(crate::i18n::tr("缓存有效期 TTL 需大于 0 秒。").into());
         }
         let base = self.base_url.trim();
         let base_url = (self.supports_base_url() && !base.is_empty()).then(|| base.to_owned());
         let cli_path = if let Some(path) = self.tool_path() {
             if !path.is_absolute() {
-                return Err("请填写 CLI 程序的绝对路径。".into());
+                return Err(crate::i18n::tr("请填写 CLI 程序的绝对路径。").into());
             }
             let found = match provider.as_str() {
                 "codex" => codex::locate_binary(Some(path)),
@@ -393,7 +437,9 @@ impl AccountForm {
                 _ => None,
             };
             if found.is_none() {
-                return Err("找不到所选的 CLI。请选择本机已安装的可执行文件。".into());
+                return Err(
+                    crate::i18n::tr("找不到所选的 CLI。请选择本机已安装的可执行文件。").into(),
+                );
             }
             Some(path.to_path_buf())
         } else {
@@ -404,7 +450,9 @@ impl AccountForm {
                 && !url.starts_with("http://127.0.0.1")
                 && !url.starts_with("http://localhost")
             {
-                return Err("Base URL 必须使用 https:// 或本机 loopback 地址。".into());
+                return Err(
+                    crate::i18n::tr("Base URL 必须使用 https:// 或本机 loopback 地址。").into(),
+                );
             }
         }
         let old = existing
@@ -425,7 +473,7 @@ impl AccountForm {
             CredentialKind::LocalCodex
             | CredentialKind::LocalOpenCodeGo
             | CredentialKind::LocalOpenDesign => {
-                return Err("本机登录必须与提供方匹配。".into());
+                return Err(crate::i18n::tr("本机登录必须与提供方匹配。").into());
             }
             CredentialKind::WindowsCredential => {
                 if self.harness_kind == HarnessKind::None
@@ -434,26 +482,29 @@ impl AccountForm {
                         .as_deref()
                         .is_some_and(|key| !quota_adapters::opendesign::is_control_key(key))
                 {
-                    return Err("请粘贴以 vela_ctrl_ 开头的额度授权密钥。OpenDesign 的 Cloud API 密钥用于调用模型。".into());
+                    return Err(crate::i18n::tr("请粘贴以 vela_ctrl_ 开头的额度授权密钥。OpenDesign 的 Cloud API 密钥用于调用模型。").into());
                 }
                 if let Some(old) =
                     old.filter(|c| matches!(c.credential, CredentialRef::WindowsCredential { .. }))
                 {
                     old.credential.clone()
                 } else {
-                    if secret.is_none() && self.harness_kind == HarnessKind::None {
-                        return Err("请先粘贴密钥，再连接账号。".into());
+                    if secret.is_none() && self.harness_kind == HarnessKind::None && !browser_login {
+                        return Err(crate::i18n::tr("请先粘贴密钥，再连接账号。").into());
                     }
                     CredentialRef::WindowsCredential {
-                        target: credentials::credential_target(&provider, &id)
-                            .map_err(|_| "无法生成 Windows 凭据目标名。".to_owned())?,
+                        target: credentials::credential_target(&provider, &id).map_err(|_| {
+                            crate::i18n::tr("无法生成 Windows 凭据目标名。").to_owned()
+                        })?,
                     }
                 }
             }
             CredentialKind::Environment => {
                 let var = self.cred_env_var.trim();
                 if var.is_empty() {
-                    return Err("请填写环境变量名（例如 DEEPSEEK_API_KEY）。".into());
+                    return Err(
+                        crate::i18n::tr("请填写环境变量名（例如 DEEPSEEK_API_KEY）。").into(),
+                    );
                 }
                 CredentialRef::Environment {
                     var_name: var.to_owned(),
@@ -462,7 +513,7 @@ impl AccountForm {
             CredentialKind::ProfilePath => {
                 let path = self.cred_profile_path.trim();
                 if path.is_empty() {
-                    return Err("请填写 Codex Profile 目录的绝对路径。".into());
+                    return Err(crate::i18n::tr("请填写 Codex Profile 目录的绝对路径。").into());
                 }
                 CredentialRef::ProfilePath {
                     path: PathBuf::from(path),
@@ -474,12 +525,12 @@ impl AccountForm {
             HarnessKind::Cli => {
                 let exe = self.harness_executable.trim();
                 if !Path::new(exe).is_absolute() {
-                    return Err("请填写本地命令的可执行文件绝对路径。".into());
+                    return Err(crate::i18n::tr("请填写本地命令的可执行文件绝对路径。").into());
                 }
                 let raw_args = self.harness_args.trim();
                 let args = if raw_args.starts_with('[') {
                     serde_json::from_str(raw_args)
-                        .map_err(|_| "命令参数必须是 JSON 字符串数组。")?
+                        .map_err(|_| crate::i18n::tr("命令参数必须是 JSON 字符串数组。"))?
                 } else {
                     raw_args.split_whitespace().map(str::to_owned).collect()
                 };
@@ -491,14 +542,14 @@ impl AccountForm {
             HarnessKind::Http => {
                 let url = self.harness_url.trim();
                 if url.is_empty() {
-                    return Err("请填写提供用量 JSON 的 Web 地址。".into());
+                    return Err(crate::i18n::tr("请填写提供用量 JSON 的 Web 地址。").into());
                 }
                 if url.contains(['@', '?', '#'])
                     && !old.is_some_and(|config| matches!(
                         &config.harness, Some(HarnessConfig::Http { url: saved, .. }) if saved == url
                     ))
                 {
-                    return Err("请使用干净的用量接口地址。授权信息通过下方环境变量传入。".into());
+                    return Err(crate::i18n::tr("请使用干净的用量接口地址。授权信息通过下方环境变量传入。").into());
                 }
                 let auth_header_env = (!self.harness_auth_env.trim().is_empty())
                     .then(|| self.harness_auth_env.trim().to_owned());
@@ -510,7 +561,7 @@ impl AccountForm {
             HarnessKind::File => {
                 let path = self.harness_file.trim();
                 if !Path::new(path).is_absolute() {
-                    return Err("请填写用量 JSON 文件的绝对路径。".into());
+                    return Err(crate::i18n::tr("请填写用量 JSON 文件的绝对路径。").into());
                 }
                 Some(HarnessConfig::File {
                     path: PathBuf::from(path),
@@ -549,12 +600,20 @@ pub struct Model {
     pub mock_batch: Batch,
     pub configured_configs: Vec<AccountConfig>,
     pub configured_snapshots: HashMap<String, QuotaSnapshot>,
+    pub(crate) usage_history: Option<crate::usage_history::UsageHistory>,
     pub display_config: DisplayConfig,
     pub demo_display: DisplayConfig,
     pub display_notice: Option<String>,
     pub previous_snapshots: HashMap<String, QuotaSnapshot>,
+    pub balance_debits: crate::balance_motion::BalanceDebits,
     pub heat: HashMap<String, AccountHeat>,
-    pub preview_burn: Option<Instant>,
+    pub preview_burn: Option<Preview>,
+    pub studio_preview: Option<Preview>,
+    pub studio_theme_preview: Option<StudioPreset>,
+    pub studio_preview_rect: Option<egui::Rect>,
+    pub hud_return_at: Option<Instant>,
+    pub system_reduced_motion: bool,
+    pub burn_paused_until: Option<Instant>,
     pub appearance: Appearance,
     pub updates: Updates,
     pub background: Option<egui::ColorImage>,
@@ -566,6 +625,11 @@ pub struct Model {
     pub prefs: WindowPrefs,
     pub pinned: bool,
     pub click_through: bool,
+    pub widget_toolbar: bool,
+    pub widget_awake: bool,
+    pub widget_guide: Option<bool>,
+    pub widget_columns: crate::appearance::WidgetColumns,
+    pub widget_refresh: Option<(Instant, Option<String>, bool)>,
     pub selected: Option<String>,
     pub provider_filter: Option<String>,
     pub account_selection: Option<String>,
@@ -622,12 +686,20 @@ impl Model {
             mock_batch,
             configured_configs,
             configured_snapshots,
+            usage_history: None,
             display_config: DisplayConfig::default(),
             demo_display,
             display_notice: None,
             previous_snapshots: HashMap::new(),
+            balance_debits: HashMap::new(),
             heat: HashMap::new(),
             preview_burn: None,
+            studio_preview: None,
+            studio_theme_preview: None,
+            studio_preview_rect: None,
+            hud_return_at: None,
+            system_reduced_motion: quota_win::window::reduce_motion(),
+            burn_paused_until: None,
             appearance: Appearance::default(),
             updates: Updates::default(),
             background: None,
@@ -639,6 +711,11 @@ impl Model {
             prefs,
             pinned,
             click_through: false,
+            widget_toolbar: false,
+            widget_awake: false,
+            widget_guide: None,
+            widget_columns: crate::appearance::WidgetColumns::default(),
+            widget_refresh: None,
             selected: None,
             provider_filter: None,
             account_selection: None,
@@ -688,13 +765,72 @@ impl Model {
         quota_adapters::display::catalog(snapshots, self.active_display_config())
     }
 
+    pub fn next_widget_columns(&self) -> crate::appearance::WidgetColumns {
+        let mut snapshots = self.visible_accounts();
+        // Last-known window identities keep the HUD steady through a temporary fetch failure.
+        if !self.is_demo() {
+            for snapshot in &mut snapshots {
+                if snapshot.status != quota_core::Status::Healthy
+                    && snapshot.problem.as_deref() != Some("disabled")
+                    && snapshot.meters.is_empty()
+                {
+                    if let Some(previous) = self.previous_snapshots.get(&snapshot.account.id) {
+                        if previous.account.provider == snapshot.account.provider
+                            && previous.source == snapshot.source
+                        {
+                            snapshot.meters = previous.meters.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let catalog = self.display_catalog(&snapshots);
+        let rows = quota_core::display::resolve_display_items(
+            &snapshots,
+            &catalog,
+            self.active_display_config(),
+        );
+        crate::appearance::WidgetColumns::from_rows(&rows, self.appearance.widget.show_monthly)
+    }
+
     pub fn recent_snapshots(&self) -> Option<&HashMap<String, QuotaSnapshot>> {
         ((self.appearance.recent_usage || self.appearance.burn_effect) && !self.is_demo())
             .then_some(&self.previous_snapshots)
     }
 
+    pub(crate) fn usage_trend(
+        &self,
+        snapshot: &QuotaSnapshot,
+        meter: &quota_core::Meter,
+        now: DateTime<Utc>,
+    ) -> Option<crate::usage_history::UsageTrend> {
+        self.usage_history.as_ref()?.trend(
+            snapshot,
+            meter,
+            self.previous_snapshots.get(&snapshot.account.id),
+            now,
+        )
+    }
+
     pub fn visible_heat(&self) -> Option<&HashMap<String, AccountHeat>> {
-        (self.appearance.burn_effect && !self.is_demo()).then_some(&self.heat)
+        (self.appearance.burn_effect && !self.is_demo() && !self.burn_paused()).then_some(&self.heat)
+    }
+
+    pub fn visible_balance_debits(&self) -> Option<&crate::balance_motion::BalanceDebits> {
+        (self.appearance.burn_effect && !self.is_demo() && !self.burn_paused())
+            .then_some(&self.balance_debits)
+    }
+
+    pub fn effect_preview(&self) -> Option<Preview> {
+        self.preview_burn.filter(|_| !self.burn_paused() && self.appearance.burn_effect)
+    }
+
+    pub fn burn_paused(&self) -> bool {
+        self.burn_paused_until.is_some_and(|until| until > Instant::now())
+    }
+
+    pub fn reduce_motion(&self) -> bool {
+        self.prefs.theme_rotation.reduce_motion.unwrap_or(self.system_reduced_motion)
     }
 
     pub fn configured_accounts(&self) -> Vec<QuotaSnapshot> {

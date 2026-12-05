@@ -206,7 +206,7 @@ function Stop-AppProcess($Proc, [switch]$RecordExit) {
 function Wait-TrayReady([string]$Dir, [string]$JsonPath, [bool]$Demo = $false) {
     $env:AI_QUOTA_PROFILE_DIR = $Dir
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $options = if ($Demo) { @('--demo', '--tray') } else { @('--tray') }
+    $options = if ($Demo) { @('--demo', '--stop-preview', '--tray') } else { @('--tray') }
     $proc = Start-Exe $ExePath $options
     do {
         if ($proc.HasExited) {
@@ -267,7 +267,9 @@ try {
         @{ view = 'theme'; max = $thresholds.themePeakPrivateMiBMax }
     )) {
         $v = $stage.view
-        Send-Native @("--$v", '--capture', (Join-Path $resultsPath "final-$v.png")) | Out-Null
+        $open = @("--$v")
+        if ($v -eq 'theme') { $open += '--stop-preview' }
+        Send-Native ($open + @('--capture', (Join-Path $resultsPath "final-$v.png"))) | Out-Null
         $state = Read-State $statePath
         if ($state.view -ne $v -or $state.recreateCount -ne 1) {
             throw "Unexpected state for ${v}: $($state | ConvertTo-Json -Compress)"
@@ -299,7 +301,7 @@ try {
 
     $profile.passed = $profile.evaluation.recreateCountPassed -and
         @($profile.evaluation.Values | Where-Object { $_ -is [System.Collections.IDictionary] -and !$_.passed }).Count -eq 0
-    if (!$profile.passed) { throw 'One or more final profiling thresholds failed.' }
+    if (!$profile.passed) { $profile.error = 'One or more final profiling thresholds failed.' }
 
     # === Part B: Functional E2E Gates ===
     New-Item -ItemType Directory -Path $e2eTmp | Out-Null
@@ -308,6 +310,7 @@ try {
     $app = $boot2.proc
 
     $normal = Read-State $e2eState
+    Record-Check 'auto_dodge_default' ($normal.widgetInputMode -eq 'auto_dodge' -and $normal.widgetKeyWake) "mode=$($normal.widgetInputMode) wake=$($normal.widgetKeyWake)"
     Send-Native @('--demo') | Out-Null
     $s0 = Read-State $e2eState
     Record-Check 'tray_initial_state' ($normal.view -eq 'tray' -and $normal.dataMode -eq 'configured' -and $normal.accountsCount -eq 0 -and $normal.themeLowThreshold -eq 10 -and $s0.accountsCount -eq 8 -and $s0.dataMode -eq 'mock') "normal=$($normal.accountsCount) demo=$($s0.accountsCount) low=$($normal.themeLowThreshold)"
@@ -363,6 +366,42 @@ try {
     $afterBadLayout = Read-State $e2eState
     Record-Check 'layout_hot_apply_and_png' ($layoutState.view -eq 'widget' -and $layoutState.widgetWidth -eq 384 -and $layoutState.widgetHeight -eq 112 -and $layoutState.widgetOpacity -eq 81 -and $layoutState.backgroundLoaded -and $layoutState.showMonthly -eq $false -and $layoutState.accountColors -eq 1 -and (Test-Path -LiteralPath $layoutPng) -and $badLayout.code -ne 0 -and $afterBadLayout.widgetOpacity -eq 81) "widget=$($layoutState.widgetWidth)x$($layoutState.widgetHeight) opacity=$($layoutState.widgetOpacity) png=$($layoutState.backgroundLoaded) month=$($layoutState.showMonthly) colors=$($layoutState.accountColors) invalid=$($badLayout.code)"
 
+    $mainReference = Join-Path $e2eTmp 'main-size.png'
+    $appearanceCapture = Join-Path $resultsPath 'widget-settings-en.png'
+    Send-Native @('--dashboard', '--capture', $mainReference) | Out-Null
+    Send-Native @('--widget-settings', '--language', 'en', '--capture', $appearanceCapture) | Out-Null
+    $english = Read-State $e2eState
+    Record-Check 'widget_settings_opens_and_switches_language' ($english.view -eq 'widget-settings' -and $english.language -eq 'english' -and !$english.clickThrough) "view=$($english.view) language=$($english.language)"
+    $mainSize = ([IO.File]::ReadAllBytes($mainReference)[16..23] -join ',')
+    $appearanceSize = ([IO.File]::ReadAllBytes($appearanceCapture)[16..23] -join ',')
+    Record-Check 'appearance_inherits_main_window_size' ($mainSize -eq $appearanceSize) "dashboard and appearance share PNG IHDR dimensions"
+    $roundTripsOk = $true
+    for ($trip = 0; $trip -lt 3; $trip++) {
+        Send-Native @('--widget') | Out-Null
+        $hud = Read-State $e2eState
+        Send-Native @('--widget-settings', '--stop-preview') | Out-Null
+        $studio = Read-State $e2eState
+        $roundTripsOk = $roundTripsOk -and $hud.view -eq 'widget' -and $studio.view -eq 'widget-settings' -and
+            $hud.recreateCount -eq $english.recreateCount -and $studio.recreateCount -eq $english.recreateCount -and
+            $hud.widgetWidth -eq $layoutState.widgetWidth -and $hud.widgetHeight -eq $layoutState.widgetHeight -and
+            $hud.widgetOpacity -eq $layoutState.widgetOpacity -and !$studio.clickThrough
+    }
+    Record-Check 'widget_and_main_settings_round_trip' $roundTripsOk "three round trips through the same renderer, HUD size and opacity retained"
+    $effectPath = Join-Path $e2eTmp 'effects.json'
+    Send-Native @('--export-effects', $effectPath) | Out-Null
+    $preset = Get-Content -LiteralPath $effectPath -Raw | ConvertFrom-Json
+    $preset.style = 'embers'
+    $preset.sensitivity = 175
+    $preset.particles = 12
+    $preset | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $effectPath -Encoding UTF8
+    Send-Native @('--import-effects', $effectPath) | Out-Null
+    $preset.particles = 25
+    $preset | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $effectPath -Encoding UTF8
+    $invalid = Invoke-Exe $ExePath @('--import-effects', $effectPath)
+    Send-Native @('--export-effects', $effectPath) | Out-Null
+    $export = Get-Content -LiteralPath $effectPath -Raw | ConvertFrom-Json
+    Record-Check 'effect_presets_round_trip_and_invalid_rollback' ($invalid.code -ne 0 -and $export.style -eq 'embers' -and $export.sensitivity -eq 175 -and $export.particles -eq 12) "style=$($export.style) sensitivity=$($export.sensitivity) invalid=$($invalid.code)"
+
     # 6. Full process restart preserves SQLite theme state
     Stop-AppProcess $app
     $app.Dispose()
@@ -374,18 +413,73 @@ try {
 
     Record-Check 'layout_survives_restart' ($s4.widgetWidth -eq 384 -and $s4.widgetHeight -eq 112 -and $s4.widgetOpacity -eq 81 -and $s4.backgroundLoaded -and $s4.showMonthly -eq $false -and $s4.accountColors -eq 1) "widget=$($s4.widgetWidth)x$($s4.widgetHeight) opacity=$($s4.widgetOpacity) png=$($s4.backgroundLoaded) month=$($s4.showMonthly) colors=$($s4.accountColors)"
     Record-Check 'demo_is_session_only' ($s4.dataMode -eq 'configured' -and $s4.accountsCount -eq 0) "mode=$($s4.dataMode) accounts=$($s4.accountsCount)"
+    Send-Native @('--export-effects', $effectPath) | Out-Null
+    $restoredPreset = Get-Content -LiteralPath $effectPath -Raw | ConvertFrom-Json
+    Record-Check 'language_and_effect_preset_survive_restart' ($s4.language -eq 'english' -and $restoredPreset.style -eq 'embers' -and $restoredPreset.sensitivity -eq 175) "language=$($s4.language) style=$($restoredPreset.style)"
+    Record-Check 'three_day_schedule_survives_restart' ($s4.themeRotationEnabled -and $s4.themeRotationDays -eq 3 -and ([DateTime]$s4.themeRotationAt -gt [DateTime]::UtcNow.AddDays(2)) -and ($s4.themeRotationAt -eq $s2.themeRotationAt)) "next=$($s4.themeRotationAt) preset=$($s4.themePreset)"
+
+    Send-Native @('--motion', 'full', '--widget-settings') | Out-Null
+    Start-Sleep -Milliseconds 350
+    $automatic = Read-State $e2eState
+    Send-Native @('--stop-preview') | Out-Null
+    Start-Sleep -Milliseconds 250
+    $paused = Read-State $e2eState
+    Record-Check 'studio_preview_autoplays_and_can_pause' ($automatic.burnActive -and !$paused.burnActive) "autoplay=$($automatic.burnActive) paused=$(!$paused.burnActive)"
 
     Send-Native @('--theme', '--preview-burn') | Out-Null
     $burnStart = Read-State $e2eState
-    Start-Sleep -Milliseconds 2200
+    Start-Sleep -Milliseconds 8100
     $burnHeld = Read-State $e2eState
-    Start-Sleep -Milliseconds 5700
+    Start-Sleep -Milliseconds 2200
     $burnEnd = Read-State $e2eState
     Start-Sleep -Milliseconds 260
     $burnSettled = Read-State $e2eState
     Record-Check 'burn_preview_holds_then_settles' ($burnHeld.burnActive -and !$burnEnd.burnActive -and $burnHeld.frameCount -gt $burnStart.frameCount -and $burnEnd.frameCount -gt $burnHeld.frameCount -and $burnEnd.frameCount -eq $burnSettled.frameCount) "active=$($burnHeld.burnActive) -> $($burnEnd.burnActive) frames=$($burnStart.frameCount) -> $($burnHeld.frameCount) -> $($burnEnd.frameCount) -> $($burnSettled.frameCount)"
 
-    # 7. Click-through enable, tray/CLI recovery, and auto-reset on view switch
+    Send-Native @('--demo', '--widget') | Out-Null
+    Start-Sleep -Milliseconds 650
+    $demoBurn = Read-State $e2eState
+    Send-Native @('--capture', (Join-Path $resultsPath 'hud-burn-en.png')) | Out-Null
+    Send-Native @('--stop-preview') | Out-Null
+    Start-Sleep -Milliseconds 350
+    $demoStop = Read-State $e2eState
+    Send-Native @('--configured') | Out-Null
+    Record-Check 'demo_widget_renders_burn_and_stops' ($demoBurn.burnActive -and $demoBurn.frameCount -lt $demoStop.frameCount -and !$demoStop.burnActive -and $demoStop.dataMode -eq 'mock') "demo=$($demoBurn.burnActive) stopped=$(!$demoStop.burnActive)"
+
+    # Only max strength creates a native spark layer outside the widget.
+    $sparkPreset = Get-Content -LiteralPath $effectPath -Raw | ConvertFrom-Json
+    $sparkPreset.style = 'sparks'
+    $sparkPreset.particles = 24
+    $sparkPreset.spread = 100
+    $sparkPresetPath = Join-Path $e2eTmp 'spark-preset.json'
+    $sparkPreset.intensity = 149
+    [IO.File]::WriteAllText($sparkPresetPath, ($sparkPreset | ConvertTo-Json -Depth 6))
+    Send-Native @('--demo', '--widget', '--import-effects', $sparkPresetPath, '--preview-burn') | Out-Null
+    Start-Sleep -Milliseconds 420
+    $inBounds = Read-State $e2eState
+    $sparkPreset.intensity = 150
+    [IO.File]::WriteAllText($sparkPresetPath, ($sparkPreset | ConvertTo-Json -Depth 6))
+    Send-Native @('--import-effects', $sparkPresetPath, '--preview-burn') | Out-Null
+    Start-Sleep -Milliseconds 420
+    $spill = Read-State $e2eState
+    Send-Native @('--capture', (Join-Path $resultsPath 'hud-max-sparks.png')) | Out-Null
+    Send-Native @('--motion', 'reduced') | Out-Null
+    Start-Sleep -Milliseconds 250
+    $reduced = Read-State $e2eState
+    Send-Native @('--motion', 'full', '--preview-burn') | Out-Null
+    Start-Sleep -Milliseconds 350
+    $resumed = Read-State $e2eState
+    Send-Native @('--stop-preview', '--configured') | Out-Null
+    Start-Sleep -Milliseconds 350
+    $settled = Read-State $e2eState
+    Record-Check 'max_sparks_spill_only_while_animating' ($inBounds.burnActive -and !$inBounds.sparkSpillActive -and $spill.sparkSpillActive -and !$reduced.sparkSpillActive -and $resumed.sparkSpillActive -and !$settled.sparkSpillActive) "149%=$($inBounds.sparkSpillActive) 150%=$($spill.sparkSpillActive) reduced=$($reduced.sparkSpillActive) resumed=$($resumed.sparkSpillActive) stopped=$($settled.sparkSpillActive)"
+    Send-Native @('--import-effects', $effectPath) | Out-Null
+
+    Send-Native @('--rotate-theme') | Out-Null
+    $rotated = Read-State $e2eState
+    Record-Check 'random_theme_rotation_excludes_current_and_keeps_settings' (($rotated.themePreset -ne $s4.themePreset) -and ($rotated.configuredAccountsCount -eq $s4.configuredAccountsCount) -and ($rotated.themeLowThreshold -eq $s4.themeLowThreshold) -and ($rotated.widgetOpacity -eq $s4.widgetOpacity)) "preset=$($s4.themePreset) -> $($rotated.themePreset), next=$($rotated.themeRotationAt)"
+
+    # 7. Click-through affects only the widget, with explicit tray/CLI recovery.
     Send-Native @('--widget', '--click-through') | Out-Null
     $s5 = Read-State $e2eState
     Send-Native @('--disable-click-through') | Out-Null
@@ -394,6 +488,23 @@ try {
     Send-Native @('--dashboard') | Out-Null
     $s7 = Read-State $e2eState
     Record-Check 'click_through_enable_and_recovery' ($s5.clickThrough -eq $true -and $s6.clickThrough -eq $false -and $s7.clickThrough -eq $false -and $s7.view -eq 'dashboard') "on=$($s5.clickThrough) disabled=$($s6.clickThrough) afterSwitch=$($s7.clickThrough)"
+
+    Send-Native @('--widget', '--auto-dodge') | Out-Null
+    $auto = Read-State $e2eState
+    Record-Check 'auto_dodge_is_pass_through_before_hover' ($auto.clickThrough -and $auto.widgetInputMode -eq 'auto_dodge' -and !$auto.widgetToolbar -and !$auto.widgetAwake) "mode=$($auto.widgetInputMode) pass=$($auto.clickThrough) toolbar=$($auto.widgetToolbar)"
+
+    Send-Native @('--lock-click-through') | Out-Null
+    $locked = Read-State $e2eState
+    Stop-AppProcess $app
+    $app.Dispose()
+    $app = $null
+    $lockBoot = Wait-TrayReady $e2eTmp $e2eState
+    $app = $lockBoot.proc
+    Send-Native @('--widget') | Out-Null
+    $restored = Read-State $e2eState
+    Send-Native @('--disable-click-through') | Out-Null
+    $unlocked = Read-State $e2eState
+    Record-Check 'pure_display_persists_without_an_input_timer' ($locked.clickThrough -and !$locked.widgetKeyWake -and !$locked.widgetInputTimer -and $restored.clickThrough -and !$restored.widgetKeyWake -and !$restored.widgetInputTimer -and !$unlocked.clickThrough -and $unlocked.widgetInputMode -eq 'interactive') "lock=$($locked.clickThrough) restored=$($restored.clickThrough) inputTimer=$($restored.widgetInputTimer) recovered=$($unlocked.widgetInputMode)"
 
     # 8. Refresh increments sequence
     Send-Native @('--demo') | Out-Null

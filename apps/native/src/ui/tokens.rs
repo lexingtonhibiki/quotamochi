@@ -1,40 +1,90 @@
 use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Vec2};
-use quota_core::{format::ThemePreset, luminance, Density, Theme};
+use quota_core::{
+    config::{StudioPreset, ThemeRotation},
+    format::ThemePreset,
+    luminance, Density, Theme,
+};
 
 const PAPER: ThemePreset = ThemePreset {
     name: "纸白（亮色）",
-    background: "#F4F1EA",
-    surface: "#FBFAF6",
-    accent: "#0A7368",
+    background: "#F6F4EF",
+    surface: "#FFFFFF",
+    accent: "#0F7B6C",
 };
 
-pub const PRESETS: [ThemePreset; 3] = [
-    PAPER,
-    ThemePreset {
+pub const PRESETS: [(StudioPreset, ThemePreset); 5] = [
+    (StudioPreset::Paper, PAPER),
+    (StudioPreset::Graphite, ThemePreset {
         name: "石墨",
-        background: "#131211",
-        surface: "#1A1917",
-        accent: "#45C2B1",
-    },
-    ThemePreset {
+        background: "#13171F",
+        surface: "#1D232F",
+        accent: "#7FA8D9",
+    }),
+    (StudioPreset::Dusk, ThemePreset {
+        name: "暮紫",
+        background: "#191526",
+        surface: "#241D36",
+        accent: "#CCAEFF",
+    }),
+    (StudioPreset::Jade, ThemePreset {
+        name: "青焰",
+        background: "#0B1A16",
+        surface: "#122922",
+        accent: "#34D89A",
+    }),
+    (StudioPreset::HighContrast, ThemePreset {
         name: "高对比",
         background: "#000000",
         surface: "#0C0C0C",
         accent: "#3DE0CC",
-    },
+    }),
 ];
 
-pub const INK: Color32 = rgb(0xEDE9E1);
-pub const INK_DIM: Color32 = rgb(0xA8A298);
-pub const HAIRLINE: Color32 = rgb(0x232220);
-pub const BORDER: Color32 = rgb(0x2A2825);
-pub const TRACK: Color32 = rgb(0x2C2A26);
-pub const HEALTHY: Color32 = rgb(0x7BC67E);
-pub const WARNING: Color32 = rgb(0xF0A23B);
-pub const CRITICAL: Color32 = rgb(0xF0604D);
+pub fn preset_name(preset: StudioPreset) -> &'static str {
+    use crate::i18n::text;
+    match preset {
+        StudioPreset::Paper => text("纸白", "Paper"),
+        StudioPreset::Graphite => text("石墨", "Graphite"),
+        StudioPreset::Dusk => text("暮紫", "Dusk"),
+        StudioPreset::Jade => text("青焰", "Jade"),
+        StudioPreset::HighContrast => text("高对比", "High contrast"),
+        StudioPreset::Personal => text("自定义", "Custom"),
+    }
+}
+
+pub fn preset_theme(choice: StudioPreset, theme: &Theme, rotation: &ThemeRotation) -> Theme {
+    let mut theme = theme.clone();
+    if let Some(colors) = rotation.colors.get(&choice) {
+        theme.background.clone_from(&colors.background);
+        theme.surface.clone_from(&colors.surface);
+        theme.accent.clone_from(&colors.accent);
+    } else if let Some((_, preset)) = PRESETS.iter().find(|(id, _)| *id == choice) {
+        theme.background = preset.background.into();
+        theme.surface = preset.surface.into();
+        theme.accent = preset.accent.into();
+    }
+    theme
+}
+
+pub const INK: Color32 = rgb(0xECEEF2);
+pub const INK_DIM: Color32 = rgb(0x9AA0AA);
+pub const TRACK: Color32 = rgb(0x2A2D35);
+pub const HEALTHY: Color32 = rgb(0x34C9AA);
+pub const WARNING: Color32 = rgb(0xF2A33A);
+pub const CRITICAL: Color32 = rgb(0xFF6166);
 
 pub const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let blend = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgb(
+        blend(a.r(), b.r()),
+        blend(a.g(), b.g()),
+        blend(a.b(), b.b()),
+    )
 }
 
 pub fn try_color(hex: &str) -> Option<Color32> {
@@ -51,12 +101,20 @@ pub fn color(hex: &str) -> Color32 {
 
 pub fn migrate_stock_threshold(theme: &mut Theme) -> bool {
     let stock = default_theme();
+    let legacy = Theme {
+        background: "#F4F1EA".into(),
+        surface: "#FBFAF6".into(),
+        accent: "#0A7368".into(),
+        low_threshold: 15,
+        ..stock.clone()
+    };
     if theme.low_threshold == 15
-        && *theme
+        && (*theme
             == (Theme {
                 low_threshold: 15,
                 ..stock
             })
+            || *theme == legacy)
     {
         theme.low_threshold = 10;
         true
@@ -109,85 +167,121 @@ impl Palette {
         let accent = color(&theme.accent);
         let light = luminance(&theme.background).is_some_and(|value| value >= 0.35);
         let high = theme.background.eq_ignore_ascii_case("#000000");
+        let light_ink = rgb(0x1B1D1F);
+        let dark_border_target = mix(Color32::WHITE, accent, 0.35);
         Self {
             canvas,
             surface,
-            raised: if light { rgb(0xECE8DF) } else { rgb(0x22211E) },
-            hover: if light { rgb(0xEFEBE3) } else { rgb(0x1C1B19) },
-            sunken: if light { rgb(0xEAE5DB) } else { rgb(0x0E0D0C) },
+            raised: if high {
+                rgb(0x1C1C1C)
+            } else if light {
+                mix(canvas, light_ink, 0.04)
+            } else {
+                mix(surface, Color32::WHITE, 0.07)
+            },
+            hover: if high {
+                rgb(0x1A1A1A)
+            } else if light {
+                mix(canvas, accent, 0.06)
+            } else {
+                mix(surface, accent, 0.10)
+            },
+            sunken: if high {
+                Color32::BLACK
+            } else if light {
+                mix(canvas, light_ink, 0.065)
+            } else {
+                mix(canvas, Color32::BLACK, 0.28)
+            },
             row: if high {
                 rgb(0x5A5A5A)
             } else if light {
-                rgb(0xE5E0D5)
+                mix(canvas, light_ink, 0.08)
             } else {
-                HAIRLINE
+                mix(surface, Color32::WHITE, 0.08)
             },
             line: if high {
                 rgb(0x5A5A5A)
             } else if light {
-                rgb(0xDDD8CD)
+                mix(canvas, light_ink, 0.13)
             } else {
-                BORDER
+                mix(surface, dark_border_target, 0.16)
             },
             strong: if high {
                 rgb(0xA0A0A0)
             } else if light {
-                rgb(0xC9C3B6)
+                mix(canvas, light_ink, 0.23)
             } else {
-                rgb(0x3A3733)
+                mix(surface, mix(Color32::WHITE, accent, 0.40), 0.28)
             },
             ink: if high {
                 Color32::WHITE
             } else if light {
-                rgb(0x1E1C19)
+                light_ink
             } else {
-                INK
+                mix(INK, accent, 0.06)
             },
             secondary: if high {
                 rgb(0xD0D0D0)
             } else if light {
-                rgb(0x5C574F)
+                rgb(0x5D6168)
             } else {
-                INK_DIM
+                mix(INK_DIM, accent, 0.08)
             },
             tertiary: if high {
                 rgb(0xA0A0A0)
             } else if light {
-                rgb(0x6B655B)
+                rgb(0x6D7178)
             } else {
-                rgb(0x827C72)
+                mix(rgb(0x888E99), accent, 0.06)
             },
-            disabled: if light { rgb(0x8E887E) } else { rgb(0x6F6A62) },
+            disabled: if light { rgb(0x8A8E96) } else { rgb(0x666B75) },
             bar: if high {
                 Color32::WHITE
             } else if light {
-                rgb(0x2B2925)
+                mix(light_ink, accent, 0.25)
             } else {
-                rgb(0xD8D2C6)
+                mix(rgb(0xDCE2EB), accent, 0.45)
             },
-            track: if light { rgb(0xE2DDD3) } else { TRACK },
+            track: if high {
+                TRACK
+            } else if light {
+                mix(canvas, light_ink, 0.09)
+            } else {
+                mix(surface, Color32::WHITE, 0.11)
+            },
             accent,
             on_accent: if luminance(&theme.accent).is_some_and(|v| v >= 0.20) {
                 rgb(0x0E1513)
             } else {
                 Color32::WHITE
             },
-            accent_tint: if light { rgb(0xDCEBE1) } else { rgb(0x1D302C) },
+            accent_tint: if light {
+                mix(surface, accent, 0.12)
+            } else if high {
+                mix(surface, accent, 0.22)
+            } else {
+                mix(surface, accent, 0.18)
+            },
             warning: if light {
-                rgb(0x965600)
+                rgb(0xB86B0E)
             } else if high {
                 rgb(0xFFB000)
             } else {
                 WARNING
             },
             critical: if light {
-                rgb(0xB42F23)
+                rgb(0xD63F44)
             } else if high {
                 rgb(0xFF5A47)
             } else {
                 CRITICAL
             },
-            live: if light { rgb(0x31733D) } else { HEALTHY },
+            live: if light || high {
+                accent
+            } else {
+                mix(accent, Color32::WHITE, 0.06)
+            },
             demo: if light { rgb(0x654BB8) } else { rgb(0xA99BFF) },
             demo_tint: if light { rgb(0xECE5F7) } else { rgb(0x26233A) },
             light,
@@ -240,7 +334,7 @@ pub fn style(theme: &Theme) -> egui::Style {
         widget.bg_fill = fill;
         widget.weak_bg_fill = fill;
         widget.bg_stroke = Stroke::new(1.0_f32, line);
-        widget.corner_radius = CornerRadius::same(4);
+        widget.corner_radius = CornerRadius::same(5);
     }
     style.text_styles.insert(TextStyle::Heading, semibold(18.0));
     style.text_styles.insert(TextStyle::Body, font(13.0));

@@ -6,12 +6,20 @@ use std::{
 };
 
 use egui::{Color32, ColorImage};
+use quota_core::config::{DEFAULT_POLL_SECONDS, DESKTOP_POLL_RANGE};
+use quota_core::display::{ResolvedDisplayItem, WindowKey};
+use quota_core::{Limit, Unit};
 use quota_win::window::write_atomic;
 use serde::{Deserialize, Serialize};
 
+use crate::effects::{EffectPreset, QuotaColors};
+
 pub const FILE: &str = "native-layout.json";
-pub const WIDGET_MIN: (u32, u32) = (340, 66);
+pub const WIDGET_MIN: (u32, u32) = (140, 66);
 pub const WIDGET_MAX: (u32, u32) = (720, 360);
+const WIDGET_TWO_COLUMNS: u32 = 224;
+const WIDGET_BALANCE_MIN_WIDTH: u32 = 188;
+const COLUMN_WIDTH: i32 = 84;
 const JSON_LIMIT: usize = 32 * 1024;
 const PNG_LIMIT: u64 = 8 * 1024 * 1024;
 
@@ -30,6 +38,11 @@ pub struct Appearance {
     pub dashboard_footer: bool,
     pub recent_usage: bool,
     pub burn_effect: bool,
+    pub sample_interval_seconds: u64,
+    #[serde(skip_serializing_if = "EffectPreset::is_default")]
+    pub effects: EffectPreset,
+    #[serde(skip_serializing_if = "QuotaColors::is_default")]
+    pub quota_colors: QuotaColors,
     pub show_monthly: bool,
     pub account_colors: BTreeMap<String, [u8; 3]>,
     pub widget: WidgetOptions,
@@ -44,6 +57,9 @@ impl Default for Appearance {
             dashboard_footer: true,
             recent_usage: true,
             burn_effect: true,
+            sample_interval_seconds: DEFAULT_POLL_SECONDS,
+            effects: EffectPreset::default(),
+            quota_colors: QuotaColors::default(),
             show_monthly: true,
             account_colors: BTreeMap::new(),
             widget: WidgetOptions::default(),
@@ -61,18 +77,123 @@ pub struct WidgetOptions {
     pub accounts: Option<Vec<String>>,
     pub show_reset: bool,
     pub show_balances: bool,
+    pub show_monthly: bool,
+    pub scale: u8,
 }
 
 impl Default for WidgetOptions {
     fn default() -> Self {
         Self {
-            width: 428,
-            height: 195,
+            width: WIDGET_TWO_COLUMNS,
+            height: 88,
             opacity: 100,
             accounts: None,
             show_reset: true,
             show_balances: true,
+            show_monthly: false,
+            scale: 100,
         }
+    }
+}
+
+impl WidgetOptions {
+    pub fn scaled(&self, points: u32) -> u32 {
+        (points * u32::from(self.scale) + 50) / 100
+    }
+
+    pub fn unscaled(&self, points: u32) -> u32 {
+        let scale = u32::from(self.scale);
+        (points * 100 + scale / 2) / scale
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WidgetColumns {
+    pub five_hours: bool,
+    pub week: bool,
+    pub month: bool,
+    pub has_month: bool,
+    monetary_balance: bool,
+}
+
+impl Default for WidgetColumns {
+    fn default() -> Self {
+        Self {
+            five_hours: true,
+            week: true,
+            month: false,
+            has_month: false,
+            monetary_balance: false,
+        }
+    }
+}
+
+impl WidgetColumns {
+    pub fn from_rows(rows: &[ResolvedDisplayItem<'_>], show_monthly: bool) -> Self {
+        let present = |index: usize| {
+            rows.iter()
+                .any(|row| row.visible_in_widget() && row.windows[index].is_some())
+        };
+        let five_hours = present(0);
+        let has_month = present(2);
+        let month = has_month && show_monthly;
+        let monetary_balance = rows.iter().any(|row| {
+            row.visible_in_widget()
+                && row.scalar.is_some_and(|meter| {
+                    matches!(
+                        meter.limit,
+                        Limit::Balance { unit: Unit::Cny | Unit::Usd, .. }
+                    )
+                })
+        });
+        let week = present(1) || (!five_hours && !month && !monetary_balance);
+        Self {
+            five_hours,
+            week,
+            month,
+            has_month,
+            monetary_balance,
+        }
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = (usize, WindowKey)> {
+        WindowKey::ALL
+            .into_iter()
+            .enumerate()
+            .zip([self.five_hours, self.week, self.month])
+            .filter_map(|(window, shown)| shown.then_some(window))
+    }
+
+    fn width_adjustment(self) -> i32 {
+        let adjustment = (self.iter().count() as i32 - 2) * COLUMN_WIDTH;
+        if self.monetary_balance {
+            adjustment.max(WIDGET_BALANCE_MIN_WIDTH as i32 - WIDGET_TWO_COLUMNS as i32)
+        } else {
+            adjustment
+        }
+    }
+
+    pub fn min_width(self) -> u32 {
+        WIDGET_TWO_COLUMNS.saturating_add_signed(self.width_adjustment())
+    }
+
+    pub fn sized(self, settings: &WidgetOptions) -> WidgetOptions {
+        let mut options = settings.clone();
+        options.width = settings.scaled(
+            settings
+                .width
+                .max(WIDGET_TWO_COLUMNS)
+                .saturating_add_signed(self.width_adjustment())
+                .min(WIDGET_MAX.0),
+        );
+        options.height = settings.scaled(settings.height);
+        options
+    }
+
+    pub fn saved_width(self, actual: u32) -> u32 {
+        actual
+            .saturating_add_signed(-self.width_adjustment())
+            .clamp(WIDGET_TWO_COLUMNS, WIDGET_MAX.0)
     }
 }
 
@@ -98,24 +219,39 @@ impl Appearance {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        self.effects.validate()?;
+        if !DESKTOP_POLL_RANGE.contains(&self.sample_interval_seconds) {
+            return Err(crate::i18n::text(
+                "额度采样周期必须在 10–60 秒之间。",
+                "The quota sampling interval must be between 10 and 60 seconds.",
+            ).into());
+        }
+        if !(5..=99).contains(&self.quota_colors.watch_at) {
+            return Err(crate::i18n::text(
+                "关注阈值须在 5–99%。",
+                "The watch threshold must be between 5% and 99%.",
+            )
+            .into());
+        }
         if self.version != 1 {
-            return Err("此布局版本不受支持。".into());
+            return Err(crate::i18n::tr("此布局版本不受支持。").into());
         }
         let components: HashSet<_> = self.dashboard.iter().collect();
         if components.is_empty() || components.len() != self.dashboard.len() {
-            return Err("总览应含至少一个组件，组件不能重复。".into());
+            return Err(crate::i18n::tr("总览应含至少一个组件，组件不能重复。").into());
         }
         let widget = &self.widget;
         if !(WIDGET_MIN.0..=WIDGET_MAX.0).contains(&widget.width)
             || !(WIDGET_MIN.1..=WIDGET_MAX.1).contains(&widget.height)
             || !(35..=100).contains(&widget.opacity)
+            || ![90, 100, 115].contains(&widget.scale)
         {
-            return Err("悬浮窗尺寸或透明度超出范围。".into());
+            return Err(crate::i18n::tr("悬浮窗尺寸或透明度超出范围。").into());
         }
         if let Some(ids) = &widget.accounts {
             let distinct: HashSet<_> = ids.iter().collect();
             if distinct.len() != ids.len() || ids.iter().any(|id| !quota_core::valid_id(id)) {
-                return Err("悬浮窗账号 ID 无效或重复。".into());
+                return Err(crate::i18n::tr("悬浮窗账号 ID 无效或重复。").into());
             }
         }
         if self
@@ -123,7 +259,7 @@ impl Appearance {
             .keys()
             .any(|id| !quota_core::valid_id(id))
         {
-            return Err("账号颜色的 ID 无效。".into());
+            return Err(crate::i18n::tr("账号颜色的 ID 无效。").into());
         }
         if let Some(bg) = &self.background {
             if bg.opacity > 35
@@ -133,7 +269,7 @@ impl Appearance {
                     .and_then(|v| v.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
             {
-                return Err("请选择 PNG 背景图，图像浓度范围为 0–35%。".into());
+                return Err(crate::i18n::tr("请选择 PNG 背景图，图像浓度范围为 0–35%。").into());
             }
         }
         Ok(())
@@ -146,17 +282,18 @@ impl Appearance {
             Err(err) if !importing && err.kind() == ErrorKind::NotFound => {
                 return Ok(Self::default())
             }
-            Err(_) => return Err("无法读取布局文件。".into()),
+            Err(_) => return Err(crate::i18n::tr("无法读取布局文件。").into()),
         };
         file.take(JSON_LIMIT as u64 + 1)
             .read_to_end(&mut data)
-            .map_err(|_| "无法读取布局文件。".to_owned())?;
+            .map_err(|_| crate::i18n::tr("无法读取布局文件。").to_owned())?;
         if data.len() > JSON_LIMIT {
-            return Err("布局文件超过 32 KiB。".into());
+            return Err(crate::i18n::tr("布局文件超过 32 KiB。").into());
         }
         let json = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
-        let mut appearance: Self =
-            serde_json::from_slice(json).map_err(|err| format!("布局 JSON 无效（{err}）。"))?;
+        let mut appearance: Self = serde_json::from_slice(json).map_err(|err| {
+            crate::i18n::format!("布局 JSON 无效（{err}）。", "Invalid layout JSON ({err}).")
+        })?;
         appearance.validate()?;
         if let Some(bg) = &mut appearance.background {
             if importing {
@@ -165,12 +302,12 @@ impl Appearance {
                     || parts.next().is_some()
                     || bg.png.to_string_lossy().contains(':')
                 {
-                    return Err("布局背景图需与 JSON 放在同一目录。".into());
+                    return Err(crate::i18n::tr("布局背景图需与 JSON 放在同一目录。").into());
                 }
                 bg.png = path.parent().unwrap_or(Path::new("")).join(&bg.png);
             }
             if !bg.png.is_absolute() {
-                return Err("背景图路径无效。".into());
+                return Err(crate::i18n::tr("背景图路径无效。").into());
             }
         }
         Ok(appearance)
@@ -181,12 +318,13 @@ impl Appearance {
         write_atomic(&profile_dir.join(FILE), |file| {
             serde_json::to_writer_pretty(file, self).map_err(std::io::Error::other)
         })
-        .map_err(|_| "无法保存布局设置。".into())
+        .map_err(|_| crate::i18n::tr("无法保存布局设置。").into())
     }
 }
 
 pub fn decode_png(path: &Path) -> Result<ColorImage, String> {
-    let invalid = || "无法读取背景 PNG（文件需小于 8 MiB，且最多 200 万像素）。".to_owned();
+    let invalid =
+        || crate::i18n::tr("无法读取背景 PNG（文件需小于 8 MiB，且最多 200 万像素）。").to_owned();
     let meta = std::fs::symlink_metadata(path).map_err(|_| invalid())?;
     if !meta.is_file() || meta.len() > PNG_LIMIT {
         return Err(invalid());
@@ -221,6 +359,7 @@ pub fn decode_png(path: &Path) -> Result<ColorImage, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use quota_core::display::{resolve_display_items, DisplayConfig};
 
     #[test]
     fn appearance_contract_accepts_compact_favorites_and_rejects_invalid_layouts() {
@@ -228,13 +367,51 @@ mod tests {
             r#"{"version":1,"dashboard":["accounts"],"widget":{"accounts":["opencode-go-app"],"opacity":86}}"#,
         ).unwrap();
         assert!(layout.validate().is_ok());
+        assert_eq!(layout.sample_interval_seconds, 60);
         assert!(layout.widget.includes("opencode-go-app"));
         assert!(!layout.widget.includes("opendesign-local"));
         let mut invalid = layout.clone();
+        for seconds in [9, 61] {
+            invalid.sample_interval_seconds = seconds;
+            assert!(invalid.validate().is_err());
+        }
+        invalid.sample_interval_seconds = 10;
+        assert!(invalid.validate().is_ok());
         invalid.dashboard.push(DashboardComponent::Accounts);
         assert!(invalid.validate().is_err());
         let mut invalid = layout;
         invalid.widget.opacity = 0;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn hud_collapses_weeks_only_and_adds_month_only_when_available() {
+        let mut accounts = quota_core::Batch::demo_at(chrono::Utc::now()).accounts;
+        let settings = WidgetOptions::default();
+        let columns = |accounts: &[quota_core::QuotaSnapshot], monthly| {
+            let mut selection = DisplayConfig::default();
+            let catalog = quota_adapters::display::catalog(accounts, &selection);
+            selection.reconcile(&catalog);
+            let rows = resolve_display_items(accounts, &catalog, &selection);
+            WidgetColumns::from_rows(&rows, monthly)
+        };
+        assert_eq!(columns(&accounts, false).sized(&settings).width, 224);
+        assert_eq!(columns(&accounts, true).sized(&settings).width, 308);
+        let mut money = accounts.clone();
+        for account in &mut money {
+            account.meters.retain(|meter| matches!(meter.limit, Limit::Balance { .. }));
+        }
+        let balances = columns(&money, false);
+        assert_eq!(balances.iter().count(), 0);
+        assert_eq!(balances.sized(&settings).width, WIDGET_BALANCE_MIN_WIDTH);
+        assert_eq!(balances.saved_width(WIDGET_BALANCE_MIN_WIDTH), settings.width);
+        for account in &mut accounts {
+            account.meters.retain(|meter| meter.id == "1w");
+        }
+        let weekly = columns(&accounts, true);
+        assert_eq!(weekly.iter().collect::<Vec<_>>(), [(1, WindowKey::Week)]);
+        assert!(!weekly.has_month);
+        assert_eq!(weekly.sized(&settings).width, 140);
+        assert_eq!(weekly.saved_width(140), settings.width);
     }
 }

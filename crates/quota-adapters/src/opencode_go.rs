@@ -7,14 +7,14 @@ use chrono::{DateTime, Utc};
 use quota_core::{
     config::{AccountConfig, CredentialRef},
     state_machine::FetchOutcome,
-    Limit, Meter, MeterKind, Reset, Source,
+    Limit, Meter, MeterKind, Reset,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 
 use crate::{
     credentials::{self, SecretString},
-    http, sample, Fault,
+    http, Fault,
 };
 
 const BASE_URL: &str = "https://opencode.ai";
@@ -43,6 +43,10 @@ pub(crate) fn local_key() -> Result<SecretString, &'static str> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".local").join("share")))
         .ok_or("credential_missing")?;
     local_key_from(&data_home.join("opencode"))
+}
+
+pub fn local_login_available() -> bool {
+    local_key().is_ok()
 }
 
 fn local_key_from(dir: &Path) -> Result<SecretString, &'static str> {
@@ -107,21 +111,22 @@ struct Window {
 }
 
 pub async fn fetch(config: &AccountConfig) -> FetchOutcome {
-    let attempted_at = Utc::now();
-    sample(config, Source::Live, attempted_at, read(config).await)
+    match credentials::resolve(config) {
+        Ok(key) => crate::fetch_api_with_key(config, &key).await,
+        Err(code) => Fault::Auth(code).outcome(Utc::now()),
+    }
 }
 
-async fn read(config: &AccountConfig) -> Result<Vec<Meter>, Fault> {
+pub(crate) async fn read(config: &AccountConfig, secret: &SecretString) -> Result<Vec<Meter>, Fault> {
     let base = if config.credential == CredentialRef::LocalOpenCodeGo {
         BASE_URL
     } else {
         config.base_url.as_deref().unwrap_or(BASE_URL)
     };
     let url = http::endpoint(base, "inference/go/v1/usage")?;
-    let secret = credentials::resolve(config).map_err(Fault::Auth)?;
     let response = http::client()?
         .get(url)
-        .bearer_auth(secret.expose())
+        .bearer_auth(secret.expose().trim())
         .send()
         .await
         .map_err(http::transport_error)?;

@@ -1,5 +1,5 @@
 use quota_core::{
-    config::{AccountConfig, CredentialRef},
+    config::{AccountConfig, CredentialRef, DEFAULT_POLL_SECONDS},
     Account,
 };
 
@@ -10,8 +10,18 @@ pub const BUILTIN_PROVIDERS: &[&str] = &[
     "codex",
     "opendesign",
     "deepseek",
+    "command-code",
     antigravity::PROVIDER,
 ];
+
+pub fn default_key_env(provider: &str) -> Option<&'static str> {
+    let names: &[&str] = match provider {
+        "deepseek" => &["DEEPSEEK_API_KEY", "DeepSeekAPIKey", "DeepSeekAPI"],
+        "command-code" => &["COMMAND_CODE_API_KEY"],
+        _ => return None,
+    };
+    names.iter().copied().find(|name| credentials::read_environment(name).is_ok())
+}
 
 pub fn discover_local_accounts(existing: &[AccountConfig]) -> Vec<AccountConfig> {
     let env = |name: &str| CredentialRef::Environment {
@@ -23,42 +33,49 @@ pub fn discover_local_accounts(existing: &[AccountConfig]) -> Vec<AccountConfig>
             "opencode-go",
             "opencode-go-app",
             "OpenCode Go",
-            300,
+            DEFAULT_POLL_SECONDS,
             CredentialRef::LocalOpenCodeGo,
         ),
         local_account(
             "opencode-go",
             "opencode-go-gog",
             "OpenCode GoG",
-            300,
+            DEFAULT_POLL_SECONDS,
             env("OpenCodeGoKeyG"),
         ),
         local_account(
             "opencode-go",
             "opencode-go-env",
             "OpenCode Go（环境）",
-            300,
+            DEFAULT_POLL_SECONDS,
             env("OPENCODE_GO_API_KEY"),
         ),
         local_account(
             "opendesign",
             "opendesign-local",
             "OpenDesign",
-            300,
+            DEFAULT_POLL_SECONDS,
             CredentialRef::LocalOpenDesign,
         ),
         local_account(
             "deepseek",
             "deepseek-local",
             "本机 DeepSeek",
-            300,
-            env("DEEPSEEK_API_KEY"),
+            DEFAULT_POLL_SECONDS,
+            env(default_key_env("deepseek").unwrap_or("DEEPSEEK_API_KEY")),
+        ),
+        local_account(
+            "command-code",
+            "command-code-local",
+            "Command Code",
+            DEFAULT_POLL_SECONDS,
+            env("COMMAND_CODE_API_KEY"),
         ),
         local_account(
             "codex",
             "codex-local",
             "本机 Codex",
-            600,
+            DEFAULT_POLL_SECONDS,
             CredentialRef::LocalCodex,
         ),
     ] {
@@ -92,7 +109,7 @@ pub fn antigravity_account() -> AccountConfig {
         antigravity::PROVIDER,
         antigravity::LOCAL_ACCOUNT_ID,
         "Antigravity",
-        300,
+        DEFAULT_POLL_SECONDS,
         CredentialRef::None,
     )
 }

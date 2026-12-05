@@ -19,6 +19,10 @@ impl SoftwarePainter {
         &self.pixels
     }
 
+    pub fn pixels_mut(&mut self) -> &mut [u32] {
+        &mut self.pixels
+    }
+
     pub fn paint(
         &mut self,
         [width, height]: [u32; 2],
@@ -30,43 +34,28 @@ impl SoftwarePainter {
         for (id, delta) in &textures.set {
             self.set_texture(*id, delta);
         }
-        let len = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or("Framebuffer size overflow")?;
-        if len > self.pixels.len() {
-            self.pixels
-                .try_reserve_exact(len - self.pixels.len())
-                .map_err(|error| format!("Framebuffer allocation: {error}"))?;
-        }
-        let clear = opaque(background.to_array());
-        self.pixels.resize(len, clear);
-        self.pixels.fill(clear);
-        let screen = Bounds {
-            min: [0, 0],
-            max: [width as i32, height as i32],
-        };
-        for primitive in primitives {
-            let Primitive::Mesh(mesh) = &primitive.primitive else {
-                continue;
-            };
-            let Some(texture) = self.textures.get(&mesh.texture_id) else {
-                continue;
-            };
-            let clip = physical_rect(primitive.clip_rect, ppp);
-            let bounds = screen.intersect(Bounds::around(clip));
-            if !bounds.empty() && mesh.is_valid() {
-                Raster {
-                    pixels: &mut self.pixels,
-                    stride: width as usize,
-                    clip: bounds,
-                }
-                .draw_mesh(mesh, texture, ppp);
-            }
-        }
+        paint_surface(
+            &mut self.pixels,
+            [width, height],
+            ppp,
+            opaque(background.to_array()),
+            primitives,
+            &self.textures,
+        )?;
         for id in &textures.free {
             self.textures.remove(id);
         }
         Ok(())
+    }
+
+    pub fn paint_transparent(
+        &self,
+        pixels: &mut Vec<u32>,
+        size: [u32; 2],
+        ppp: f32,
+        primitives: &[ClippedPrimitive],
+    ) -> Result<(), String> {
+        paint_surface(pixels, size, ppp, 0, primitives, &self.textures)
     }
 
     fn set_texture(&mut self, id: TextureId, delta: &ImageDelta) {
@@ -115,6 +104,49 @@ impl SoftwarePainter {
             texture.solid = None;
         }
     }
+}
+
+fn paint_surface(
+    pixels: &mut Vec<u32>,
+    [width, height]: [u32; 2],
+    ppp: f32,
+    clear: u32,
+    primitives: &[ClippedPrimitive],
+    textures: &HashMap<TextureId, Texture>,
+) -> Result<(), String> {
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("Framebuffer size overflow")?;
+    if len > pixels.len() {
+        pixels
+            .try_reserve_exact(len - pixels.len())
+            .map_err(|error| format!("Framebuffer allocation: {error}"))?;
+    }
+    pixels.resize(len, clear);
+    pixels.fill(clear);
+    let screen = Bounds {
+        min: [0, 0],
+        max: [width as i32, height as i32],
+    };
+    for primitive in primitives {
+        let Primitive::Mesh(mesh) = &primitive.primitive else {
+            continue;
+        };
+        let Some(texture) = textures.get(&mesh.texture_id) else {
+            continue;
+        };
+        let clip = physical_rect(primitive.clip_rect, ppp);
+        let bounds = screen.intersect(Bounds::around(clip));
+        if !bounds.empty() && mesh.is_valid() {
+            Raster {
+                pixels,
+                stride: width as usize,
+                clip: bounds,
+            }
+            .draw_mesh(mesh, texture, ppp);
+        }
+    }
+    Ok(())
 }
 
 fn solid_opaque(pixels: &[Rgba]) -> Option<Rgba> {
@@ -206,12 +238,12 @@ fn blend(dst: &mut u32, src: Rgba) {
     if src[3] == 255 {
         *dst = opaque(src);
     } else if src != [0; 4] {
-        let [b, g, r, _] = dst.to_le_bytes();
+        let [b, g, r, a] = dst.to_le_bytes();
         let inverse_alpha = 255 - u16::from(src[3]);
         let over = |src: u8, dst: u8| {
             (u16::from(src) + (u16::from(dst) * inverse_alpha + 127) / 255).min(255) as u8
         };
-        *dst = opaque([over(src[0], r), over(src[1], g), over(src[2], b), 255]);
+        *dst = u32::from_le_bytes([over(src[2], b), over(src[1], g), over(src[0], r), over(src[3], a)]);
     }
 }
 
@@ -496,6 +528,28 @@ mod tests {
             set: vec![(id, ImageDelta::full(image, TextureOptions::LINEAR))],
             free: vec![],
         }
+    }
+
+    #[test]
+    fn transparent_surface_keeps_premultiplied_bgra_and_clear_pixels() {
+        let id = TextureId::Managed(0);
+        let area = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let atlas = ColorImage::new([1, 1], Color32::WHITE);
+        let textures = color_texture(id, atlas);
+        let primitive = clipped(
+            quad(
+                id,
+                area,
+                Rect::from_min_max(WHITE_UV, WHITE_UV),
+                Color32::from_rgba_premultiplied(96, 48, 16, 128),
+            ),
+            area,
+        );
+        let mut painter = SoftwarePainter::default();
+        painter.paint([2, 1], 1.0, Color32::BLACK, &[], &textures).unwrap();
+        let mut pixels = vec![u32::MAX; 2];
+        painter.paint_transparent(&mut pixels, [2, 1], 1.0, &[primitive]).unwrap();
+        assert_eq!(pixels, [0x8060_3010, 0]);
     }
 
     #[test]

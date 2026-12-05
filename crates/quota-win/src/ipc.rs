@@ -34,9 +34,16 @@ use windows_sys::Win32::{
 #[serde(rename_all = "lowercase")]
 pub enum View {
     Widget,
+    WidgetSettings,
     Dashboard,
     Theme,
     Accounts,
+}
+
+impl View {
+    pub fn is_main(self) -> bool {
+        self != Self::Widget
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -52,10 +59,19 @@ pub enum Command {
     Demo,
     Configured,
     PreviewBurn,
+    StopPreview,
+    RotateTheme,
+    SnoozeBurn,
+    SetEnglish(bool),
+    SetReducedMotion(Option<bool>),
     SetClickThrough(bool),
+    AutoDodge,
+    LockClickThrough,
     DisableClickThrough,
     ImportTheme(PathBuf),
     ImportLayout(PathBuf),
+    ImportEffects(PathBuf),
+    ExportEffects(PathBuf),
     ExportTheme(PathBuf),
     Quit,
     Capture(PathBuf),
@@ -71,6 +87,7 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
         commands.push(match arg.to_str() {
             Some("--tray") => Command::Tray,
             Some("--widget") => Command::Show(View::Widget),
+            Some("--widget-settings") => Command::Show(View::WidgetSettings),
             Some("--dashboard") => Command::Show(View::Dashboard),
             Some("--theme") => Command::Show(View::Theme),
             Some("--accounts") => Command::Show(View::Accounts),
@@ -81,12 +98,27 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
             Some("--demo") => Command::Demo,
             Some("--configured") => Command::Configured,
             Some("--preview-burn") => Command::PreviewBurn,
+            Some("--stop-preview") => Command::StopPreview,
+            Some("--rotate-theme") => Command::RotateTheme,
+            Some("--motion") => match args.next().as_deref().and_then(|value| value.to_str()) {
+                Some("system") => Command::SetReducedMotion(None),
+                Some("full") => Command::SetReducedMotion(Some(false)),
+                Some("reduced") => Command::SetReducedMotion(Some(true)),
+                _ => return Err("--motion requires system, full, or reduced".into()),
+            },
+            Some("--language") => match args.next().as_deref().and_then(|value| value.to_str()) {
+                Some("en") => Command::SetEnglish(true),
+                Some("zh-CN") => Command::SetEnglish(false),
+                _ => return Err("--language requires en or zh-CN".into()),
+            },
             Some("--click-through") => Command::SetClickThrough(true),
+            Some("--auto-dodge") => Command::AutoDodge,
+            Some("--lock-click-through") => Command::LockClickThrough,
             Some("--disable-click-through") => Command::DisableClickThrough,
             Some("--quit") => Command::Quit,
             Some(
                 "--capture" | "--state-json" | "--import-theme" | "--export-theme"
-                | "--import-layout",
+                | "--import-layout" | "--import-effects" | "--export-effects",
             ) => {
                 let path = args
                     .next()
@@ -98,6 +130,8 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
                     Some("--state-json") => Command::StateJson(path),
                     Some("--import-theme") => Command::ImportTheme(path),
                     Some("--import-layout") => Command::ImportLayout(path),
+                    Some("--import-effects") => Command::ImportEffects(path),
+                    Some("--export-effects") => Command::ExportEffects(path),
                     Some("--export-theme") => Command::ExportTheme(path),
                     _ => unreachable!(),
                 }

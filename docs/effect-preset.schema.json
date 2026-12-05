@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "QuotaMochi effect preset v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "intensity", "sensitivity", "particles", "trailMillis", "spread", "gravity", "style", "colors"],
+  "properties": {
+    "version": { "type": "integer", "const": 1 },
+    "intensity": { "type": "integer", "minimum": 0, "maximum": 150 },
+    "sensitivity": { "type": "integer", "minimum": 25, "maximum": 300 },
+    "particles": { "type": "integer", "minimum": 0, "maximum": 24 },
+    "trailMillis": { "type": "integer", "minimum": 150, "maximum": 1200 },
+    "spread": { "type": "integer", "minimum": 30, "maximum": 160 },
+    "gravity": { "type": "integer", "minimum": 0, "maximum": 180 },
+    "style": { "enum": ["sparks", "embers", "pixels"] },
+    "colors": {
+      "type": "array",
+      "minItems": 3,
+      "maxItems": 3,
+      "items": {
+        "type": "array",
+        "minItems": 3,
+        "maxItems": 3,
+        "items": { "type": "integer", "minimum": 0, "maximum": 255 }
+      }
+    }
+  }
+}

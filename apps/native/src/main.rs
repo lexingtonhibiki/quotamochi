@@ -7,9 +7,17 @@ fn main() {
 }
 
 #[cfg(windows)]
+mod agent_source;
+#[cfg(windows)]
 mod app;
 #[cfg(windows)]
 mod appearance;
+#[cfg(windows)]
+mod balance_motion;
+#[cfg(windows)]
+mod effects;
+#[cfg(windows)]
+mod i18n;
 #[cfg(windows)]
 mod model;
 #[cfg(windows)]
@@ -20,6 +28,10 @@ mod software;
 mod ui;
 #[cfg(windows)]
 mod updates;
+#[cfg(windows)]
+mod usage_history;
+#[cfg(windows)]
+mod widget_input;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {

@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn theme_and_rotation_commit_together_without_changing_legacy_window_json() {
+    use quota_core::config::StudioPreset;
+
+    let folder = tempfile::tempdir().unwrap();
+    let db = Storage::open(folder.path()).unwrap();
+    let old = Theme::default();
+    let mut prefs = WindowPrefs::default();
+    prefs.theme_rotation.active = Some(StudioPreset::Paper);
+    prefs.theme_rotation.restart(Utc::now());
+    db.save_theme_and_window_prefs(&old, &prefs).unwrap();
+    let json: String = db.connection.query_row("SELECT json FROM window_state", [], |row| row.get(0)).unwrap();
+    assert!(!json.contains("themeRotation"));
+    assert_eq!(db.window_prefs().unwrap(), Some(prefs.clone()));
+    db.connection.execute_batch(
+        "CREATE TEMP TRIGGER reject_rotation BEFORE INSERT ON theme_rotation
+         BEGIN SELECT RAISE(ABORT, 'test rollback'); END;",
+    ).unwrap();
+    let new = Theme { low_threshold: 35, ..old.clone() };
+    let mut changed = prefs.clone();
+    changed.theme_rotation.active = Some(StudioPreset::Jade);
+    assert!(db.save_theme_and_window_prefs(&new, &changed).is_err());
+    assert_eq!(db.theme().unwrap(), Some(old));
+    assert_eq!(db.window_prefs().unwrap(), Some(prefs));
+}
+
 use quota_core::{config::DataMode, Batch};
 
 #[test]

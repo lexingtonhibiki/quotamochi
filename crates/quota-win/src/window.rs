@@ -16,7 +16,14 @@ use windows_sys::Win32::{
             MONITOR_DEFAULTTONEAREST,
         },
     },
-    UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    UI::{
+        HiDpi::GetDpiForWindow,
+        Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_MBUTTON, VK_RBUTTON,
+            VK_XBUTTON1, VK_XBUTTON2,
+        },
+        WindowsAndMessaging::*,
+    },
 };
 
 pub fn set_always_on_top(hwnd: HWND, top: bool) {
@@ -31,6 +38,19 @@ pub fn set_always_on_top(hwnd: HWND, top: bool) {
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
     }
+}
+
+pub fn reduce_motion() -> bool {
+    let mut enabled: i32 = 1;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        )
+    };
+    ok != 0 && enabled == 0
 }
 
 pub fn set_skip_taskbar(hwnd: HWND, skip: bool) {
@@ -61,54 +81,95 @@ pub fn set_titlebar_theme(hwnd: HWND, dark: bool) {
     dwm_attribute(hwnd, 20, i32::from(dark));
 }
 
-pub fn set_click_through(hwnd: HWND, enabled: bool) {
-    const MASK: isize = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
-    let property = crate::wide("AIQuota.ClickThrough.OriginalStyles");
+pub fn set_widget_input(hwnd: HWND, click_through: bool, alpha: u8) -> bool {
+    let layered = click_through || alpha < 255;
+    let flags =
+        if layered { WS_EX_LAYERED } else { 0 } | if click_through { WS_EX_TRANSPARENT } else { 0 };
+    let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
     unsafe {
-        let saved = GetPropW(hwnd, property.as_ptr()) as isize;
-        let styles = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        if enabled {
-            if saved != 0 || SetPropW(hwnd, property.as_ptr(), ((styles & MASK) + 1) as _) == 0 {
-                return;
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new = old & !mask | flags as isize;
+        if new != old {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+            if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & mask != new & mask {
+                return false;
             }
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, styles | MASK);
-            if SetLayeredWindowAttributes(hwnd, 0, 225, LWA_ALPHA) == 0 {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, styles);
-                RemovePropW(hwnd, property.as_ptr());
-            }
-        } else if saved != 0 {
-            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, (styles & !MASK) | (saved - 1));
-            RemovePropW(hwnd, property.as_ptr());
-        } else {
-            return;
         }
-        SetWindowPos(
-            hwnd,
-            ptr::null_mut(),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
-        );
+        if layered {
+            let mut current_alpha = 0;
+            let mut alpha_flags = 0;
+            let alpha_matches = GetLayeredWindowAttributes(
+                hwnd,
+                ptr::null_mut(),
+                &mut current_alpha,
+                &mut alpha_flags,
+            ) != 0
+                && alpha_flags == LWA_ALPHA
+                && current_alpha == alpha;
+            if !alpha_matches && SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 {
+                if new != old {
+                    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old);
+                }
+                return false;
+            }
+        }
+        if new != old {
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        true
     }
 }
 
-pub fn set_opacity(hwnd: HWND, alpha: u8) {
+pub fn widget_click_through(hwnd: HWND) -> bool {
+    let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    style & mask == mask
+}
+
+pub fn widget_wake_chord() -> bool {
+    let down = |key| unsafe { GetAsyncKeyState(key as i32) < 0 };
+    down(VK_LCONTROL)
+        && down(VK_LMENU)
+        && ![VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .into_iter()
+            .any(down)
+}
+
+pub fn widget_menu(hwnd: HWND, entries: &[(&str, bool)]) -> Option<usize> {
+    let (x, y) = cursor_position()?;
     unsafe {
-        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let layered = WS_EX_LAYERED as isize;
-        if alpha < 255 {
-            if old & layered == 0 {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old | layered);
-            }
-            if SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA) == 0 && old & layered == 0 {
-                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old);
-            }
-        } else if old & layered != 0 {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, old & !layered);
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
         }
+        for (index, (label, checked)) in entries.iter().enumerate() {
+            if label.is_empty() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
+            } else {
+                let label = crate::wide(label);
+                let flags = if *checked { MF_CHECKED } else { MF_STRING };
+                AppendMenuW(menu, flags, index + 1, label.as_ptr());
+            }
+        }
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            x,
+            y,
+            0,
+            hwnd,
+            ptr::null(),
+        );
+        DestroyMenu(menu);
+        usize::try_from(selected).ok()?.checked_sub(1)
     }
 }
 
@@ -387,9 +448,10 @@ mod tests {
         assert!(!window.0.is_null());
         let styles = || unsafe { GetWindowLongPtrW(window.0, GWL_EXSTYLE) };
         let original = styles();
-        set_click_through(window.0, true);
+        assert!(set_widget_input(window.0, true, 255));
         let mask = (WS_EX_LAYERED | WS_EX_TRANSPARENT) as isize;
         assert_eq!(styles(), original | mask);
+        assert!(widget_click_through(window.0));
         let mut alpha = 0;
         assert_ne!(
             unsafe {
@@ -397,10 +459,14 @@ mod tests {
             },
             0
         );
-        assert_eq!(alpha, 225);
-        set_click_through(window.0, true);
-        set_click_through(window.0, false);
-        set_click_through(window.0, false);
+        assert_eq!(alpha, 255);
+        assert!(set_widget_input(window.0, true, 38));
+        assert_eq!(styles(), original | mask);
+        assert!(set_widget_input(window.0, false, 180));
+        assert_eq!(styles(), original | WS_EX_LAYERED as isize);
+        assert!(!widget_click_through(window.0));
+        assert!(set_widget_input(window.0, false, 255));
+        assert!(set_widget_input(window.0, false, 255));
         assert_eq!(styles(), original);
     }
 

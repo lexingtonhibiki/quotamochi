@@ -436,6 +436,7 @@ fn execute(args: &[String]) -> Result<Value> {
         candidate: &config,
         observation: observation.as_ref(),
         catalog: &descriptions,
+        reset_history: false,
     };
     let (new, changed) = storage
         .edit_account_and_display(expected, edit, opts.dry_run())

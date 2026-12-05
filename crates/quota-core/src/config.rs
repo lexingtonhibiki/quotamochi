@@ -1,6 +1,6 @@
-use std::path::PathBuf;
+use std::{collections::BTreeMap, path::PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{state_machine::apply_staleness, Account, QuotaSnapshot, Source, Status};
@@ -57,11 +57,13 @@ pub struct AccountConfig {
     pub ttl_seconds: u64,
 }
 
+pub const DEFAULT_POLL_SECONDS: u64 = 60;
+pub const DESKTOP_POLL_RANGE: std::ops::RangeInclusive<u64> = 10..=60;
+
 impl AccountConfig {
     pub fn poll_interval_seconds(&self) -> u64 {
         match self.poll_seconds {
-            0 if self.account.provider == "codex" && self.harness.is_none() => 600,
-            0 => 300,
+            0 => DEFAULT_POLL_SECONDS,
             configured => configured,
         }
     }
@@ -120,6 +122,105 @@ pub enum DataMode {
     Mixed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetInputMode {
+    Interactive,
+    PassThrough,
+    HoverReveal,
+    #[default]
+    AutoDodge,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    Chinese,
+    English,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StudioPreset {
+    Paper,
+    Graphite,
+    Dusk,
+    Jade,
+    HighContrast,
+    Personal,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StudioColors {
+    pub background: String,
+    pub surface: String,
+    pub accent: String,
+}
+
+impl From<&crate::Theme> for StudioColors {
+    fn from(theme: &crate::Theme) -> Self {
+        Self {
+            background: theme.background.clone(),
+            surface: theme.surface.clone(),
+            accent: theme.accent.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct ThemeRotation {
+    pub enabled: bool,
+    pub days: u8,
+    pub next_at: Option<DateTime<Utc>>,
+    pub included: Vec<StudioPreset>,
+    pub active: Option<StudioPreset>,
+    pub colors: BTreeMap<StudioPreset, StudioColors>,
+    pub reduce_motion: Option<bool>,
+}
+
+impl Default for ThemeRotation {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            days: 3,
+            next_at: None,
+            included: vec![
+                StudioPreset::Paper,
+                StudioPreset::Graphite,
+                StudioPreset::Dusk,
+                StudioPreset::Jade,
+            ],
+            active: None,
+            colors: BTreeMap::new(),
+            reduce_motion: None,
+        }
+    }
+}
+
+impl ThemeRotation {
+    pub const INTERVALS: [u8; 4] = [1, 3, 7, 14];
+
+    pub fn restart(&mut self, now: DateTime<Utc>) {
+        self.next_at = self
+            .enabled
+            .then(|| now + TimeDelta::days(i64::from(self.days.clamp(1, 14))));
+    }
+
+    pub fn candidates(&self) -> Vec<StudioPreset> {
+        let mut choices = self.included.clone();
+        choices.sort_unstable();
+        choices.dedup();
+        choices.retain(|preset| {
+            Some(*preset) != self.active
+                && (*preset != StudioPreset::Personal || self.colors.contains_key(preset))
+        });
+        choices
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WindowPrefs {
@@ -132,6 +233,20 @@ pub struct WindowPrefs {
     pub snap_enabled: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_expanded_at_edge: bool,
+    #[serde(default)]
+    pub widget_input_mode: WidgetInputMode,
+    #[serde(default = "default_widget_key_wake")]
+    pub widget_key_wake: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_input_before_passthrough: Option<WidgetInputMode>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub widget_input_suspended: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub widget_guide_dismissed: bool,
+    #[serde(default)]
+    pub language: Language,
+    #[serde(skip)]
+    pub theme_rotation: ThemeRotation,
     pub data_mode: DataMode,
     pub onboarding_dismissed: bool,
 }
@@ -147,15 +262,84 @@ impl Default for WindowPrefs {
             pinned: true,
             snap_enabled: true,
             keep_expanded_at_edge: false,
+            widget_input_mode: WidgetInputMode::default(),
+            widget_key_wake: default_widget_key_wake(),
+            widget_input_before_passthrough: None,
+            widget_input_suspended: false,
+            widget_guide_dismissed: false,
+            language: Language::default(),
+            theme_rotation: ThemeRotation::default(),
             data_mode: DataMode::Mock,
             onboarding_dismissed: false,
         }
     }
 }
 
+impl WindowPrefs {
+    pub fn effective_widget_input_mode(&self) -> WidgetInputMode {
+        if self.widget_input_suspended {
+            WidgetInputMode::Interactive
+        } else {
+            self.widget_input_mode
+        }
+    }
+
+}
+
+fn default_widget_key_wake() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_window_preferences_default_to_auto_dodge() {
+        let mut json = serde_json::to_value(WindowPrefs::default()).unwrap();
+        let keys = json.as_object_mut().unwrap();
+        keys.remove("widgetInputMode");
+        keys.remove("widgetKeyWake");
+        keys.remove("language");
+        keys.remove("themeRotation");
+        let prefs: WindowPrefs = serde_json::from_value(json).unwrap();
+        assert_eq!(prefs.widget_input_mode, WidgetInputMode::AutoDodge);
+        assert!(prefs.widget_key_wake);
+        assert_eq!(prefs.language, Language::Chinese);
+        assert!(prefs.theme_rotation.enabled);
+        assert_eq!(prefs.theme_rotation.days, 3);
+    }
+
+    #[test]
+    fn temporarily_recovering_clicks_preserves_the_chosen_policy() {
+        let mut prefs = WindowPrefs {
+            widget_input_mode: WidgetInputMode::HoverReveal,
+            widget_input_suspended: true,
+            ..WindowPrefs::default()
+        };
+        let saved = serde_json::to_string(&prefs).unwrap();
+        assert_eq!(serde_json::from_str::<WindowPrefs>(&saved).unwrap(), prefs);
+        assert_eq!(prefs.effective_widget_input_mode(), WidgetInputMode::Interactive);
+        prefs.widget_input_suspended = false;
+        assert_eq!(prefs.effective_widget_input_mode(), WidgetInputMode::HoverReveal);
+    }
+
+    #[test]
+    fn rotation_excludes_the_active_theme_and_preserves_custom_colors() {
+        let mut rotation = ThemeRotation::default();
+        let now = Utc::now();
+        rotation.active = Some(StudioPreset::Paper);
+        rotation.included.push(StudioPreset::Jade);
+        rotation.included.push(StudioPreset::Personal);
+        rotation.colors.insert(StudioPreset::Dusk, StudioColors::from(&crate::Theme::default()));
+        rotation.restart(now);
+        assert_eq!(rotation.next_at, Some(now + TimeDelta::days(3)));
+        assert_eq!(rotation.candidates(), vec![StudioPreset::Graphite, StudioPreset::Dusk, StudioPreset::Jade]);
+        assert!(rotation.colors.contains_key(&StudioPreset::Dusk));
+        rotation.enabled = false;
+        rotation.restart(now);
+        assert!(rotation.next_at.is_none());
+    }
 
     #[test]
     fn configured_view_keeps_only_the_matching_recent_observation() {

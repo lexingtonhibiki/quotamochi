@@ -6,34 +6,34 @@
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-326a8e?style=flat-square"></a>
   <a href="https://github.com/lexingtonhibiki/quotamochi/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/lexingtonhibiki/quotamochi?style=flat-square"></a>
 </p>
-<p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">简体中文</a></p>
+<p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">Chinese</a></p>
 
-![Animated demo of the QuotaMochi floating window docking to the right edge and reopening](assets/demo/edge-dock.gif)
+![QuotaMochi's floating widget playing the burn effect in demo mode](assets/demo/widget-burn-en.gif)
 
-*Drag the title bar to any screen edge. The window folds into a small handle. Click it to restore the ledger to its previous size at the same spot along the edge. This demo uses sample data.*
+*The widget demo uses sample quota readings.*
 
 ## Download
 
-| Platform | v1.1.0 | Included |
+| Platform | v1.2.0 | Included |
 | --- | --- | --- |
-| Windows x86-64 | [Installer](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.1.0/QuotaMochi-1.1.0-windows-x86_64-setup.exe) | Desktop dashboard, floating window, system tray, terminal dashboard, and [aqd](#custom-sources-and-automation) |
-| Linux x86-64 | [Archive](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.1.0/QuotaMochi-1.1.0-linux-x86_64.tar.gz) | Terminal dashboard and aqd, tested on Ubuntu 22.04 with glibc 2.35 |
+| Windows x86-64 | [Installer](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-windows-x86_64-setup.exe) | Desktop dashboard, floating window, system tray, terminal dashboard, and [aqd](#custom-sources-and-automation) |
+| Linux x86-64 | [Archive](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-linux-x86_64.tar.gz) | Terminal dashboard and aqd, tested on Ubuntu 22.04 with glibc 2.35 |
 
-[Release notes](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.1.0) · [SHA-256 checksums](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.1.0/SHA256SUMS.txt)
+[Release notes](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.2.0) · [SHA-256 checksums](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/SHA256SUMS.txt)
 
 ### Windows quick start
 
-1. Install QuotaMochi and open it from Start. Upgrading uses your existing installation directory and local profile.
-2. Open **账号与连接** (Accounts & connections). Choose **接入本机** to detect supported local sign-ins, **添加账号** to add a source, or **查看演示** to try it with sample data.
-3. Choose **悬浮窗** to open the widget. Use its settings to select rows and set opacity. Drag a row handle to reorder it.
+1. Install QuotaMochi and open it from Start. Upgrading uses your existing installation directory and local profile. To switch languages, open **Appearance & settings → Settings → Language**.
+2. Open **Accounts**. Choose **Connect local tools** to detect supported local sign-ins, **Add account** to add a source, or **Try demo** to try the widget with sample data.
+3. Choose **Open widget**. Drag a row to reorder it. Click **…** to jump to **Appearance & settings** in the main window. Choose **Back to widget** to pick up where you left off.
 
-The desktop UI is in Simplified Chinese. The installer offers Simplified Chinese, Traditional Chinese, and English. [Windows user guide](docs/native-user-guide.md)
+The installer offers Simplified Chinese, Traditional Chinese, and English. The desktop includes a language selector and a customizable effects preview. [Windows user guide](docs/native-user-guide.en.md)
 
 ### Linux quick start
 
 ```sh
-tar -xzf QuotaMochi-1.1.0-linux-x86_64.tar.gz
-cd QuotaMochi-1.1.0-linux-x86_64
+tar -xzf QuotaMochi-1.2.0-linux-x86_64.tar.gz
+cd QuotaMochi-1.2.0-linux-x86_64
 ./ai-quota-tui --demo --once
 ./aqd source discover --json
 ```
@@ -42,21 +42,21 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 
 ## What makes it useful
 
-- **A ledger that fits beside your work.** Choose which accounts and model groups stay visible. Resize the widget, adjust its opacity, pin it, or enable click-through. Fold the monthly column when you only need short-term limits.
+- **A ledger that fits beside your work.** Choose which accounts and model groups stay visible. Resize and pin the widget, fold the monthly column, or tuck the widget into any screen edge. Auto-dodge lets the pointer reach the window underneath. Hold Left Ctrl + Left Alt over the widget when you want to use its controls.
 - **A consistent view across accounts.** Compare 5h, 1w, and 1m side by side with compact reset countdowns. Missing windows stay empty. API balances and optional credits have separate rows and preserve their original units. Dashboard, widget, and terminal share the saved row order.
-- **Recent consumption you can see.** Hatching marks quota used since the previous comparable reading. Optional particles highlight rapid consumption. The theme studio has light, dark, and high-contrast presets plus per-account colors and PNG backgrounds.
+- **See consumption as it happens.** Hatching marks recent use, and higher consumption rates progress from embers to flame and a directional jet. Drag the speed control to preview the effect. The dashboard compares measured trends across accounts and shows reset times and estimates in each row’s details. [Effect presets](docs/native-user-guide.en.md#shared-effect-presets)
 - **A tray app built to stay open.** The Windows desktop uses native Rust, egui, and a CPU renderer. The v1.1.0 Release profile measured about **2 MiB** of private memory in the tray, **8 MiB** for the widget, and **14 MiB** for the dashboard. The idle single-core CPU samples rounded to **0.000%** in all six tested states. [Profiling script](scripts/verify-native.ps1)
 
 <details>
-<summary>See the dashboard and theme studio</summary>
+<summary>See the dashboard and appearance settings</summary>
 
 **Dashboard**
 
-![Windows dashboard with sample quota windows, balances, and independent Antigravity groups](assets/demo/dashboard.png)
+![English Windows dashboard with sample quotas and a prominent Open floating widget button](assets/demo/dashboard-en.png)
 
-**Theme studio**
+**Appearance & settings**
 
-![Windows theme studio showing presets and a quota ledger preview](assets/demo/theme-studio.png)
+![English appearance settings with live quota and effect previews](assets/demo/widget-settings-en.png)
 
 </details>
 
@@ -66,12 +66,13 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 | --- | --- | --- |
 | OpenCode Go | 5-hour, weekly, and monthly windows, with separate rows for separate accounts | Existing OpenCode credentials or an API key |
 | Codex | Reported rate-limit windows and optional credits | Existing Codex CLI sign-in or a separate `CODEX_HOME` profile |
-| OpenDesign | Coding Plan credit windows as percentages | Existing Vela sign-in or a usage-enabled Control Key |
+| OpenDesign | Coding Plan credit windows as percentages | Authorize in the browser or enter a usage-enabled Control Key |
 | Antigravity | Gemini and Other model quota groups you can show and sort independently | Signed-in Antigravity CLI |
 | DeepSeek API | API balances by currency | DeepSeek API key |
+| Command Code | Subscription windows and reported credit balances | Command Code Studio key |
 | Custom source | Quota windows and balances your own tool provides | JSON file, HTTP endpoint, or executable |
 
-Window and reset information depend on what each provider reports. See the connection options and account requirements in the [adapter documentation](docs/native-adapters.md).
+Window and reset information depend on what each provider reports. See the connection options and account requirements in the [Windows user guide](docs/native-user-guide.en.md).
 
 ## Custom sources and automation
 
@@ -83,7 +84,7 @@ Window and reset information depend on what each provider reports. See the conne
 ./aqd display order --json
 ```
 
-Run these commands from the extracted or installed folder as `./aqd` on Linux or `.\aqd.exe` in PowerShell. See the [CLI examples](docs/native-user-guide.md#6-aqd-配置命令), [display contract](docs/native-display.md), and [layout format](docs/native-layout.md).
+Run these commands from the extracted or installed folder as `./aqd` on Linux or `.\aqd.exe` in PowerShell. See the [CLI examples](docs/native-user-guide.en.md#command-line).
 
 ## Local data and updates
 

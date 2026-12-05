@@ -35,6 +35,16 @@ function Get-State {
     Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 
+function Set-TestEffects($Preset, [int]$Intensity, [int]$Sensitivity) {
+    $path = Join-Path $testDir 'effect.json'
+    $Preset.intensity = $Intensity
+    $Preset.sensitivity = $Sensitivity
+    [IO.File]::WriteAllText($path, ($Preset | ConvertTo-Json -Depth 8))
+    & $native --import-effects $path --capture (Join-Path $testDir 'effect.png') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not apply effect settings and draw the updated widget' }
+    Get-State
+}
+
 function Start-Native {
     $proc = Start-Process -FilePath $native -ArgumentList @('--tray') -WindowStyle Hidden -PassThru
     $deadline = [DateTime]::UtcNow.AddSeconds(12)
@@ -118,9 +128,15 @@ try {
     Check 'starter_snapshot_has_no_observed_usage' ($templateCode -eq 0 -and $custom.account.provider -eq 'my-tool' -and $null -eq $custom.observedAt -and $custom.meters.Count -eq 0)
     $custom.status = 'healthy'
     $custom.problem = $null
-    $custom.observedAt = $stamp
-    $custom.attemptedAt = $stamp
-    $custom.meters = @($fixtures[0].meters[0])
+    $custom.observedAt = [DateTime]::UtcNow.AddSeconds(-60).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $custom.attemptedAt = $custom.observedAt
+    $custom.meters = @([pscustomobject]@{
+        id = '5h'
+        label = '5h'
+        kind = 'rolling'
+        limit = [pscustomobject]@{ kind = 'ratio'; remainingPercent = 84 }
+        reset = [pscustomobject]@{ kind = 'at'; at = [DateTime]::UtcNow.AddHours(4).ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    })
     $customPath = Join-Path $testDir 'custom.json'
     [IO.File]::WriteAllText($customPath, ($custom | ConvertTo-Json -Depth 12))
     $added = Invoke-Aqd harness add --id qa-custom --name 'Custom usage' --provider my-tool --template file --file $customPath
@@ -133,6 +149,94 @@ try {
     & $native --accounts | Out-Null
     $accountsState = Get-State
     Check 'theme_and_particle_preview_keep_configured_accounts' ($themeCode -eq 0 -and $accountsState.view -eq 'accounts' -and $accountsState.dataMode -eq 'configured' -and $accountsState.configuredAccountsCount -eq 3 -and $accountsState.displayRevision -eq $updated.revision)
+    & $native --motion full --widget --stop-preview | Out-Null
+    Check 'sampling_defaults_to_sixty_seconds' ((Get-State).sampleIntervalSeconds -eq 60)
+    $layoutPath = Join-Path $testDir 'sample-layout.json'
+    [IO.File]::WriteAllText($layoutPath, '{"sampleIntervalSeconds":30}')
+    & $native --import-layout $layoutPath | Out-Null
+    Check 'sampling_can_change_in_running_app' ($LASTEXITCODE -eq 0 -and (Get-State).sampleIntervalSeconds -eq 30)
+    $presetPath = Join-Path $testDir 'default-effect.json'
+    & $native --export-effects $presetPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not export the effect preset' }
+    $preset = Get-Content -LiteralPath $presetPath -Raw | ConvertFrom-Json
+    $calm = Set-TestEffects $preset 100 50
+    Start-Sleep -Milliseconds 1100
+    $custom.revision = $custom.revision + 1
+    $custom.observedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $custom.attemptedAt = $custom.observedAt
+    $custom.meters[0].limit.remainingPercent = 83.96
+    [IO.File]::WriteAllText($customPath, ($custom | ConvertTo-Json -Depth 12))
+    $cycle = [Diagnostics.Stopwatch]::StartNew()
+    & $native --refresh | Out-Null
+    $deadline = [DateTime]::UtcNow.AddSeconds(8)
+    do {
+        Start-Sleep -Milliseconds 140
+        $low = Get-State
+    } until ($low.frameCount -gt $calm.frameCount -or [DateTime]::UtcNow -ge $deadline)
+    $burn = Set-TestEffects $preset 100 300
+    Check 'sensitivity_reclassifies_the_current_widget_sample' ($low.frameCount -gt $calm.frameCount -and !$low.burnActive -and $burn.burnActive -and $burn.dataMode -eq 'configured')
+    $muted = Set-TestEffects $preset 0 300
+    $full = Set-TestEffects $preset 150 300
+    Check 'intensity_updates_the_active_widget_effect' (!$muted.burnActive -and $full.burnActive -and $full.sparkSpillActive)
+    $quenched = Set-TestEffects $preset 100 50
+    $relit = Set-TestEffects $preset 100 300
+    Check 'sensitivity_can_quench_and_restore_the_same_sample' (!$quenched.burnActive -and $relit.burnActive)
+    if ($ReportPath) {
+        $png = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath))) 'configured-widget-burn.png'
+        & $native --capture $png | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not capture the configured widget' }
+    }
+    Start-Sleep -Milliseconds 11200
+    $held = Get-State
+    $deadline = [DateTime]::UtcNow.AddSeconds(23)
+    do {
+        Start-Sleep -Milliseconds 400
+        $ended = Get-State
+    } until (!$ended.burnActive -or [DateTime]::UtcNow -ge $deadline)
+    Check 'small_configured_quota_drop_animates_for_one_thirty_second_cycle' (!$calm.burnActive -and $burn.burnActive -and $held.burnActive -and !$ended.burnActive -and $held.dataMode -eq 'configured' -and $held.frameCount -gt $burn.frameCount -and $cycle.Elapsed.TotalSeconds -ge 28 -and $cycle.Elapsed.TotalSeconds -le 36)
+    $null = Set-TestEffects $preset 100 50
+    $expired = Set-TestEffects $preset 100 300
+    Check 'sensitivity_does_not_restart_an_expired_sample' (!$expired.burnActive)
+
+    $layout = Get-Content -LiteralPath (Join-Path $testDir 'native-layout.json') -Raw | ConvertFrom-Json
+    $layout.sampleIntervalSeconds = 10
+    [IO.File]::WriteAllText($layoutPath, ($layout | ConvertTo-Json -Depth 12))
+    & $native --import-layout $layoutPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Could not set the sampling interval to 10 seconds' }
+    $custom.observedAt = [DateTime]::UtcNow.AddSeconds(-12).ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $custom.attemptedAt = $custom.observedAt
+    $custom.meters[0].limit.remainingPercent = 82
+    [IO.File]::WriteAllText($customPath, ($custom | ConvertTo-Json -Depth 12))
+    $deadline = [DateTime]::UtcNow.AddSeconds(14)
+    do {
+        Start-Sleep -Milliseconds 150
+        $auto = Get-State
+    } until ($auto.burnActive -or [DateTime]::UtcNow -ge $deadline)
+    Check 'ten_second_sampling_detects_a_drop_without_manual_refresh' ($auto.sampleIntervalSeconds -eq 10 -and $auto.burnActive)
+
+    $cycle.Restart()
+    Start-Sleep -Seconds 3
+    $custom.observedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+    $custom.attemptedAt = $custom.observedAt
+    $custom.meters[0].limit.remainingPercent = 81.42
+    [IO.File]::WriteAllText($customPath, ($custom | ConvertTo-Json -Depth 12))
+    if ($ReportPath) {
+        $png = Join-Path ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($ReportPath))) 'configured-widget-forecast.png'
+        & $native --capture $png | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not capture the widget forecast' }
+    }
+    while ($cycle.Elapsed.TotalSeconds -lt 13) { Start-Sleep -Milliseconds 200 }
+    Check 'next_qualifying_sample_renews_the_burn' ((Get-State).burnActive)
+    $deadline = [DateTime]::UtcNow.AddSeconds(13)
+    do {
+        Start-Sleep -Milliseconds 200
+        $settled = Get-State
+    } until (!$settled.burnActive -or [DateTime]::UtcNow -ge $deadline)
+    Check 'next_sample_without_consumption_stops_the_burn' (!$settled.burnActive)
+    Stop-Native $app
+    $app = $null
+    $app = Start-Native
+    Check 'sampling_interval_survives_restart' ((Get-State).sampleIntervalSeconds -eq 10)
     $result.passed = $true
 } catch {
     $result.error = $_.Exception.Message

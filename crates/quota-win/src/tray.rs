@@ -37,14 +37,17 @@ pub struct Tray {
 }
 
 impl Tray {
-    pub fn start(send: impl Fn(Command) + Send + 'static) -> io::Result<Self> {
+    pub fn start(
+        english: Arc<AtomicBool>,
+        send: impl Fn(Command) + Send + 'static,
+    ) -> io::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
         let attached = Arc::new(AtomicBool::new(false));
         let thread_attached = Arc::clone(&attached);
         let thread = thread::Builder::new()
             .name("quota-tray".into())
             .spawn(move || {
-                if let Err(error) = run_tray(&ready_tx, thread_attached, Box::new(send)) {
+                if let Err(error) = run_tray(&ready_tx, thread_attached, english, Box::new(send)) {
                     let _ = ready_tx.send(Err(error));
                 }
             })?;
@@ -82,11 +85,13 @@ struct TrayState {
     taskbar_created: u32,
     data: NOTIFYICONDATAW,
     attached: Arc<AtomicBool>,
+    english: Arc<AtomicBool>,
 }
 
 fn run_tray(
     ready: &mpsc::SyncSender<io::Result<usize>>,
     attached: Arc<AtomicBool>,
+    english: Arc<AtomicBool>,
     send: Box<dyn Fn(Command) + Send>,
 ) -> io::Result<()> {
     unsafe {
@@ -140,6 +145,7 @@ fn run_tray(
             taskbar_created,
             data,
             attached,
+            english,
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw mut state) as isize);
         if Shell_NotifyIconW(NIM_ADD, &state.data) != 0 {
@@ -186,7 +192,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if let Some(state) = state.as_ref() {
                 let command = match l as u32 {
                     WM_LBUTTONUP => Some(Command::Show(View::Dashboard)),
-                    WM_RBUTTONUP => popup(hwnd),
+                    WM_RBUTTONUP => popup(hwnd, state.english.load(Ordering::Relaxed)),
                     _ => None,
                 };
                 if let Some(command) = command {
@@ -199,25 +205,53 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
 }
 
-unsafe fn popup(hwnd: HWND) -> Option<Command> {
+unsafe fn popup(hwnd: HWND, english: bool) -> Option<Command> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return None;
     }
     let items = [
-        ("打开额度总览", Command::Show(View::Dashboard)),
-        ("打开悬浮窗", Command::Show(View::Widget)),
-        ("主题设置", Command::Show(View::Theme)),
-        ("账号与数据源", Command::Show(View::Accounts)),
-        ("解除点击穿透", Command::DisableClickThrough),
-        ("关闭窗口 · 回到托盘", Command::CloseWindow),
-        ("退出 QuotaMochi", Command::Quit),
+        (
+            "打开额度总览",
+            "Open dashboard",
+            Command::Show(View::Dashboard),
+        ),
+        ("打开悬浮窗", "Open widget", Command::Show(View::Widget)),
+        (
+            "外观与设置",
+            "Appearance & settings",
+            Command::Show(View::WidgetSettings),
+        ),
+        ("立即换主题", "Rotate theme now", Command::RotateTheme),
+        ("暂停或恢复动效", "Pause or resume effects", Command::SnoozeBurn),
+        (
+            "账号与数据源",
+            "Accounts & connections",
+            Command::Show(View::Accounts),
+        ),
+        (
+            "悬浮窗纯显示 · 禁止按键唤醒",
+            "Display only · Disable key wake",
+            Command::LockClickThrough,
+        ),
+        (
+            "解除点击穿透",
+            "Disable click-through",
+            Command::DisableClickThrough,
+        ),
+        ("关闭窗口 · 回到托盘", "Hide to tray", Command::CloseWindow),
+        ("退出 QuotaMochi", "Quit QuotaMochi", Command::Quit),
     ];
-    for (index, (label, command)) in items.iter().enumerate() {
+    for (index, (zh, en, command)) in items.iter().enumerate() {
         if matches!(command, Command::Quit) {
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         }
-        AppendMenuW(menu, MF_STRING, index + 1, wide(label).as_ptr());
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            index + 1,
+            wide(if english { en } else { zh }).as_ptr(),
+        );
     }
     let mut cursor = POINT::default();
     GetCursorPos(&mut cursor);
@@ -235,7 +269,7 @@ unsafe fn popup(hwnd: HWND) -> Option<Command> {
     items
         .into_iter()
         .nth((id as usize).wrapping_sub(1))
-        .map(|(_, command)| command)
+        .map(|(_, _, command)| command)
 }
 
 struct TrayIcon(HICON);

@@ -1,11 +1,11 @@
 use chrono::Utc;
 use quota_core::{
     config::AccountConfig, state_machine::FetchOutcome, valid_decimal, Limit, Meter, MeterKind,
-    Reset, Source, Unit,
+    Reset, Unit,
 };
 use serde::Deserialize;
 
-use crate::{credentials, http, sample, Fault};
+use crate::{credentials, http, Fault};
 
 #[derive(Deserialize)]
 struct BalanceResponse {
@@ -31,22 +31,25 @@ enum Currency {
 }
 
 pub async fn fetch(config: &AccountConfig) -> FetchOutcome {
-    let attempted_at = Utc::now();
-    sample(config, Source::Live, attempted_at, read(config).await)
+    match credentials::resolve(config) {
+        Ok(key) => crate::fetch_api_with_key(config, &key).await,
+        Err(code) => Fault::Auth(code).outcome(Utc::now()),
+    }
 }
 
-async fn read(config: &AccountConfig) -> Result<Vec<Meter>, Fault> {
-    let url = http::endpoint(
-        config
-            .base_url
-            .as_deref()
-            .unwrap_or("https://api.deepseek.com"),
-        "user/balance",
-    )?;
-    let secret = credentials::resolve(config).map_err(Fault::Auth)?;
+pub(crate) async fn read(
+    config: &AccountConfig,
+    secret: &credentials::SecretString,
+) -> Result<Vec<Meter>, Fault> {
+    let base = config.base_url.as_deref().unwrap_or("https://api.deepseek.com");
+    let base = match base.trim_end_matches('/') {
+        "https://api.deepseek.com/v1" => "https://api.deepseek.com",
+        _ => base,
+    };
+    let url = http::endpoint(base, "user/balance")?;
     let response = http::client()?
         .get(url)
-        .bearer_auth(secret.expose())
+        .bearer_auth(secret.expose().trim())
         .send()
         .await
         .map_err(http::transport_error)?;

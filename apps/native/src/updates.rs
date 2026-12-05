@@ -34,7 +34,7 @@ impl Settings {
         write_atomic(&directory.join(FILE), |file| {
             serde_json::to_writer_pretty(file, self).map_err(std::io::Error::other)
         })
-        .map_err(|_| "无法保存更新设置。")
+        .map_err(|_| crate::i18n::tr("无法保存更新设置。"))
     }
 }
 

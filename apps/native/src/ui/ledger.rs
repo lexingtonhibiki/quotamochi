@@ -1,10 +1,10 @@
 use std::{collections::HashMap, time::Instant};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
-use egui::{pos2, Align2, Color32, Rect, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, Id, Rect, RichText, Sense, Stroke, Ui};
 use quota_core::{
-    display::ResolvedDisplayItem,
-    format::{amount_text, countdown, limit_text, percentage, status_text},
+    display::{DisplayMetric, ResolvedDisplayItem, WindowKey},
+    format::{countdown, limit_text, percentage, status_text},
     Limit, Meter, QuotaSnapshot, Reset, Source, Status, Theme, Unit,
 };
 
@@ -16,11 +16,12 @@ use super::{
 use crate::{appearance::Appearance, model::AccountFilter};
 use quota_adapters::antigravity;
 
-pub const PROVIDERS: [&str; 5] = [
+pub const PROVIDERS: [&str; 6] = [
     "opencode-go",
     "codex",
     "opendesign",
     "deepseek",
+    "command-code",
     antigravity::PROVIDER,
 ];
 
@@ -44,10 +45,10 @@ impl Severity {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Critical => "危急",
-            Self::Low => "紧迫",
-            Self::Attention => "上次采样",
-            Self::Healthy => "正常",
+            Self::Critical => crate::i18n::tr("危急"),
+            Self::Low => crate::i18n::tr("紧迫"),
+            Self::Attention => crate::i18n::tr("上次采样"),
+            Self::Healthy => crate::i18n::tr("正常"),
         }
     }
 }
@@ -76,6 +77,12 @@ pub fn item_severity(item: &ResolvedDisplayItem<'_>, threshold: u8) -> Severity 
         Status::RateLimited | Status::AuthExpired => Severity::Critical,
         _ => Severity::Attention,
     }
+}
+
+pub fn weekly_exhausted(item: &ResolvedDisplayItem<'_>) -> bool {
+    item.snapshot.status == Status::Healthy
+        && item.windows[1]
+            .is_some_and(|meter| percentage(&meter.limit).is_some_and(|remaining| remaining <= 0.0))
 }
 
 pub fn item_matches(item: &ResolvedDisplayItem<'_>, filter: AccountFilter, threshold: u8) -> bool {
@@ -121,6 +128,7 @@ pub fn provider_ids(accounts: &[QuotaSnapshot]) -> Vec<&str> {
     ids
 }
 
+#[cfg(test)]
 pub struct Focus<'a> {
     pub account: &'a QuotaSnapshot,
     pub meter: &'a Meter,
@@ -128,6 +136,7 @@ pub struct Focus<'a> {
     pub reset_first: bool,
 }
 
+#[cfg(test)]
 pub fn next_focus<'a>(
     accounts: &'a [QuotaSnapshot],
     theme: &Theme,
@@ -142,6 +151,7 @@ pub fn next_focus<'a>(
     )
 }
 
+#[cfg(test)]
 pub fn focus_for<'a>(
     meters: impl Iterator<Item = (&'a QuotaSnapshot, &'a Meter)>,
     theme: &Theme,
@@ -196,33 +206,64 @@ pub fn short_time(at: DateTime<Utc>) -> String {
 
 pub fn reset_caption(meter: &Meter, theme: &Theme, now: DateTime<Utc>) -> String {
     match meter.reset {
+        Reset::At { at } if theme.show_countdown && crate::i18n::english() => {
+            if at <= now {
+                "Due".into()
+            } else {
+                compact_reset(meter, theme, now)
+            }
+        }
         Reset::At { at } if theme.show_countdown => countdown(at, now).replace(' ', ""),
         Reset::At { at } => short_time(at),
-        Reset::Unknown => "时间未知".into(),
+        Reset::Unknown => crate::i18n::tr("时间未知").into(),
         Reset::None => String::new(),
     }
 }
 
 pub fn value(meter: &Meter, theme: &Theme, show_used: bool) -> String {
-    limit_text(&meter.limit, theme.value_mode, show_used)
+    localized_units(limit_text(&meter.limit, theme.value_mode, show_used))
+}
+
+pub fn amount_text(amount: &str, unit: Unit) -> String {
+    localized_units(quota_core::format::amount_text(amount, unit))
+}
+
+pub fn row_label<'a>(item: &'a ResolvedDisplayItem<'_>, compact: bool) -> &'a str {
+    let label = item.label(compact);
+    if item.selection.alias.is_some() || !matches!(item.item.metric, DisplayMetric::Balance { .. }) {
+        return label;
+    }
+    label
+        .strip_suffix(" · CNY")
+        .or_else(|| label.strip_suffix(" · USD"))
+        .unwrap_or(label)
+}
+
+fn localized_units(value: String) -> String {
+    if crate::i18n::english() {
+        if let Some(requests) = value.strip_suffix(" 次") {
+            return format!("{requests} req");
+        }
+    }
+    value
 }
 
 pub fn status_label(snapshot: &QuotaSnapshot) -> &'static str {
     match snapshot.problem.as_deref() {
-        Some("disabled") => "已停用",
-        Some("antigravity_cli_missing") => "需要安装 CLI",
-        Some("antigravity_login_required") => "等待登录",
-        Some("antigravity_usage_unavailable") => "无法读取额度",
-        Some("antigravity_no_quota") => "暂无可用额度",
-        Some("unsupported") => "不支持自动查询",
-        Some("not_fetched") => "等待首次采样",
-        Some("credential_missing" | "credential_unavailable") => "缺少凭据",
-        Some("opendesign_control_required") => "需要账号授权",
-        Some("entitlement_required") => "套餐权限不足",
-        Some("process_unavailable") => "找不到 Codex CLI",
-        Some("cache_stale") => "采样已过期",
-        _ if snapshot.status == Status::StaleCache => "更新失败",
-        _ => status_text(snapshot.status),
+        Some("disabled") => crate::i18n::tr("已停用"),
+        Some("antigravity_cli_missing") => crate::i18n::tr("需要安装 CLI"),
+        Some("antigravity_login_required") => crate::i18n::tr("等待登录"),
+        Some("antigravity_usage_unavailable") => crate::i18n::tr("无法读取额度"),
+        Some("antigravity_no_quota") => crate::i18n::tr("暂无可用额度"),
+        Some("unsupported") => crate::i18n::tr("不支持自动查询"),
+        Some("not_fetched") => crate::i18n::tr("等待首次采样"),
+        Some("credential_missing" | "credential_unavailable") => crate::i18n::tr("缺少凭据"),
+        Some("opendesign_control_required") => crate::i18n::tr("需要账号授权"),
+        Some("entitlement_required") => crate::i18n::tr("套餐权限不足"),
+        Some("process_unavailable") => crate::i18n::tr("找不到 Codex CLI"),
+        Some("cache_stale") => crate::i18n::tr("采样已过期"),
+        _ if snapshot.status == Status::StaleCache => crate::i18n::tr("更新失败"),
+        _ => crate::i18n::tr(status_text(snapshot.status)),
     }
 }
 
@@ -234,7 +275,7 @@ pub fn observed_label(snapshot: &QuotaSnapshot) -> String {
             if snapshot.status == Status::Healthy {
                 time
             } else {
-                format!("上次 {time}")
+                crate::i18n::format!("上次 {time}", "Last {time}")
             }
         },
     )
@@ -264,7 +305,7 @@ pub fn compact_time(seconds: i64) -> String {
     }
 }
 
-fn compact_reset(meter: &Meter, theme: &Theme, now: DateTime<Utc>) -> String {
+pub(super) fn compact_reset(meter: &Meter, theme: &Theme, now: DateTime<Utc>) -> String {
     match meter.reset {
         Reset::At { at } if theme.show_countdown => compact_time(
             at.signed_duration_since(now)
@@ -273,7 +314,7 @@ fn compact_reset(meter: &Meter, theme: &Theme, now: DateTime<Utc>) -> String {
                 .div_euclid(1000),
         ),
         Reset::At { at } => short_time(at),
-        Reset::Unknown => "未知".into(),
+        Reset::Unknown => crate::i18n::text("未知", "n/a").into(),
         Reset::None => String::new(),
     }
 }
@@ -293,7 +334,8 @@ pub fn recent_usage(
     let before = previous.observed_at?;
     let observed = current.observed_at?;
     let interval = observed - before;
-    if current.status != Status::Healthy
+    if previous.status != Status::Healthy
+        || current.status != Status::Healthy
         || current.source == Source::Mock
         || current.source != previous.source
         || current.account.id != previous.account.id
@@ -345,9 +387,227 @@ pub struct RowStyle<'a> {
     pub recent: Option<&'a HashMap<String, QuotaSnapshot>>,
     pub show_recent: bool,
     pub heat: Option<&'a HashMap<String, burn::AccountHeat>>,
+    pub preview: Option<burn::Preview>,
+    pub reduce_motion: bool,
+    pub balance_debits: Option<&'a crate::balance_motion::BalanceDebits>,
+}
+
+fn contrast_on(a: Color32, b: Color32) -> f32 {
+    let luminance = |color| {
+        let linear = egui::Rgba::from(color);
+        0.2126 * linear.r() + 0.7152 * linear.g() + 0.0722 * linear.b()
+    };
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn readable_tint(tint: Color32, background: Color32, ink: Color32) -> Color32 {
+    for weight in [0, 1, 2, 3] {
+        let shade = |color: u8, contrast: u8| {
+            ((u16::from(color) * (4 - weight) + u16::from(contrast) * weight) / 4) as u8
+        };
+        let adjusted = Color32::from_rgb(
+            shade(tint.r(), ink.r()),
+            shade(tint.g(), ink.g()),
+            shade(tint.b(), ink.b()),
+        );
+        if contrast_on(adjusted, background) >= 4.5 {
+            return adjusted;
+        }
+    }
+    ink
+}
+
+fn brighten(color: Color32, shimmer: f32) -> Color32 {
+    if shimmer <= 0.0 {
+        return color;
+    }
+    let scale = 1.0 + shimmer;
+    let channel = |value: u8| (f32::from(value) * scale).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(
+        channel(color.r()),
+        channel(color.g()),
+        channel(color.b()),
+        color.a(),
+    )
 }
 
 impl RowStyle<'_> {
+    pub fn monetary_balance(&self, ui: &Ui, row: Rect, account: &QuotaSnapshot, meter: &Meter) -> bool {
+        let Limit::Balance { remaining, unit: unit @ (Unit::Cny | Unit::Usd), .. } = &meter.limit else {
+            return false;
+        };
+        let p = self.p;
+        let ink = if account.status == Status::Healthy { p.ink } else { p.secondary };
+        let size = if self.compact { 12.5 } else { 16.0 };
+        let symbol_amount = amount_text(remaining, *unit);
+        let currency = if *unit == Unit::Usd { "USD" } else { "CNY" };
+        let label_galley = ui.painter().layout_no_wrap(crate::i18n::tr("余额").into(), font(11.0), p.secondary);
+        let inset = if self.compact { 6.0 } else { 15.0 };
+        let label_end = row.left() + inset + 14.0 + label_galley.size().x;
+        let full = (!self.compact || row.width() >= 170.0).then(|| {
+            ui.painter().layout_no_wrap(format!("{symbol_amount} {currency}"), number(size), ink)
+        });
+        let amount = full
+            .filter(|galley| galley.size().x + 12.0 <= row.width())
+            .unwrap_or_else(|| ui.painter().layout_no_wrap(symbol_amount, number(size), ink));
+        let value = Align2::CENTER_CENTER.align_size_within_rect(amount.size(), row);
+        let show_label = label_end + 6.0 < value.left();
+        let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(row));
+        let show_icon = row.left() + inset + 13.0 < value.left();
+        if show_icon {
+            let coin = pos2(row.left() + inset + 4.5, row.center().y);
+            let stroke = Stroke::new(0.9_f32, p.secondary);
+            painter.circle_stroke(coin, 4.1, stroke);
+            painter.line_segment([coin + vec2(0.0, -1.9), coin + vec2(0.0, 1.9)], stroke);
+        }
+        if show_label {
+            painter.galley(pos2(row.left() + inset + 14.0, row.center().y - label_galley.size().y * 0.5), label_galley, p.secondary);
+        }
+        if !self.reduce_motion && ui.is_rect_visible(row) {
+            let debit = self.balance_debits.and_then(|debits| debits.get(&account.account.id))
+                .and_then(|meters| meters.get(&meter.id));
+            if let Some(debit) = debit {
+                let left = if show_label {
+                    label_end
+                } else if show_icon {
+                    row.left() + inset + 12.0
+                } else {
+                    row.left()
+                };
+                if burn::paint_balance_debit(
+                    ui,
+                    row,
+                    value,
+                    left + 3.0,
+                    debit,
+                    self.compact,
+                    p.light,
+                    &self.appearance.effects,
+                ) {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+                }
+            }
+        }
+        painter.galley(value.min, amount, ink);
+        true
+    }
+
+    pub fn quota_color(&self, remaining: f64) -> Color32 {
+        if self.appearance.quota_colors.is_default() {
+            if remaining <= f64::from(self.theme.low_threshold) {
+                self.p.critical
+            } else if remaining <= f64::from(self.appearance.quota_colors.watch_at) {
+                self.p.warning
+            } else {
+                self.p.live
+            }
+        } else {
+            let [r, g, b] = self
+                .appearance
+                .quota_colors
+                .color(remaining, self.theme.low_threshold);
+            Color32::from_rgb(r, g, b)
+        }
+    }
+
+    fn projected_deficit(
+        &self,
+        account: &QuotaSnapshot,
+        meter: &Meter,
+        remaining: f64,
+    ) -> Option<(i64, f32)> {
+        if account.status != Status::Healthy || remaining <= 0.0 {
+            return None;
+        }
+        let Reset::At { at } = meter.reset else {
+            return None;
+        };
+        if at <= self.now {
+            return None;
+        }
+        let change = self.change(account, meter)?;
+        if change.seconds < *quota_core::config::DESKTOP_POLL_RANGE.start() as i64
+            || change.percent <= 0.0
+        {
+            return None;
+        }
+        let rate_per_sec = change.percent / change.seconds as f64;
+        let secs_to_empty = (remaining / rate_per_sec).round() as i64;
+        let secs_to_reset = (at - self.now).num_seconds();
+        (secs_to_empty > 0 && secs_to_empty < secs_to_reset).then(|| {
+            (
+                secs_to_empty,
+                (secs_to_empty as f32 / secs_to_reset as f32).clamp(0.05, 0.95),
+            )
+        })
+    }
+
+    fn recovery_motion(
+        &self,
+        ui: &Ui,
+        account: &QuotaSnapshot,
+        meter: &Meter,
+        ratio: f64,
+    ) -> (f64, Option<f32>) {
+        if account.status != Status::Healthy || account.source == Source::Mock {
+            return (ratio, None);
+        }
+        type RecoveryMap = HashMap<(String, String), (f64, Option<(f64, f64, Instant)>)>;
+        let id = Id::new("quota-recovery-state");
+        let key = (account.account.id.clone(), meter.id.clone());
+        let mut active_anim: Option<(f64, Option<f32>)> = None;
+        ui.ctx().data_mut(|data| {
+            let mut map = data.get_temp::<RecoveryMap>(id).unwrap_or_default();
+            let entry = map.entry(key).or_insert((ratio, None));
+            if self.reduce_motion {
+                entry.0 = ratio;
+                entry.1 = None;
+            } else {
+                if ratio > entry.0 + 0.5 {
+                    entry.1 = Some((entry.0, ratio, Instant::now()));
+                    entry.0 = ratio;
+                } else if ratio < entry.0 - 0.5 {
+                    entry.0 = ratio;
+                    entry.1 = None;
+                } else if (ratio - entry.0).abs() > 0.01 {
+                    entry.0 = ratio;
+                }
+                if let Some((from, to, start)) = entry.1 {
+                    let elapsed = start.elapsed().as_secs_f32();
+                    if elapsed < 0.48 {
+                        let u = (elapsed / 0.48).clamp(0.0, 1.0);
+                        let ease = 1.0 - (1.0 - u).powi(3);
+                        let display = from + (to - from) * f64::from(ease);
+                        let sheen = (elapsed < 0.36).then(|| elapsed / 0.36);
+                        active_anim = Some((display, sheen));
+                    } else {
+                        entry.1 = None;
+                    }
+                }
+            }
+            data.insert_temp(id, map);
+        });
+        if let Some(anim) = active_anim {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+            anim
+        } else {
+            (ratio, None)
+        }
+    }
+
+    fn live_motion(&self, account: &QuotaSnapshot, meter: &Meter) -> Option<burn::Motion> {
+        if account.status != Status::Healthy
+            || !matches!(meter.reset, Reset::At { at } if at > self.now)
+        {
+            return None;
+        }
+        let windows = self.heat?.get(&account.account.id)?;
+        let index = burn::METERS.iter().position(|id| *id == meter.id)?;
+        windows[index]?.motion(Instant::now())
+    }
+
     pub fn row_marker(&self, account: &QuotaSnapshot, severity: Severity) -> Option<Color32> {
         if severity == Severity::Healthy {
             self.account_color(account)
@@ -356,7 +616,7 @@ impl RowStyle<'_> {
         }
     }
 
-    fn account_color(&self, account: &QuotaSnapshot) -> Option<Color32> {
+    pub fn account_color(&self, account: &QuotaSnapshot) -> Option<Color32> {
         self.appearance
             .account_colors
             .get(&account.account.id)
@@ -371,13 +631,94 @@ impl RowStyle<'_> {
     pub fn tooltip(&self, account: &QuotaSnapshot, meter: &Meter) -> String {
         let mut text = meter_tooltip(meter, self.theme, self.show_used);
         if let Some(change) = self.change(account, meter) {
-            text.push_str(&format!(
+            text.push_str(&crate::i18n::format!(
                 " · 最近 {} 消耗 {:.2} 个百分点",
+                " · Over the last {}: {:.2} percentage points used",
                 compact_time(change.seconds),
                 change.percent
             ));
         }
+        if let Some((secs, _)) = percentage(&meter.limit)
+            .and_then(|remaining| self.projected_deficit(account, meter, remaining))
+        {
+            text.push_str(" · ");
+            text.push_str(&deficit_forecast(secs));
+        }
         text
+    }
+
+    fn paint_deficit_tick(
+        &self,
+        ui: &Ui,
+        cell_rect: Rect,
+        track_rect: Rect,
+        account: &QuotaSnapshot,
+        meter: &Meter,
+        secs: i64,
+        frac: f32,
+    ) {
+        if track_rect.width() < 6.0 {
+            return;
+        }
+        let scale = ui.ctx().pixels_per_point();
+        let snap = |v: f32| (v * scale).round() / scale;
+        let mark_x = snap(track_rect.left() + track_rect.width() * frac)
+            .clamp(track_rect.left() + 1.0, track_rect.right() - 1.0);
+        let tick_painter = ui
+            .painter()
+            .with_clip_rect(ui.clip_rect().intersect(track_rect.expand2(vec2(0.0, 3.0))));
+        let warn = self.p.warning;
+        for (y0, y1) in [
+            (track_rect.top() - 1.5, track_rect.center().y - 0.5),
+            (track_rect.center().y + 0.5, track_rect.bottom() + 1.5),
+        ] {
+            tick_painter.line_segment(
+                [pos2(mark_x, y0), pos2(mark_x, y1)],
+                Stroke::new(1.5_f32, warn),
+            );
+        }
+
+        let half_w = 5.0_f32.min(track_rect.width() * 0.5);
+        let hit_rect = Rect::from_min_max(
+            pos2(
+                (mark_x - half_w).max(track_rect.left()),
+                (track_rect.top() - 3.0).max(cell_rect.top()),
+            ),
+            pos2(
+                (mark_x + half_w).min(track_rect.right()),
+                (track_rect.bottom() + 3.0).min(cell_rect.bottom()),
+            ),
+        )
+        .intersect(ui.clip_rect());
+        if !hit_rect.is_positive() {
+            return;
+        }
+        let id = ui.make_persistent_id((
+            "deficit-tick",
+            account.account.id.as_str(),
+            meter.id.as_str(),
+            self.compact,
+        ));
+        let p = self.p;
+        ui.interact(hit_rect, id, Sense::hover()).on_hover_ui(|ui| {
+            let screen = ui.ctx().screen_rect();
+            ui.set_max_width((screen.width() - 16.0).clamp(112.0, 240.0));
+            ui.label(
+                RichText::new(deficit_forecast(secs))
+                    .font(font(11.5))
+                    .color(p.ink),
+            );
+            if screen.width() >= 200.0 && screen.height() >= 80.0 {
+                ui.label(
+                    RichText::new(crate::i18n::text(
+                        "刻度表示按当前速度在重置前预计耗尽的位置。",
+                        "The tick marks when quota would run out before reset.",
+                    ))
+                    .font(font(11.0))
+                    .color(p.secondary),
+                );
+            }
+        });
     }
 
     pub fn bar(
@@ -389,11 +730,12 @@ impl RowStyle<'_> {
         ratio: f64,
         color: Color32,
     ) {
-        let color = if color == self.p.bar {
-            self.account_color(account).unwrap_or(color)
-        } else {
-            color
-        };
+        let color =
+            if account.status == Status::Healthy && meter.kind != quota_core::MeterKind::Balance {
+                self.quota_color(percentage(&meter.limit).unwrap_or(ratio))
+            } else {
+                color
+            };
         track(
             ui,
             rect,
@@ -405,19 +747,190 @@ impl RowStyle<'_> {
         if let Some(change) = self.change(account, meter).filter(|_| self.show_recent) {
             recent_track(ui, rect, ratio, change.percent, self.show_used, self.p);
         }
-        if account.status == Status::Healthy
-            && matches!(meter.reset, Reset::At { at } if at > self.now)
-        {
-            let motion = self
-                .heat
-                .and_then(|accounts| accounts.get(&account.account.id))
-                .and_then(|windows| {
-                    let index = burn::METERS.iter().position(|id| *id == meter.id)?;
-                    windows[index]?.motion(Instant::now())
-                });
-            if let Some(motion) = motion {
-                burn::paint(ui, rect, ratio, self.show_used, self.p, motion);
+    }
+
+    pub fn hud_cell(
+        &self,
+        ui: &Ui,
+        rect: Rect,
+        account: &QuotaSnapshot,
+        window: WindowKey,
+        meter: Option<&Meter>,
+    ) {
+        let p = self.p;
+        let Some(meter) = meter else {
+            text(ui, rect, Align2::CENTER_CENTER, "—", font(11.5), p.secondary);
+            return;
+        };
+        let cached = account.status != Status::Healthy;
+        let ratio = percentage(&meter.limit);
+        let exhausted = !cached && ratio.is_some_and(|r| r <= 0.0);
+        let critical = !cached && ratio.is_some_and(|r| r <= f64::from(self.theme.low_threshold));
+        let motion = self.live_motion(account, meter).or_else(|| {
+            (account.source == Source::Mock && !cached)
+                .then_some(self.preview?)?
+                .motion(window, Instant::now(), self.appearance.effects.sensitivity)
+        });
+        let value = match ratio {
+            Some(ratio) if ratio > 0.0 && ratio < 1.0 => "<1%".into(),
+            Some(ratio) => format!("{:.0}%", ratio.clamp(0.0, 100.0)),
+            None => value(meter, self.theme, self.show_used),
+        };
+        let shimmer = crate::renderer::theme_text_shimmer(ui.ctx());
+        let base_value_color = if cached {
+            p.secondary
+        } else if exhausted || critical {
+            readable_tint(p.critical, p.surface, p.ink)
+        } else {
+            p.ink
+        };
+        let value_color = brighten(base_value_color, shimmer);
+
+        let deficit = ratio.and_then(|r| self.projected_deficit(account, meter, r));
+        let time_color = p.secondary;
+        let time = if !self.show_reset {
+            String::new()
+        } else if exhausted {
+            match meter.reset {
+                Reset::At { at } if at > self.now => crate::i18n::format!(
+                    "{} 后恢复",
+                    "in {}",
+                    compact_time((at - self.now).num_seconds())
+                ),
+                _ => compact_reset(meter, self.theme, self.now),
             }
+        } else {
+            compact_reset(meter, self.theme, self.now)
+        };
+
+        let painter = ui.painter();
+        let scale = ui.ctx().pixels_per_point();
+        let snap = |v: f32| (v * scale).round() / scale;
+        let has_reset = !time.is_empty();
+        let time_font = |size: f32| {
+            if time.is_ascii() {
+                number(size)
+            } else {
+                font(size)
+            }
+        };
+
+        let pct_w = 34.0_f32;
+        let g1 = 5.0_f32;
+        let g2 = if has_reset { 5.0 } else { 0.0 };
+        let reset_galley = painter.layout_no_wrap(time.clone(), time_font(12.0), time_color);
+        let reset_w = if has_reset {
+            reset_galley.size().x.ceil().clamp(40.0, 66.0)
+        } else {
+            0.0
+        };
+        let single_line_min = pct_w + g1 + 18.0 + g2 + reset_w;
+
+        let (track_rect, value_rect) = if rect.width() >= single_line_min {
+            let pct_rect = at(rect, 0.0, 0.0, pct_w, rect.height());
+            text(ui, pct_rect, Align2::RIGHT_CENTER, &value, number(13.0), value_color);
+            if has_reset {
+                let reset_rect = at(rect, rect.width() - reset_w, 0.0, reset_w, rect.height());
+                text(ui, reset_rect, Align2::RIGHT_CENTER, &time, time_font(12.0), time_color);
+            }
+            let track_x = snap(rect.left() + pct_w + g1);
+            let track_w = snap((rect.width() - pct_w - g1 - g2 - reset_w).max(8.0));
+            let track_h = snap(6.0);
+            let track_y = snap(rect.center().y - track_h * 0.5);
+            (Rect::from_min_size(pos2(track_x, track_y), vec2(track_w, track_h)), pct_rect)
+        } else if rect.width() >= 66.0 {
+            let top = at(rect, 0.0, 1.0, rect.width(), 14.0);
+            let num_g = painter.layout_no_wrap(value.clone(), number(12.0), value_color);
+            let time_g = painter.layout_no_wrap(time.clone(), time_font(11.0), time_color);
+            let fit_time = has_reset && num_g.size().x + time_g.size().x + 4.0 <= top.width();
+            text(ui, top, Align2::LEFT_CENTER, &value, number(12.0), value_color);
+            if fit_time {
+                text(ui, top, Align2::RIGHT_CENTER, &time, time_font(11.0), time_color);
+            }
+            let track_h = snap(4.0);
+            let track_y = snap(rect.bottom() - track_h - 1.5);
+            (Rect::from_min_size(pos2(snap(rect.left()), track_y), vec2(snap(rect.width()), track_h)), at(top, 0.0, 0.0, num_g.size().x.ceil().min(top.width()), top.height()))
+        } else {
+            let top = at(rect, 0.0, 1.0, rect.width(), 14.0);
+            text(ui, top, Align2::CENTER_CENTER, &value, number(11.5), value_color);
+            let track_h = snap(4.0);
+            let track_y = snap(rect.bottom() - track_h - 1.5);
+            (Rect::from_min_size(pos2(snap(rect.left()), track_y), vec2(snap(rect.width()), track_h)), top)
+        };
+
+        let Some(ratio) = ratio else {
+            return;
+        };
+        let rounding = (track_rect.height() * 0.5).min(3.0);
+        let track_painter = painter.with_clip_rect(ui.clip_rect().intersect(track_rect.expand2(vec2(0.0, 3.0))));
+        track_painter.rect_filled(track_rect, rounding, p.track);
+
+        let (display_ratio, sheen) = self.recovery_motion(ui, account, meter, ratio);
+        let fill_color = if cached {
+            p.tertiary
+        } else {
+            self.quota_color(ratio)
+        };
+
+        let mut filled_right = track_rect.left();
+        if exhausted {
+            paint_exhausted_hatch(&track_painter, track_rect, p.critical, rounding);
+        } else if display_ratio > 0.0 {
+            let fill_w = snap(track_rect.width() * (display_ratio.clamp(0.0, 100.0) / 100.0) as f32)
+                .clamp(2.0_f32.min(track_rect.width()), track_rect.width());
+            let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, track_rect.height()));
+            filled_right = fill_rect.right();
+            track_painter
+                .with_clip_rect(ui.clip_rect().intersect(fill_rect))
+                .rect_filled(track_rect, rounding, fill_color);
+            if let Some(sweep) = sheen {
+                let sweep_w = (fill_w * 0.35).max(8.0);
+                let sweep_x = track_rect.left() + (fill_w + sweep_w) * sweep - sweep_w;
+                let sweep_rect = Rect::from_min_size(
+                    pos2(sweep_x, track_rect.top()),
+                    vec2(sweep_w, track_rect.height()),
+                );
+                track_painter
+                    .with_clip_rect(ui.clip_rect().intersect(fill_rect))
+                    .rect_filled(sweep_rect, rounding, p.live.gamma_multiply(0.30));
+            }
+        }
+
+        if !exhausted {
+            if let Some(change) = self.change(account, meter).filter(|_| self.show_recent) {
+                let advanced = (display_ratio + change.percent).clamp(0.0, 100.0);
+                let adv_x = snap(track_rect.left() + track_rect.width() * (advanced / 100.0) as f32);
+                if adv_x > filled_right + 0.5 {
+                    let band = Rect::from_min_max(
+                        pos2(filled_right, track_rect.top()),
+                        pos2(adv_x, track_rect.bottom()),
+                    );
+                    track_painter
+                        .with_clip_rect(ui.clip_rect().intersect(band))
+                        .rect_filled(track_rect, rounding, fill_color.gamma_multiply(0.35));
+                }
+            }
+        }
+
+        if let Some((secs, frac)) = deficit {
+            self.paint_deficit_tick(ui, rect, track_rect, account, meter, secs, frac);
+        }
+
+        if let Some(motion) = motion {
+            burn::paint_quota(
+                ui,
+                track_rect,
+                display_ratio,
+                Some(burn::QuotaAnchor {
+                    number: value_rect,
+                    primary: window == WindowKey::FiveHours,
+                }),
+                &account.account.id,
+                motion,
+                &self.appearance.effects,
+                p.light,
+                self.reduce_motion,
+            );
         }
     }
 
@@ -431,22 +944,14 @@ impl RowStyle<'_> {
                 Align2::CENTER_CENTER,
                 "—",
                 font(12.0),
-                self.p.tertiary,
-            );
-            dash(
-                ui,
-                at(
-                    rect,
-                    0.0,
-                    rect.height() - if self.compact { 6.0 } else { 10.0 },
-                    rect.width(),
-                    1.0,
-                ),
-                self.p.strong,
+                self.p.secondary,
             );
             return;
         };
         let cached = account.status != Status::Healthy;
+        let remaining_pct = percentage(&meter.limit);
+        let exhausted = !cached && remaining_pct.is_some_and(|r| r <= 0.0);
+        let deficit = remaining_pct.and_then(|r| self.projected_deficit(account, meter, r));
         let severity = meter_severity(account, meter, self.theme.low_threshold);
         let numerical = match &meter.limit {
             Limit::Amount {
@@ -467,28 +972,44 @@ impl RowStyle<'_> {
             }
             _ => value(meter, self.theme, self.show_used),
         };
+        let reset_color = self.p.secondary;
         let reset = if !self.show_reset {
             String::new()
+        } else if exhausted {
+            match meter.reset {
+                Reset::At { at } if at > self.now => crate::i18n::format!(
+                    "{} 后恢复",
+                    "Resets in {}",
+                    compact_time((at - self.now).num_seconds())
+                ),
+                _ => reset_caption(meter, self.theme, self.now),
+            }
         } else if self.compact {
             compact_reset(meter, self.theme, self.now)
         } else {
             reset_caption(meter, self.theme, self.now)
         };
         let num_font = number(if self.compact { 12.0 } else { 16.0 });
-        let value_color = if cached {
-            self.p.secondary
-        } else if severity != Severity::Healthy {
-            severity.color(self.p)
-        } else {
-            self.p.ink
-        };
+        let shimmer = crate::renderer::theme_text_shimmer(ui.ctx());
+        let value_color = brighten(
+            if cached {
+                self.p.secondary
+            } else if exhausted {
+                readable_tint(self.p.critical, self.p.canvas, self.p.ink)
+            } else {
+                remaining_pct.map_or(self.p.ink, |ratio| {
+                    readable_tint(self.quota_color(ratio), self.p.canvas, self.p.ink)
+                })
+            },
+            shimmer,
+        );
         let is_balance = matches!(meter.limit, Limit::Balance { .. });
-        let time_font = font(if self.compact { 10.5 } else { 12.0 });
+        let time_font = font(if self.compact { 11.0 } else { 12.0 });
         let time_width = if reset.is_empty() || is_balance {
             0.0
         } else {
             ui.painter()
-                .layout_no_wrap(reset.clone(), time_font.clone(), self.p.secondary)
+                .layout_no_wrap(reset.clone(), time_font.clone(), reset_color)
                 .size()
                 .x
                 .ceil()
@@ -511,9 +1032,10 @@ impl RowStyle<'_> {
                 line_h,
             )
         };
+        let number_rect = at(rect, x, y, number_w, line_h);
         text(
             ui,
-            at(rect, x, y, number_w, line_h),
+            number_rect,
             Align2::CENTER_CENTER,
             numerical,
             num_font,
@@ -530,7 +1052,7 @@ impl RowStyle<'_> {
                 Align2::CENTER_CENTER,
                 reset,
                 time_font,
-                self.p.secondary,
+                reset_color,
             );
         }
         let bar = at(
@@ -547,14 +1069,53 @@ impl RowStyle<'_> {
             rect.width(),
             if self.compact { 3.0 } else { 4.0 },
         );
-        if let Some(remaining) = percentage(&meter.limit) {
+        if let Some(remaining) = remaining_pct {
             let remaining = if self.show_used {
                 100.0 - remaining
             } else {
                 remaining
             };
             self.bar(ui, bar, account, meter, remaining, severity.color(self.p));
+            if let Some((secs, frac)) = deficit {
+                self.paint_deficit_tick(ui, rect, bar, account, meter, secs, frac);
+            }
+            // The overview carries the same burn as the widget, driven by the
+            // same real samples; only the studio preview stays out of here.
+            if let Some(motion) = self.live_motion(account, meter) {
+                burn::paint_quota(
+                    ui,
+                    bar,
+                    remaining,
+                    Some(burn::QuotaAnchor {
+                        number: number_rect,
+                        primary: burn::window_for(&meter.id) == Some(WindowKey::FiveHours),
+                    }),
+                    &account.account.id,
+                    motion,
+                    &self.appearance.effects,
+                    self.p.light,
+                    self.reduce_motion,
+                );
+            }
         }
+    }
+}
+
+
+pub fn paint_exhausted_hatch(painter: &egui::Painter, rect: Rect, color: Color32, rounding: f32) {
+    painter.rect_filled(rect, rounding, color.gamma_multiply(0.12));
+    let inner = rect.shrink2(vec2(1.0, 0.5));
+    if !inner.is_positive() {
+        return;
+    }
+    let stripe = painter.with_clip_rect(painter.clip_rect().intersect(inner));
+    let mut x = inner.left() - inner.height();
+    while x < inner.right() {
+        stripe.line_segment(
+            [pos2(x, inner.bottom()), pos2(x + inner.height(), inner.top())],
+            Stroke::new(1.0_f32, color.gamma_multiply(0.34)),
+        );
+        x += 5.0;
     }
 }
 
@@ -577,14 +1138,20 @@ pub fn track(ui: &Ui, rect: Rect, ratio: f64, fill: Color32, p: Palette, cached:
         pos2(pixel(rect.left()), pixel(rect.top())),
         pos2(pixel(rect.right()), pixel(rect.bottom())),
     );
-    ui.painter().rect_filled(rect, 0.0, p.track);
+    let rounding = (rect.height() * 0.5).min(3.0);
+    ui.painter().rect_filled(rect, rounding, p.track);
+    if ratio <= 0.0 && !cached {
+        paint_exhausted_hatch(ui.painter(), rect, p.critical, rounding);
+        return;
+    }
     let width = pixel(rect.width() * ratio.clamp(0.0, 100.0) as f32 / 100.0);
     if width <= 0.0 {
         return;
     }
     let filled = at(rect, 0.0, 0.0, width, rect.height());
     ui.painter()
-        .rect_filled(filled, 0.0, if cached { p.tertiary } else { fill });
+        .with_clip_rect(ui.clip_rect().intersect(filled))
+        .rect_filled(rect, rounding, if cached { p.tertiary } else { fill });
 }
 
 pub fn recent_track(ui: &Ui, bar: Rect, filled: f64, change: f64, used: bool, p: Palette) {
@@ -609,10 +1176,22 @@ pub fn recent_track(ui: &Ui, bar: Rect, filled: f64, change: f64, used: bool, p:
     }
 }
 
+fn deficit_forecast(secs: i64) -> String {
+    crate::i18n::format!(
+        "按最近采样速度，约 {} 用完",
+        "At the recent rate, estimated to run out in {}",
+        compact_time(secs)
+    )
+}
+
 pub fn meter_tooltip(meter: &Meter, theme: &Theme, used: bool) -> String {
     let reset = match meter.reset {
-        Reset::At { at } => format!(" · 重置 {}", at.with_timezone(&Local).format("%m/%d %H:%M")),
-        Reset::Unknown => " · 重置时间未知".into(),
+        Reset::At { at } => crate::i18n::format!(
+            " · 重置 {}",
+            " · Resets {}",
+            at.with_timezone(&Local).format("%m/%d %H:%M")
+        ),
+        Reset::Unknown => crate::i18n::tr(" · 重置时间未知").into(),
         Reset::None => String::new(),
     };
     format!("{}  {}{}", meter.label, value(meter, theme, used), reset)

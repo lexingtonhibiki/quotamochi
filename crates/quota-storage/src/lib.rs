@@ -7,7 +7,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use quota_core::{
-    config::{AccountConfig, CredentialRef, HarnessConfig, WindowPrefs},
+    config::{AccountConfig, CredentialRef, HarnessConfig, ThemeRotation, WindowPrefs},
     Account, QuotaSnapshot, Theme,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -76,7 +76,14 @@ impl Storage {
         }
         db(transaction.execute_batch(
             "CREATE TABLE IF NOT EXISTS snapshot_previous (account_id TEXT PRIMARY KEY, json TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS display_config (id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS quota_history (
+               account_id TEXT NOT NULL,
+               bucket INTEGER NOT NULL,
+               json TEXT NOT NULL,
+               PRIMARY KEY(account_id,bucket)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS display_config (id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS theme_rotation (id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL);",
         ))?;
         db(transaction.commit())?;
         Ok(Self {
@@ -102,6 +109,21 @@ impl Storage {
             [encode(theme)?],
         ))?;
         Ok(())
+    }
+
+    pub fn save_theme_and_window_prefs(&self, theme: &Theme, prefs: &WindowPrefs) -> Result<()> {
+        theme.validate()?;
+        let transaction = db(self.connection.unchecked_transaction())?;
+        db(transaction.execute(
+            "INSERT OR REPLACE INTO theme_settings (id,json) VALUES (1,?1)",
+            [encode(theme)?],
+        ))?;
+        db(transaction.execute(
+            "INSERT OR REPLACE INTO window_state (id,json) VALUES (1,?1)",
+            [encode(prefs)?],
+        ))?;
+        put_theme_rotation(&transaction, &prefs.theme_rotation)?;
+        db(transaction.commit())
     }
 
     pub fn clear_theme(&self) -> Result<()> {
@@ -240,7 +262,9 @@ impl Storage {
     }
 
     pub fn save_snapshot(&self, snapshot: &QuotaSnapshot) -> Result<()> {
-        put_snapshot(&self.connection, snapshot, Utc::now())
+        let transaction = db(self.connection.unchecked_transaction())?;
+        put_snapshot(&transaction, snapshot, Utc::now())?;
+        db(transaction.commit())
     }
 
     pub fn delete_snapshot(&self, account_id: &str) -> Result<()> {
@@ -256,7 +280,16 @@ impl Storage {
                 row.get(0)
             })
             .optional())?;
-        json.as_deref().map(decode).transpose()
+        let Some(mut prefs) = json.as_deref().map(decode::<WindowPrefs>).transpose()? else {
+            return Ok(None);
+        };
+        let rotation: Option<String> = db(self.connection
+            .query_row("SELECT json FROM theme_rotation WHERE id=1", [], |row| row.get(0))
+            .optional())?;
+        if let Some(rotation) = rotation {
+            prefs.theme_rotation = decode(&rotation)?;
+        }
+        Ok(Some(prefs))
     }
 
     pub fn save_window_prefs(&self, preferences: &WindowPrefs) -> Result<()> {
@@ -267,9 +300,15 @@ impl Storage {
         Ok(())
     }
 
+    pub fn save_theme_rotation(&self, rotation: &ThemeRotation) -> Result<()> {
+        put_theme_rotation(&self.connection, rotation)
+    }
+
     pub fn clear_window_prefs(&self) -> Result<()> {
-        db(self.connection.execute("DELETE FROM window_state", []))?;
-        Ok(())
+        let transaction = db(self.connection.unchecked_transaction())?;
+        db(transaction.execute("DELETE FROM window_state", []))?;
+        db(transaction.execute("DELETE FROM theme_rotation", []))?;
+        db(transaction.commit())
     }
 
     pub fn record_event(
@@ -343,6 +382,17 @@ impl Storage {
         db(rows.collect())
     }
 
+    /// Read the retained observations in sampling order. The caller chooses its chart range.
+    pub fn quota_history(&self, since: DateTime<Utc>) -> Result<Vec<QuotaSnapshot>> {
+        let mut stmt = db(self.connection.prepare(
+            "SELECT json FROM quota_history WHERE bucket>=?1 ORDER BY bucket",
+        ))?;
+        let rows = db(stmt.query_map([since.timestamp().div_euclid(900)], |row| {
+            row.get::<_, String>(0)
+        }))?;
+        rows.map(|row| decode_snapshot(&db(row)?)).collect()
+    }
+
     pub fn clear_audit_events(&self) -> Result<()> {
         db(self.connection.execute("DELETE FROM audit_events", []))?;
         Ok(())
@@ -406,6 +456,14 @@ fn validate_config(config: &AccountConfig) -> Result<()> {
     Ok(())
 }
 
+fn put_theme_rotation(connection: &Connection, rotation: &ThemeRotation) -> Result<()> {
+    db(connection.execute(
+        "INSERT OR REPLACE INTO theme_rotation (id,json) VALUES (1,?1)",
+        [encode(rotation)?],
+    ))?;
+    Ok(())
+}
+
 fn put_config(connection: &Connection, config: &AccountConfig) -> Result<()> {
     validate_config(config)?;
     db(connection.execute(
@@ -421,14 +479,29 @@ fn put_snapshot(
     timestamp: DateTime<Utc>,
 ) -> Result<()> {
     snapshot.validate()?;
+    let json = encode(snapshot)?;
     db(connection.execute(
         "INSERT OR REPLACE INTO snapshot_cache(account_id,json,updated_at) VALUES (?1,?2,?3)",
-        params![
-            snapshot.account.id,
-            encode(snapshot)?,
-            timestamp.to_rfc3339()
-        ],
+        params![snapshot.account.id, &json, timestamp.to_rfc3339()],
     ))?;
+    if snapshot.status == quota_core::Status::Healthy
+        && snapshot.source != quota_core::Source::Mock
+        && snapshot.meters.iter().any(|meter| meter.kind != quota_core::MeterKind::Balance)
+    {
+        if let Some(observed) = snapshot.observed_at {
+            let bucket = observed.timestamp().div_euclid(900);
+            let inserted = db(connection.execute(
+                "INSERT OR IGNORE INTO quota_history(account_id,bucket,json) VALUES (?1,?2,?3)",
+                params![snapshot.account.id, bucket, json],
+            ))?;
+            if inserted != 0 {
+                db(connection.execute(
+                    "DELETE FROM quota_history WHERE account_id=?1 AND bucket<?2",
+                    params![snapshot.account.id, bucket - 7 * 96],
+                ))?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -441,6 +514,7 @@ fn clear_snapshots(connection: &Connection, account_id: &str) -> Result<()> {
         "DELETE FROM snapshot_previous WHERE account_id=?1",
         [account_id],
     ))?;
+    db(connection.execute("DELETE FROM quota_history WHERE account_id=?1", [account_id]))?;
     Ok(())
 }
 

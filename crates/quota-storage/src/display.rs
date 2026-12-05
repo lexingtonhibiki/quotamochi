@@ -18,6 +18,7 @@ pub struct AccountEdit<'a> {
     pub candidate: &'a AccountConfig,
     pub observation: Option<&'a QuotaSnapshot>,
     pub catalog: &'a DisplayCatalog,
+    pub reset_history: bool,
 }
 
 impl Storage {
@@ -68,7 +69,7 @@ impl Storage {
         let candidate_json = encode(edit.candidate)?;
         let account_changed = stored_json.as_deref() != Some(candidate_json.as_str());
         let display_changed = display.reconcile(edit.catalog);
-        let changed = account_changed || display_changed || edit.observation.is_some();
+        let changed = account_changed || display_changed || edit.observation.is_some() || edit.reset_history;
         if changed {
             display.next_revision()?;
         }
@@ -83,7 +84,7 @@ impl Storage {
                     || before.cli_path != edit.candidate.cli_path
                     || (!before.enabled && edit.candidate.enabled)
             });
-            if rebind {
+            if rebind || edit.reset_history {
                 clear_snapshots(&transaction, account_id)?;
             }
             if let Some(observation) = edit.observation {

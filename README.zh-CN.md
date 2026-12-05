@@ -8,28 +8,28 @@
 </p>
 <p align="center"><a href="#下载">下载</a> · <a href="#支持的数据源">支持的数据源</a> · <a href="#自定义来源与自动化">自动化</a> · <a href="README.md">English</a></p>
 
-![QuotaMochi 悬浮窗向右贴边收起，点击把手原位展开的动图](assets/demo/edge-dock.gif)
+![QuotaMochi 悬浮窗演示不同消耗速率下的额度残影和粒子](assets/demo/widget-burn-zh.gif)
 
-*拖动标题栏到屏幕任意一边，悬浮窗会沿落点收成把手。点击把手恢复原来的位置和尺寸。画面使用演示数据。*
+*画面使用演示数据。接入账号后，特效会随两次有效采样之间的消耗速率变化。拖动悬浮窗到屏幕边缘还可收成把手。* [观看贴边演示](assets/demo/edge-dock.gif)
 
 ## 下载
 
-| 系统 | v1.1.0 | 包含功能 |
+| 系统 | v1.2.0 | 包含功能 |
 | --- | --- | --- |
-| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.1.0/QuotaMochi-1.1.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
-| Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.1.0/QuotaMochi-1.1.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
+| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
+| Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
 
-[发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.1.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.1.0/SHA256SUMS.txt)
+[发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.2.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/SHA256SUMS.txt)
 
 ### 快速上手
 
-**Windows**　安装后从开始菜单打开 QuotaMochi。进入「账号与连接」，点「接入本机」查找可复用的登录，或按平台提示添加账号。第一次使用可先点「查看演示」，然后打开「悬浮窗」。升级会沿用已有安装目录和本地配置。[Windows 使用手册](docs/native-user-guide.md)
+**Windows**　安装后从开始菜单打开 QuotaMochi。进入「账号与连接」，点「接入本机」查找可复用的登录，或按平台提示添加账号。第一次使用可先点「查看演示」，在「外观与设置」预演动效。主窗口顶部的「打开悬浮窗」可以随时打开账本。升级会沿用已有安装目录和本地配置。[Windows 使用手册](docs/native-user-guide.md)
 
 **Linux**　解压后先看演示，也可以检查能复用的连接。
 
 ```sh
-tar -xzf QuotaMochi-1.1.0-linux-x86_64.tar.gz
-cd QuotaMochi-1.1.0-linux-x86_64
+tar -xzf QuotaMochi-1.2.0-linux-x86_64.tar.gz
+cd QuotaMochi-1.2.0-linux-x86_64
 ./ai-quota-tui --demo --once
 ./aqd source discover --json
 ```
@@ -40,19 +40,19 @@ cd QuotaMochi-1.1.0-linux-x86_64
 
 - **悬浮窗可以缩到四边。** 常驻时只勾选关心的账号和模型组，支持缩放、透明度、置顶和点击穿透。平时可折叠月额度列，想看时再展开。
 - **不同来源共用一张额度账本。** 5h、1w、1m 对齐显示，附简短重置倒计时。缺少某个窗口时留空。API 余额和备用积分各占一行，保留原单位。拖动调整的顺序会在悬浮窗、总览和终端看板中共享。
-- **能看到用量变化。** 斜纹表示两次有效采样之间新增的消耗，使用速度较快时可用粒子动效提示。主题工作室支持浅色、深色和高对比预设、按账号着色和 PNG 背景。
+- **看清用量和消耗变化。** 近期消耗用斜纹标出，消耗越快，效果从余烬升级为火苗与定向喷流。总览可对比多个账号的实测走势，行内详情显示重置时间与估算。悬浮窗点「…」直达主窗口的「外观与设置」，再点「回到悬浮窗」切回。「外观」可预演动效，主题默认每三天轮换一次。「设置」提供显示项、透明度、操作方式和语言选择。
 - **适合长期驻留。** Windows 客户端用 Rust、egui 和 CPU 渲染。v1.1.0 Release 实测私有内存约为托盘 **2 MiB**、悬浮窗 **8 MiB**、总览 **14 MiB**，六种空闲状态的单核 CPU 采样均显示 **0.000%**。[性能测试脚本](scripts/verify-native.ps1)
 
 <details>
-<summary>展开查看桌面总览和主题工作室</summary>
+<summary>展开查看桌面总览和外观设置</summary>
 
 **额度总览**
 
-![Windows 额度总览。演示时间窗、余额和 Antigravity 独立额度组](assets/demo/dashboard.png)
+![Windows 额度总览。展示时间窗、余额和打开悬浮窗的入口](assets/demo/dashboard.png)
 
-**主题工作室**
+**外观与设置**
 
-![主题工作室的预设和额度账本预览](assets/demo/theme-studio.png)
+![预设主题、额度悬浮窗与特效门槛的实时预览](assets/demo/theme-studio.png)
 
 </details>
 
@@ -65,6 +65,7 @@ cd QuotaMochi-1.1.0-linux-x86_64
 | OpenDesign | Coding Plan 的时间窗积分，以百分比展示 | 复用 Vela 登录或使用有用量权限的 Control Key |
 | Antigravity | Gemini 和 Others 模型组，可分别显示和排序 | 已登录的 Antigravity CLI |
 | DeepSeek API | 按币种显示 API 余额 | DeepSeek API 密钥 |
+| Command Code | 订阅额度窗口和上游提供的积分余额 | Command Code Studio 密钥 |
 | 自定义来源 | 由你的工具提供额度窗口或余额 | JSON 文件、HTTP 接口或本地可执行程序 |
 
 实际窗口和重置时间取决于服务商返回的数据。[适配器与连接说明](docs/native-adapters.md)

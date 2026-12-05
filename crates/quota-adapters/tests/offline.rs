@@ -7,14 +7,15 @@ use std::{
 
 use chrono::{TimeDelta, Utc};
 use quota_adapters::{
-    codex, credentials, deepseek, harness, opencode_go, scheduler::Scheduler, RESPONSE_LIMIT,
+    codex, credentials, deepseek, fetch_account, harness, opencode_go, probe_account,
+    scheduler::Scheduler, RESPONSE_LIMIT,
 };
 use quota_core::{
     config::{AccountConfig, CredentialRef, HarnessConfig},
     state_machine::{apply_outcome, FetchOutcome},
     Account, Limit, QuotaSnapshot, Reset, Source, Status, Unit,
 };
-use quota_storage::Storage;
+use quota_storage::{AccountEdit, Storage};
 use serde_json::json;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -138,10 +139,21 @@ async fn serve(
     auth: Option<String>,
     replies: Vec<HttpReply>,
 ) -> (String, JoinHandle<()>) {
+    serve_sequence(
+        auth,
+        replies.into_iter().map(|reply| (path, reply)).collect(),
+    )
+    .await
+}
+
+async fn serve_sequence(
+    auth: Option<String>,
+    replies: Vec<(&'static str, HttpReply)>,
+) -> (String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let handle = tokio::spawn(async move {
-        for reply in replies {
+        for (path, reply) in replies {
             let (mut socket, _) = listener.accept().await.unwrap();
             let req = request(&mut socket).await;
             assert_eq!(
@@ -300,6 +312,137 @@ async fn deepseek_preserves_exact_balances_and_maps_statuses() {
         matches!(deepseek::fetch(&config).await, FetchOutcome::TransientError { code, .. } if code == "http_error")
     );
     assert_adapter_error(deepseek::fetch(&config).await, "invalid_response");
+    finalize(server).await;
+}
+
+#[tokio::test]
+async fn deepseek_tests_a_pasted_key_before_it_is_saved() {
+    let (url, server) = serve(
+        "/user/balance",
+        Some("Bearer sk-fixture-without-a-saved-credential".into()),
+        vec![HttpReply::new(200, DEEPSEEK_RESPONSE)],
+    )
+    .await;
+    let mut config = config("ds-in-memory", "deepseek");
+    config.base_url = Some(url);
+    assert!(matches!(
+        deepseek::fetch(&config).await,
+        FetchOutcome::AuthExpired { code, .. } if code == "credential_missing"
+    ));
+    let key = credentials::SecretString::new("  sk-fixture-without-a-saved-credential\r\n".into());
+    let observed = success(probe_account(&config, &[], Some(&key)).await);
+    assert_eq!(observed.status, Status::Healthy);
+    assert_eq!(observed.meters.len(), 2);
+    assert_eq!(config.credential, CredentialRef::None);
+    finalize(server).await;
+}
+
+#[tokio::test]
+async fn command_code_reads_scoped_subscription_and_pay_as_you_go_credits() {
+    let reset_millis = 1796151600000_i64;
+    let subscribed = json!({
+        "windowLimits": {
+            "fiveHour": {"used":5, "cap":20, "resetAt":reset_millis},
+            "weekly": {"used":55, "cap":50, "resetAt":null}
+        },
+        "credits": {"monthlyCredits":12.5, "purchasedCredits":0, "freeCredits":0.25}
+    });
+    let pay_as_you_go = json!({
+        "windowLimits": {"fiveHour":{"used":0, "cap":0, "resetAt":null}},
+        "credits": {"purchasedCredits":1.125}
+    });
+    let (url, server) = serve_sequence(
+        Some(format!("Bearer {}", env::var(test_env()).unwrap())),
+        vec![
+            (
+                "/alpha/whoami?limits=1",
+                HttpReply::new(200, r#"{"org":{"id":"fixture+team"}}"#),
+            ),
+            (
+                "/alpha/billing/credits?orgId=fixture%2Bteam",
+                HttpReply::new(200, subscribed.to_string()),
+            ),
+            (
+                "/alpha/whoami?limits=1",
+                HttpReply::new(200, r#"{"org":null}"#),
+            ),
+            (
+                "/alpha/billing/credits",
+                HttpReply::new(200, pay_as_you_go.to_string()),
+            ),
+            ("/alpha/whoami?limits=1", HttpReply::new(401, "")),
+        ],
+    )
+    .await;
+    let mut config = config("cc-test", "command-code");
+    set_http(&mut config, url);
+    let secret = credentials::read_environment(test_env()).unwrap();
+    let observed = success(probe_account(&config, &[], Some(&secret)).await);
+    assert_eq!(
+        observed
+            .meters
+            .iter()
+            .map(|meter| meter.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "5h",
+            "1w",
+            "included-credits",
+            "purchased-credits",
+            "free-credits"
+        ]
+    );
+    assert!(matches!(
+        observed.meters[0].limit,
+        Limit::Ratio {
+            remaining_percent: 75.0
+        }
+    ));
+    assert!(matches!(
+        observed.meters[0].reset,
+        Reset::At { at } if at.timestamp_millis() == reset_millis
+    ));
+    assert!(matches!(
+        observed.meters[1].limit,
+        Limit::Ratio {
+            remaining_percent: 0.0
+        }
+    ));
+    assert!(matches!(observed.meters[1].reset, Reset::Unknown));
+
+    let profile = tempfile::tempdir().unwrap();
+    let mut storage = Storage::open(profile.path()).unwrap();
+    let catalog = quota_adapters::display::catalog(
+        std::slice::from_ref(&observed),
+        &Default::default(),
+    );
+    let edit = AccountEdit {
+        previous: None,
+        candidate: &config,
+        observation: Some(&observed),
+        catalog: &catalog,
+        reset_history: true,
+    };
+    let (_, saved) = storage.edit_account_and_display(None, edit, false).unwrap();
+    assert!(saved);
+    drop(storage);
+    let storage = Storage::open(profile.path()).unwrap();
+    assert_eq!(storage.account_configs().unwrap()[0].account.id, "cc-test");
+    let saved = storage.snapshot("cc-test").unwrap().unwrap();
+    assert_eq!(serde_json::to_value(saved).unwrap(), serde_json::to_value(observed).unwrap());
+
+    let observed = success(fetch_account(&config, &[], None).await);
+    assert_eq!(observed.meters.len(), 1);
+    assert_eq!(observed.meters[0].id, "purchased-credits");
+    assert!(matches!(
+        &observed.meters[0].limit,
+        Limit::Balance { unit: Unit::Credit, remaining } if remaining == "1.125"
+    ));
+    assert!(matches!(observed.meters[0].reset, Reset::None));
+    assert!(matches!(
+        fetch_account(&config, &[], None).await,
+        FetchOutcome::AuthExpired { code, .. } if code == "auth_required"
+    ));
     finalize(server).await;
 }
 

@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use quota_core::{
-    config::AccountConfig, state_machine::FetchOutcome, Limit, Meter, MeterKind, Reset, Source,
+    config::AccountConfig, state_machine::FetchOutcome, Limit, Meter, MeterKind, Reset,
     Unit,
 };
 use reqwest::{
@@ -13,8 +13,11 @@ use serde::{de::DeserializeOwned, Deserialize};
 
 use crate::{
     credentials::{self, SecretString},
-    http, sample, Fault,
+    http, Fault,
 };
+
+mod device;
+pub use device::DeviceAuthorization;
 
 const BASE_URL: &str = "https://amr-api.open-design.ai";
 
@@ -25,6 +28,10 @@ pub(crate) fn local_control_key() -> Result<SecretString, &'static str> {
         .or_else(|| std::env::home_dir().map(|home| home.join(".amr")))
         .ok_or("credential_missing")?;
     read_control_key(&home.join("config.json"))
+}
+
+pub fn local_authorization_available() -> bool {
+    local_control_key().is_ok()
 }
 
 fn read_control_key(path: &Path) -> Result<SecretString, &'static str> {
@@ -112,13 +119,14 @@ struct Window {
 }
 
 pub async fn fetch(config: &AccountConfig) -> FetchOutcome {
-    let attempted_at = Utc::now();
-    sample(config, Source::Live, attempted_at, read(config).await)
+    match credentials::resolve(config) {
+        Ok(key) => crate::fetch_api_with_key(config, &key).await,
+        Err(code) => Fault::Auth(code).outcome(Utc::now()),
+    }
 }
 
-async fn read(config: &AccountConfig) -> Result<Vec<Meter>, Fault> {
-    let secret = credentials::resolve(config).map_err(Fault::Auth)?;
-    validate_control_key(&secret).map_err(Fault::Auth)?;
+pub(crate) async fn read(secret: &SecretString) -> Result<Vec<Meter>, Fault> {
+    validate_control_key(secret).map_err(Fault::Auth)?;
     let client = http::client()?;
     let get = |url| {
         client

@@ -54,8 +54,13 @@ pub fn read_environment(var_name: &str) -> Result<SecretString, &'static str> {
     {
         return Err("credential_unavailable");
     }
-    std::env::var(var_name)
-        .ok()
+    let value = match std::env::var(var_name) {
+        Ok(value) => Some(value),
+        #[cfg(windows)]
+        Err(std::env::VarError::NotPresent) => win32::user_environment(var_name),
+        Err(_) => None,
+    };
+    value
         .filter(|value| !value.trim().is_empty())
         .map(SecretString::new)
         .ok_or("credential_missing")
@@ -167,9 +172,28 @@ mod win32 {
     use windows_sys::Win32::{
         Foundation::{GetLastError, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND},
         Security::Credentials::*,
+        System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ},
     };
 
     use super::{credential_target, SecretString, PREFIX};
+
+    pub(super) fn user_environment(name: &str) -> Option<String> {
+        let subkey: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut bytes = 0;
+        // Explorer and terminal processes may still hold the environment from before a key was set.
+        let read = |buffer, bytes| unsafe {
+            RegGetValueW(HKEY_CURRENT_USER, subkey.as_ptr(), name.as_ptr(), RRF_RT_REG_SZ,
+                ptr::null_mut(), buffer, bytes)
+        };
+        if read(ptr::null_mut(), &mut bytes) != 0 || !(2..=65536).contains(&bytes) {
+            return None;
+        }
+        let mut value = vec![0u16; (bytes as usize).div_ceil(2)];
+        if read(value.as_mut_ptr().cast(), &mut bytes) != 0 { return None; }
+        let length = value.iter().position(|&ch| ch == 0)?;
+        String::from_utf16(&value[..length]).ok()
+    }
 
     fn target_wide(target: &str) -> Result<Vec<u16>, &'static str> {
         let (provider, id) = target

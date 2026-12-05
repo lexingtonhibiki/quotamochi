@@ -97,6 +97,46 @@ pub fn widget_rect(hwnd: HWND) -> Option<RectPx> {
     (unsafe { GetWindowRect(hwnd, &mut rect) } != 0).then_some(rect)
 }
 
+pub fn resize_widget_in_work_area(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+    keep_right: &mut bool,
+) -> bool {
+    let Some((current, work, scale)) = window_geometry(hwnd, None) else {
+        return false;
+    };
+    let width = (width as f32 * scale).round() as i32;
+    let height = (height as f32 * scale).round() as i32;
+    let margin = (12.0 * scale).round() as i32;
+    let target = resized_widget(current, work, width, height, margin, keep_right);
+    set_widget_rect(hwnd, target)
+}
+
+fn resized_widget(
+    current: RectPx,
+    work: RectPx,
+    width: i32,
+    height: i32,
+    margin: i32,
+    keep_right: &mut bool,
+) -> RectPx {
+    let width = width.min(work.right - work.left);
+    let height = height.min(work.bottom - work.top);
+    let added = width - (current.right - current.left);
+    if added > 0 {
+        *keep_right = work.right - current.right < added + margin;
+    }
+    let x = if *keep_right {
+        current.right - width
+    } else {
+        current.left
+    };
+    let x = x.clamp(work.left, work.right - width);
+    let y = current.top.clamp(work.top, work.bottom - height);
+    rect_at(x, y, width, height)
+}
+
 pub fn widget_expanded_rect(
     hwnd: HWND,
     dock: &WidgetDock,
@@ -207,6 +247,23 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn a_month_column_expands_and_collapses_about_the_fitting_edge() {
+        let work = rect(-1920, 0, 0, 1040);
+        let current = rect(-252, 80, -28, 168);
+        let mut keep_right = false;
+        let opened = resized_widget(current, work, 308, 88, 12, &mut keep_right);
+        assert!(keep_right);
+        assert_eq!((opened.left, opened.right), (-336, -28));
+        let closed = resized_widget(opened, work, 224, 88, 12, &mut keep_right);
+        assert_eq!((closed.left, closed.right), (current.left, current.right));
+
+        let free = rect(-1600, 80, -1376, 168);
+        let opened = resized_widget(free, work, 308, 88, 12, &mut keep_right);
+        assert!(!keep_right);
+        assert_eq!((opened.left, opened.right), (-1600, -1292));
     }
 
     #[test]

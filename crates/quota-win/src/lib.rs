@@ -5,6 +5,7 @@ use std::{ffi::OsStr, os::windows::ffi::OsStrExt};
 pub mod dialog;
 pub mod fonts;
 pub mod ipc;
+pub mod overlay;
 pub mod snap;
 pub mod tray;
 pub mod window;

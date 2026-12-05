@@ -131,6 +131,7 @@ pub fn provider_meta(id: &str) -> ProviderMeta {
         "opendesign" => ("OpenDesign", "OD", "#d1a4ff"),
         "antigravity" => ("Antigravity", "AG", "#a5b2ef"),
         "deepseek" => ("DeepSeek API", "DS", "#75c8f3"),
+        "command-code" => ("Command Code", "CC", "#f1b371"),
         "harness" => ("自定义来源", "EX", "#a5aeca"),
         id => {
             return ProviderMeta {

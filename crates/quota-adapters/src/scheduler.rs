@@ -2,13 +2,13 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicU64, Ordering}, Arc, Mutex},
     time::Duration,
 };
 
 use chrono::{DateTime, TimeDelta, Utc};
 use quota_core::{
-    config::AccountConfig,
+    config::{AccountConfig, DESKTOP_POLL_RANGE},
     state_machine::{apply_outcome, apply_staleness},
     QuotaSnapshot, Source, Status,
 };
@@ -33,6 +33,7 @@ struct Inner {
     accounts: HashMap<String, AccountPoll>,
     codex_bin: Option<PathBuf>,
     concurrency: Semaphore,
+    shared_interval_seconds: AtomicU64,
     on_update: Box<OnUpdate>,
 }
 
@@ -48,6 +49,7 @@ struct PollState {
     auth_paused: bool,
     failures: u32,
     next_due: DateTime<Utc>,
+    last_successful_start: Option<DateTime<Utc>>,
     retry_at: Option<DateTime<Utc>>,
     snapshot: Option<QuotaSnapshot>,
 }
@@ -82,6 +84,7 @@ impl Scheduler {
                         auth_paused,
                         failures: 0,
                         next_due: Utc::now(),
+                        last_successful_start: None,
                         retry_at,
                         snapshot,
                     })),
@@ -94,8 +97,18 @@ impl Scheduler {
             accounts,
             codex_bin,
             concurrency: Semaphore::new(MAX_CONCURRENT),
+            shared_interval_seconds: AtomicU64::new(0),
             on_update: Box::new(on_update),
         })))
+    }
+
+    pub fn set_shared_interval(&self, seconds: u64) {
+        debug_assert!(DESKTOP_POLL_RANGE.contains(&seconds));
+        self.0.shared_interval_seconds.store(seconds, Ordering::Relaxed);
+    }
+
+    fn shared_interval(&self) -> u64 {
+        self.0.shared_interval_seconds.load(Ordering::Relaxed)
     }
 
     /// Retain the handle to stop the loop with abort; dropping the scheduler also stops it.
@@ -114,7 +127,8 @@ impl Scheduler {
                             let Ok(state) = account.state.clone().try_lock_owned() else { continue; };
                             let config = &scheduler.0.configs[account.config_index];
                             let now = Utc::now();
-                            let due = state.can_refresh(now, false) && state.next_due <= now;
+                            let due = state.can_refresh(now, false)
+                                && state.due_at(scheduler.shared_interval()) <= now;
                             if let Some(stale) = state.snapshot.as_ref()
                                 .filter(|s| s.account.provider == config.account.provider)
                                 .and_then(|s| apply_staleness(s, config.ttl_seconds, now))
@@ -133,7 +147,9 @@ impl Scheduler {
                                     let _in_flight = in_flight;
                                     let account = &scheduler.0.accounts[&id];
                                     if scheduler.refresh(account, false, true).await.is_err() {
-                                        account.state.lock().await.next_due = after(Utc::now(), 30);
+                                        let mut state = account.state.lock().await;
+                                        state.next_due = after(Utc::now(), 30);
+                                        state.last_successful_start = None;
                                     }
                                 });
                             }
@@ -187,7 +203,10 @@ impl Scheduler {
     ) -> Result<Option<QuotaSnapshot>, String> {
         let credential_version = {
             let state = account.state.lock().await;
-            if !state.can_refresh(Utc::now(), force) || (automatic && state.next_due > Utc::now()) {
+            let now = Utc::now();
+            if !state.can_refresh(now, force)
+                || (automatic && state.due_at(self.shared_interval()) > now)
+            {
                 return Ok(None);
             }
             state.credential_version
@@ -200,13 +219,16 @@ impl Scheduler {
             .map_err(|_| "scheduler stopped")?;
         {
             let state = account.state.lock().await;
-            if !state.can_refresh(Utc::now(), force)
+            let now = Utc::now();
+            if !state.can_refresh(now, force)
                 || state.credential_version != credential_version
+                || (automatic && state.due_at(self.shared_interval()) > now)
             {
                 return Ok(None);
             }
         }
         let config = &self.0.configs[account.config_index];
+        let started_at = Utc::now();
         let outcome = fetch_account(config, &self.0.configs, self.0.codex_bin.as_deref()).await;
         drop(_permit);
         let state = account.state.clone().lock_owned().await;
@@ -236,7 +258,7 @@ impl Scheduler {
         let next_due =
             retry_at.unwrap_or_else(|| after(now, poll_delay(config, snapshot.revision)));
         let snapshot = self
-            .persist(state, snapshot, kind, now, Some((failures, next_due)))
+            .persist(state, snapshot, kind, now, Some((failures, next_due, started_at)))
             .await?;
         Ok(Some(snapshot))
     }
@@ -247,7 +269,7 @@ impl Scheduler {
         snapshot: QuotaSnapshot,
         kind: AuditKind,
         now: DateTime<Utc>,
-        schedule: Option<(u32, DateTime<Utc>)>,
+        schedule: Option<(u32, DateTime<Utc>, DateTime<Utc>)>,
     ) -> Result<QuotaSnapshot, String> {
         let storage = self.0.storage.clone();
         let inner = self.0.clone();
@@ -256,11 +278,12 @@ impl Scheduler {
                 .lock()
                 .map_err(|_| "quota database unavailable")?
                 .save_poll_update(&snapshot, kind, now)?;
-            if let Some((failures, next_due)) = schedule {
+            if let Some((failures, next_due, started_at)) = schedule {
                 state.auth_paused = snapshot.status == Status::AuthExpired;
                 state.failures = failures;
                 state.retry_at = snapshot.retry_at;
                 state.next_due = next_due;
+                state.last_successful_start = (snapshot.status == Status::Healthy).then_some(started_at);
             }
             state.snapshot = Some(snapshot.clone());
             (inner.on_update)(&snapshot);
@@ -272,6 +295,13 @@ impl Scheduler {
 }
 
 impl PollState {
+    fn due_at(&self, shared_interval: u64) -> DateTime<Utc> {
+        match (shared_interval, self.last_successful_start) {
+            (0, _) | (_, None) => self.next_due,
+            (seconds, Some(started_at)) => after(started_at, seconds),
+        }
+    }
+
     fn can_refresh(&self, now: DateTime<Utc>, force: bool) -> bool {
         self.enabled
             && !self.auth_paused
@@ -284,6 +314,7 @@ impl PollState {
         self.failures = 0;
         self.retry_at = None;
         self.next_due = Utc::now();
+        self.last_successful_start = None;
     }
 }
 

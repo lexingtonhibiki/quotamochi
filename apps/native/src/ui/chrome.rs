@@ -15,7 +15,7 @@ pub fn text(ui: &Ui, rect: Rect, align: Align2, value: impl ToString, font: Font
 
 pub fn px(ui: &Ui) -> f32 {
     let scale = ui.ctx().pixels_per_point();
-    scale.floor().max(1.0) / scale
+    scale.round().max(1.0) / scale
 }
 
 pub fn rule(ui: &Ui, rect: Rect, color: Color32) {
@@ -78,9 +78,60 @@ pub fn label_button(
     response
 }
 
+pub fn icon_label_button(
+    ui: &Ui,
+    rect: Rect,
+    id: impl std::hash::Hash,
+    label: &str,
+    icon: Icon,
+    p: Palette,
+    primary: bool,
+) -> Response {
+    let response = hit(ui, rect, id, label);
+    let fill = if primary {
+        if response.is_pointer_button_down_on() {
+            p.accent.gamma_multiply(0.80)
+        } else {
+            p.accent
+        }
+    } else if response.hovered() || response.is_pointer_button_down_on() {
+        p.raised
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if primary {
+        p.on_accent
+    } else if response.hovered() {
+        p.ink
+    } else {
+        p.secondary
+    };
+    ui.painter().rect_filled(rect, 4.0, fill);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.into(), semibold(12.5), fg);
+    let icon_w = 13.0;
+    let gap = 5.0;
+    let total_w = (icon_w + gap + galley.size().x).min((rect.width() - 10.0).max(1.0));
+    let start_x = rect.center().x - total_w * 0.5;
+    let icon_rect = Rect::from_center_size(pos2(start_x + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_w));
+    icon_at(ui, icon_rect, icon, fg);
+    let text_rect = Rect::from_min_max(
+        pos2(start_x + icon_w + gap, rect.top()),
+        pos2(rect.right() - 4.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(text_rect).galley(
+        pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
+    focus(ui, p, &response);
+    response
+}
+
 pub fn pill(ui: &Ui, rect: Rect, label: &str, fg: Color32, bg: Color32) {
     ui.painter().rect_filled(rect, 9.0, bg);
-    text(ui, rect, Align2::CENTER_CENTER, label, font(12.0), fg);
+    text(ui, rect, Align2::CENTER_CENTER, label, font(11.5), fg);
 }
 
 pub fn tab(
@@ -140,13 +191,14 @@ pub fn brand(ui: &Ui, rect: Rect, p: Palette) {
 #[derive(Clone, Copy)]
 pub enum Icon {
     Refresh,
-    Open,
+    RefreshSpin(f32),
     PassThrough,
-    Pin,
     Close,
     Minimize,
     Maximize,
     More,
+    Theme,
+    ReturnWidget,
 }
 
 pub fn icon_button(
@@ -187,7 +239,15 @@ pub fn icon_control(
 fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
     let painter = ui.painter();
     let center = rect.center();
-    let point = |x, y| center + vec2(x, y);
+    let point = |x, y| {
+        let offset = if let Icon::RefreshSpin(angle) = icon {
+            let (sin, cos) = angle.sin_cos();
+            vec2(x * cos - y * sin, x * sin + y * cos)
+        } else {
+            vec2(x, y)
+        };
+        center + offset
+    };
     let stroke = Stroke::new(
         (1.5 * ui.ctx().pixels_per_point()).floor().max(1.0) / ui.ctx().pixels_per_point(),
         fg,
@@ -202,7 +262,7 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
         ));
     };
     match icon {
-        Icon::Refresh => {
+        Icon::Refresh | Icon::RefreshSpin(_) => {
             path(&[
                 (-5.5, -0.5),
                 (-4.5, -3.5),
@@ -220,17 +280,6 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
                 (-5.5, 1.0),
             ]);
         }
-        Icon::Open => {
-            path(&[
-                (0.0, -5.0),
-                (-5.5, -5.0),
-                (-5.5, 5.5),
-                (5.0, 5.5),
-                (5.0, 0.0),
-            ]);
-            path(&[(1.0, -6.0), (6.0, -6.0), (6.0, -1.0)]);
-            line((0.0, 0.0), (6.0, -6.0));
-        }
         Icon::PassThrough => {
             path(&[
                 (-5.5, -5.4),
@@ -240,18 +289,6 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
                 (-5.5, -5.4),
             ]);
             line((-6.5, 6.0), (6.2, -6.0));
-        }
-        Icon::Pin => {
-            path(&[
-                (-3.0, -5.5),
-                (3.0, -5.5),
-                (2.0, -1.0),
-                (4.0, 2.0),
-                (-4.0, 2.0),
-                (-2.0, -1.0),
-                (-3.0, -5.5),
-            ]);
-            line((0.0, 2.0), (0.0, 6.0));
         }
         Icon::Close => {
             line((-4.5, -4.5), (4.5, 4.5));
@@ -270,6 +307,21 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.0, fg);
             }
+        }
+        Icon::Theme => {
+            painter.circle_stroke(center, 5.4, stroke);
+            for radius in [1.0, 2.5, 4.1] {
+                painter.line_segment([point(radius, -2.8), point(radius, 2.8)], stroke);
+            }
+        }
+        Icon::ReturnWidget => {
+            painter.rect_stroke(
+                Rect::from_center_size(point(1.0, 0.0), vec2(8.5, 7.0)),
+                1.5,
+                stroke,
+                StrokeKind::Inside,
+            );
+            path(&[(-5.0, -2.5), (-2.2, 0.0), (-5.0, 2.5)]);
         }
     }
 }
