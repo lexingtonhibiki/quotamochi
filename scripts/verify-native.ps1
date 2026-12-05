@@ -428,10 +428,13 @@ try {
 
     Send-Native @('--theme', '--preview-burn') | Out-Null
     $burnStart = Read-State $e2eState
-    Start-Sleep -Milliseconds 8100
+    Start-Sleep -Milliseconds 1100
     $burnHeld = Read-State $e2eState
-    Start-Sleep -Milliseconds 2200
-    $burnEnd = Read-State $e2eState
+    $previewDeadline = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        Start-Sleep -Milliseconds 120
+        $burnEnd = Read-State $e2eState
+    } while ($burnEnd.burnActive -and $previewDeadline.Elapsed.TotalSeconds -lt 6)
     Start-Sleep -Milliseconds 260
     $burnSettled = Read-State $e2eState
     Record-Check 'burn_preview_holds_then_settles' ($burnHeld.burnActive -and !$burnEnd.burnActive -and $burnHeld.frameCount -gt $burnStart.frameCount -and $burnEnd.frameCount -gt $burnHeld.frameCount -and $burnEnd.frameCount -eq $burnSettled.frameCount) "active=$($burnHeld.burnActive) -> $($burnEnd.burnActive) frames=$($burnStart.frameCount) -> $($burnHeld.frameCount) -> $($burnEnd.frameCount) -> $($burnSettled.frameCount)"
