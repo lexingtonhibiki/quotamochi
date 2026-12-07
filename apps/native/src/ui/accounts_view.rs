@@ -1,4 +1,4 @@
-use egui::{vec2, Align, Align2, Frame, Layout, Margin, RichText, ScrollArea, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align, Align2, Frame, Layout, Margin, Rect, RichText, ScrollArea, Sense, Stroke, Ui};
 use quota_adapters::{
     antigravity, codex,
     local::{default_key_env, BUILTIN_PROVIDERS},
@@ -6,13 +6,15 @@ use quota_adapters::{
 };
 use quota_core::{
     config::{AccountConfig, CredentialRef, HarnessConfig},
-    format::provider_meta,
+    format::{percentage, provider_meta},
     QuotaSnapshot, Status,
 };
 
 use super::{
+    burn,
     chrome::{at, hit, label_button, px, rule, text},
-    ledger::{self, observed_label, short_time, status_label},
+    ledger::{self, observed_label, short_time, status_label, RowStyle},
+    ring,
     tokens::{font, number, semibold, Palette},
     widgets::{draw_notice, muted_text, problem_hint, section_title},
     AccountFile, Action,
@@ -571,12 +573,7 @@ fn detail(
 
             if let Some(config) = config {
                 if antigravity {
-                    for meter in &account.meters {
-                        ui.label(
-                            RichText::new(ledger::meter_tooltip(meter, &model.theme, false))
-                                .color(p.ink),
-                        );
-                    }
+                    meter_readings(ui, account, model, p);
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         muted_text(ui, crate::i18n::tr("连接方式"), 12.0);
@@ -679,18 +676,105 @@ fn detail(
                     );
                 });
             } else {
-                for meter in &account.meters {
-                    ui.label(
-                        RichText::new(ledger::meter_tooltip(meter, &model.theme, false))
-                            .color(p.ink),
-                    );
-                }
+                meter_readings(ui, account, model, p);
                 ui.add_space(12.0);
                 if ui.button(crate::i18n::tr("连接此提供方")).clicked() {
                     start_form(model, &account.account.provider);
                 }
             }
         });
+}
+
+/// Every window this account reports, as the same ring the widget and the
+/// overview draw, so one reading looks the same on every screen.
+fn meter_readings(ui: &mut Ui, account: &QuotaSnapshot, model: &Model, p: Palette) {
+    let style = RowStyle {
+        p,
+        theme: &model.theme,
+        appearance: &model.appearance,
+        now: chrono::Utc::now(),
+        show_used: false,
+        compact: false,
+        show_reset: true,
+        recent: None,
+        show_recent: false,
+        heat: None,
+        preview: None,
+        reduce_motion: model.reduce_motion(),
+        balance_debits: None,
+    };
+    let width = ui.available_width();
+    for meter in &account.meters {
+        let (row, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+        let side = 26.0;
+        let ring_rect = Rect::from_min_size(
+            pos2(row.left(), row.center().y - side * 0.5),
+            vec2(side, side),
+        );
+        let (kind, arc, center, center_color) = style.ring_reading(account, meter);
+        let base = match burn::window_for(&meter.id) {
+            Some(window) => ring::window_tint(window, p).gamma_multiply(0.55),
+            None => p.tertiary,
+        };
+        ring::paint(
+            ui,
+            ring_rect,
+            &ring::Ring {
+                kind,
+                ratio: percentage(&meter.limit),
+                arc,
+                base,
+                center: &center,
+                center_font: ring::center_font(side, center.is_ascii()),
+                center_color,
+            },
+        );
+        let text_left = ring_rect.right() + 10.0;
+        let head = Rect::from_min_max(
+            pos2(text_left, row.top()),
+            pos2(row.right(), row.center().y),
+        );
+        let foot = Rect::from_min_max(
+            pos2(text_left, row.center().y),
+            pos2(row.right(), row.bottom()),
+        );
+        text(
+            ui,
+            head,
+            Align2::LEFT_CENTER,
+            &meter.label,
+            semibold(12.5),
+            p.ink,
+        );
+        let reset = match meter.reset {
+            quota_core::Reset::At { at } if at > style.now => crate::i18n::format!(
+                "{} 后恢复",
+                "resets in {}",
+                ledger::compact_time((at - style.now).num_seconds())
+            ),
+            quota_core::Reset::At { at } => short_time(at),
+            quota_core::Reset::Unknown => crate::i18n::tr("时间未知").to_owned(),
+            quota_core::Reset::None => String::new(),
+        };
+        text(
+            ui,
+            foot,
+            Align2::LEFT_CENTER,
+            ledger::value(meter, &model.theme, false),
+            number(12.0),
+            p.secondary,
+        );
+        if !reset.is_empty() {
+            text(
+                ui,
+                foot,
+                Align2::RIGHT_CENTER,
+                reset,
+                font(11.5),
+                p.tertiary,
+            );
+        }
+    }
 }
 
 fn connection_summary(config: &AccountConfig) -> &'static str {

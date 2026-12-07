@@ -17,6 +17,7 @@ mod dashboard_view;
 mod display_drag;
 mod display_picker;
 mod ledger;
+mod ring;
 mod theme_view;
 mod tokens;
 mod widget_view;

@@ -6,7 +6,7 @@ use egui::{
 use quota_core::{
     display::{resolve_display_items, DisplayMetric, DisplayScope, ResolvedDisplayItem, WindowKey},
     format::percentage,
-    Density, Reset, Status,
+    Density, Limit, Reset, Status, Unit,
 };
 use quota_win::ipc::View;
 
@@ -21,6 +21,7 @@ use super::{
     ledger::{
         self, item_severity, observed_label, short_time, status_label, RowStyle,
     },
+    ring,
     tokens::{font, number, semibold, Palette},
     widgets::problem_hint,
     Action,
@@ -603,6 +604,14 @@ fn focus_band(
         if active || response.hovered() {
             ui.painter().rect_filled(tile.shrink(1.0), 5.0, if active { p.raised } else { p.hover });
         }
+        if active {
+            ui.painter().rect_stroke(
+                tile.shrink(1.0),
+                5.0,
+                Stroke::new(px(ui), p.accent),
+                StrokeKind::Inside,
+            );
+        }
         // The count and its label travel together, centred as one block.
         let block_h = 44.0_f32.min(tile.height());
         let top = tile.center().y - block_h * 0.5;
@@ -626,6 +635,19 @@ fn focus_band(
             model.account_filter = if active { AccountFilter::All } else { filter };
             ui.ctx().request_repaint();
         }
+    }
+    if stats.height() >= 96.0 {
+        text(
+            ui,
+            Rect::from_min_max(
+                pos2(stats.left(), stats.bottom() - 16.0),
+                pos2(stats.right(), stats.bottom()),
+            ),
+            Align2::CENTER_CENTER,
+            crate::i18n::text("点击按状态筛选", "Click to filter by status"),
+            font(11.0),
+            p.tertiary,
+        );
     }
 }
 
@@ -1140,7 +1162,8 @@ fn details(
     .inner
 }
 
-/// One tile per window: the reading, when it resets, and the bar, at a glance.
+/// One tile per window: the ring with the share that is left, the reading in
+/// full beside it, and when it comes back.
 fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &RowStyle<'_>) {
     let p = style.p;
     let account = item.snapshot;
@@ -1158,18 +1181,47 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
         ui.painter().rect_filled(tile, 5.0, p.canvas);
         ui.painter()
             .rect_stroke(tile, 5.0, Stroke::new(px(ui), p.line), StrokeKind::Inside);
+        let side = (tile.height() - 20.0).clamp(24.0, 46.0);
+        let ring_rect = Rect::from_min_size(
+            pos2(tile.left() + 10.0, tile.center().y - side * 0.5),
+            vec2(side, side),
+        );
+        let text_left = ring_rect.right() + 12.0;
+        let text_right = tile.right() - 12.0;
+        let head = Rect::from_min_max(
+            pos2(text_left, tile.top() + 8.0),
+            pos2(text_right.max(text_left + 10.0), tile.top() + 24.0),
+        );
+        let body = Rect::from_min_max(
+            pos2(text_left, tile.top() + 26.0),
+            pos2(text_right.max(text_left + 10.0), tile.bottom() - 10.0),
+        );
+        let tint = ring::window_tint(key, p);
         text(
             ui,
-            at(tile, 12.0, 8.0, 60.0, 16.0),
+            head,
             Align2::LEFT_CENTER,
             key.label(),
             font(11.5),
             p.secondary,
         );
         let Some(meter) = meter else {
+            ring::paint(
+                ui,
+                ring_rect,
+                &ring::Ring {
+                    kind: ring::RingKind::Missing,
+                    ratio: None,
+                    arc: p.tertiary,
+                    base: tint.gamma_multiply(0.50),
+                    center: "—",
+                    center_font: ring::center_font(side, false),
+                    center_color: p.tertiary,
+                },
+            );
             text(
                 ui,
-                at(tile, 12.0, 26.0, tile.width() - 24.0, 26.0),
+                body,
                 Align2::LEFT_CENTER,
                 "—",
                 font(16.0),
@@ -1177,20 +1229,46 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
             );
             continue;
         };
-        let remaining = percentage(&meter.limit);
+        let (kind, arc, center, center_color) = style.ring_reading(account, meter);
         let cached = account.status != Status::Healthy;
-        let tone = if cached {
-            p.secondary
-        } else {
-            remaining.map_or(p.ink, |value| style.quota_color(value))
+        ring::paint(
+            ui,
+            ring_rect,
+            &ring::Ring {
+                kind,
+                ratio: percentage(&meter.limit),
+                arc,
+                base: if cached {
+                    tint.gamma_multiply(0.32)
+                } else {
+                    tint.gamma_multiply(0.55)
+                },
+                center: &center,
+                center_font: ring::center_font(side, center.is_ascii()),
+                center_color,
+            },
+        );
+        // The ring carries the share; the line beside it carries the amount, so
+        // a window that reports both never makes the reader choose.
+        let numerical = match &meter.limit {
+            Limit::Amount {
+                remaining,
+                total,
+                used,
+                unit,
+            } if *unit != Unit::Credit => {
+                let amount = if style.show_used { used } else { remaining };
+                format!("{amount}/{}", ledger::amount_text(total, *unit))
+            }
+            _ => ledger::value(meter, style.theme, style.show_used),
         };
         text(
             ui,
-            at(tile, 12.0, 26.0, tile.width() - 24.0, 26.0),
+            body,
             Align2::LEFT_CENTER,
-            ledger::value(meter, style.theme, style.show_used),
-            number(19.0),
-            tone,
+            numerical,
+            number(17.0),
+            if cached { p.secondary } else { p.ink },
         );
         let reset = match meter.reset {
             Reset::At { at } if at > style.now => crate::i18n::format!(
@@ -1205,17 +1283,12 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
         if !reset.is_empty() {
             text(
                 ui,
-                at(tile, 12.0, 8.0, tile.width() - 24.0, 16.0),
+                head,
                 Align2::RIGHT_CENTER,
                 reset,
                 font(11.5),
                 p.tertiary,
             );
-        }
-        if let Some(remaining) = remaining {
-            let bar = at(tile, 12.0, tile.height() - 12.0, tile.width() - 24.0, 4.0);
-            let shown = if style.show_used { 100.0 - remaining } else { remaining };
-            ledger::track(ui, bar, shown, tone, p, cached);
         }
     }
 }

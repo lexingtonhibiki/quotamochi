@@ -403,21 +403,94 @@ pub fn paint_quota(
     if !ratio.is_finite() || track.width() < 4.0 || !ui.is_rect_visible(clip) {
         return;
     }
-    let tier = motion.color(preset, light);
-    let warm = Motion::warm_color(preset, light);
-    let hot = core_color(light);
     let head = (track.left() + track.width() * (ratio.clamp(0.0, 100.0) / 100.0) as f32)
         .clamp(track.left() + 1.0, track.right() - 1.0);
-    let origin = pos2(head, track.center().y);
+    paint_head(
+        ui,
+        clip,
+        pos2(head, track.center().y),
+        Some(track),
+        anchor,
+        account_id,
+        motion,
+        preset,
+        light,
+        reduced,
+    );
+}
+
+/// The same burn on a ring: the head sits where the arc ends, so the ring and
+/// the bar express one consumption sample the same way.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_ring(
+    ui: &Ui,
+    center: Pos2,
+    radius: f32,
+    ratio: f64,
+    anchor: Option<QuotaAnchor>,
+    account_id: &str,
+    motion: Motion,
+    preset: &EffectPreset,
+    light: bool,
+    reduced: bool,
+) {
+    let clip = Rect::from_center_size(center, vec2(radius, radius) * 2.0 + vec2(6.0, 6.0))
+        .intersect(ui.clip_rect());
+    if !ratio.is_finite() || radius < 2.0 || !ui.is_rect_visible(clip) {
+        return;
+    }
+    let origin = super::ring::head_at(center, radius, ratio);
+    paint_head(
+        ui,
+        clip,
+        origin,
+        None,
+        anchor,
+        account_id,
+        motion,
+        preset,
+        light,
+        reduced,
+    );
+}
+
+/// The one brush behind both readings: the head mark, the light the reading
+/// takes from it, and the particles that leave it.
+#[allow(clippy::too_many_arguments)]
+fn paint_head(
+    ui: &Ui,
+    clip: Rect,
+    origin: Pos2,
+    track: Option<Rect>,
+    anchor: Option<QuotaAnchor>,
+    account_id: &str,
+    motion: Motion,
+    preset: &EffectPreset,
+    light: bool,
+    reduced: bool,
+) {
+    let tier = motion.color(preset, light);
+    let hot = core_color(light);
     let painter = ui.painter().with_clip_rect(clip);
     let anchor = anchor.filter(|a| a.number.is_positive() && ui.is_rect_visible(a.number));
     let animated = !reduced && preset.intensity > 0 && claim_row_slot(ui.ctx(), account_id);
 
     if !animated {
         ui.ctx().request_repaint_after(motion.remaining);
-        painter
-            .with_clip_rect(track.intersect(clip))
-            .rect_filled(Rect::from_center_size(origin, vec2(2.0, track.height())), 1.0, tier);
+        match track {
+            Some(track) => {
+                painter
+                    .with_clip_rect(track.intersect(clip))
+                    .rect_filled(
+                        Rect::from_center_size(origin, vec2(2.0, track.height())),
+                        1.0,
+                        tier,
+                    );
+            }
+            None => {
+                painter.circle_filled(origin, 1.6, tier);
+            }
+        }
         return;
     }
 
@@ -434,27 +507,35 @@ pub fn paint_quota(
     ui.ctx()
         .request_repaint_after(Duration::from_millis(repaint).min(motion.remaining));
 
-    // Afterglow: the fill behind the head cools from the tier colour back to warm.
-    let tail = ([9.0_f32, 14.0, 20.0][motion.level.index()] * gain)
-        .min((head - track.left()).max(0.0));
-    if tail > 0.5 {
-        let steps = 5usize;
-        let seg = tail / steps as f32;
-        let tail_painter = painter.with_clip_rect(track.intersect(clip));
-        for step in 0..steps {
-            let frac = (step as f32 + 0.5) / steps as f32;
-            let right = head - step as f32 * seg;
-            tail_painter.rect_filled(
-                Rect::from_min_max(pos2(right - seg - 0.25, track.top()), pos2(right, track.bottom())),
-                0.0,
-                lerp_color(tier, warm, frac)
-                    .gamma_multiply(((1.0 - frac).powf(1.8) * 0.55 * envelope).clamp(0.0, 0.75)),
-            );
+    if let Some(track) = track {
+        // Afterglow: the fill behind the head cools from the tier colour back to warm.
+        let warm = Motion::warm_color(preset, light);
+        let tail = ([9.0_f32, 14.0, 20.0][motion.level.index()] * gain)
+            .min((origin.x - track.left()).max(0.0));
+        if tail > 0.5 {
+            let steps = 5usize;
+            let seg = tail / steps as f32;
+            let tail_painter = painter.with_clip_rect(track.intersect(clip));
+            for step in 0..steps {
+                let frac = (step as f32 + 0.5) / steps as f32;
+                let right = origin.x - step as f32 * seg;
+                tail_painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(right - seg - 0.25, track.top()),
+                        pos2(right, track.bottom()),
+                    ),
+                    0.0,
+                    lerp_color(tier, warm, frac)
+                        .gamma_multiply(((1.0 - frac).powf(1.8) * 0.55 * envelope).clamp(0.0, 0.75)),
+                );
+            }
         }
+        painter
+            .with_clip_rect(track.intersect(clip))
+            .rect_filled(Rect::from_center_size(origin, vec2(2.0, track.height())), 1.0, tier);
+    } else {
+        painter.circle_filled(origin, 1.8, lerp_color(tier, hot, 0.35));
     }
-    painter
-        .with_clip_rect(track.intersect(clip))
-        .rect_filled(Rect::from_center_size(origin, vec2(2.0, track.height())), 1.0, tier);
 
     if let Some(anchor) = anchor {
         paint_reading(ui, anchor, origin, tier, hot, flash, envelope);

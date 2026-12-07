@@ -29,8 +29,35 @@ use super::{
 };
 
 const TITLE: f32 = 18.0;
-const ROW: f32 = 24.0;
+/// The shortest row a ring still reads in, and the tallest a row may grow to
+/// before the widget spends its height on fewer accounts instead.
+const ROW_MIN: f32 = 20.0;
+const ROW_MAX: f32 = 24.0;
+/// The strip that says how many rows the widget cannot show at rest.
+const CUE_H: f32 = 13.0;
 const TOOLBAR_CONTROLS: f32 = 106.0;
+
+/// The row height that fills `body` with whole rows, so a row is never cut in
+/// half by the bottom edge of the window.
+pub(super) fn row_height(body: f32) -> f32 {
+    let rows = (body / ROW_MIN).floor().max(1.0);
+    (body / rows).clamp(ROW_MIN, ROW_MAX)
+}
+
+/// The row height and the continuation strip for `rows` rows in `body`.
+///
+/// When everything fits the strip is absent and the rows own the whole body.
+/// When it does not, the strip is reserved below the scroll viewport, so the
+/// count of unseen rows is readable without ever covering a reading.
+pub(super) fn row_layout(body: f32, rows: usize) -> (f32, f32) {
+    let row_h = row_height(body);
+    if rows as f32 * row_h <= body + 0.5 {
+        return (row_h, 0.0);
+    }
+    let viewport = (body - CUE_H).max(ROW_MIN);
+    let fits = (viewport / ROW_MIN).floor().max(1.0);
+    ((viewport / fits).clamp(ROW_MIN, ROW_MAX), CUE_H)
+}
 
 pub(crate) fn drag_area(width: f32) -> Rect {
     Rect::from_min_max(pos2(0.0, 0.0), pos2(width - TOOLBAR_CONTROLS, TITLE))
@@ -202,13 +229,14 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
 
     if toolbar_visible {
         toolbar(ui, top_rect, model, p, actions);
+        window_legend(ui, top_rect, columns, p);
     } else {
-        let header_right = (rect.width() - pad_x - 24.0).max(pad_x + 40.0);
+        let body_width = rect.width() - pad_x - right_pad;
         let header = Rect::from_min_max(
             pos2(top_rect.left() + pad_x, top_rect.top()),
-            pos2(top_rect.left() + header_right.max(rect.width() - right_pad), top_rect.bottom()),
+            pos2(top_rect.left() + pad_x + body_width, top_rect.bottom()),
         );
-        draw_headers(ui, header, columns, p);
+        draw_headers(ui, header, columns, body_width, p);
         if model.is_demo() {
             text(
                 ui,
@@ -226,23 +254,25 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         top_rect.left_bottom() + vec2(pad_x, 0.0),
         rect.right_bottom() - vec2(right_pad, pad_bottom),
     );
-    ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(body));
+    let snapshots = model.visible_accounts();
+    let catalog = model.display_catalog(&snapshots);
+    let config = model.active_display_config();
+    let rows: Vec<_> = resolve_display_items(&snapshots, &catalog, config)
+        .into_iter()
+        .filter(ResolvedDisplayItem::visible_in_widget)
+        .collect();
+    let (row_h, cue_h) = row_layout(body.height(), rows.len());
+    let viewport = Rect::from_min_max(body.min, pos2(body.right(), body.bottom() - cue_h));
+    ui.scope_builder(UiBuilder::new().max_rect(viewport), |ui| {
+        ui.set_clip_rect(ui.clip_rect().intersect(viewport));
         ScrollArea::vertical()
             .id_salt("widget-ledger")
-            .max_height(body.height())
+            .max_height(viewport.height())
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
             .show(ui, |ui| {
-                ui.set_width(body.width());
+                ui.set_width(viewport.width());
                 let widget = &model.appearance.widget;
-                let snapshots = model.visible_accounts();
-                let catalog = model.display_catalog(&snapshots);
-                let config = model.active_display_config();
-                let rows: Vec<_> = resolve_display_items(&snapshots, &catalog, config)
-                    .into_iter()
-                    .filter(ResolvedDisplayItem::visible_in_widget)
-                    .collect();
                 let style = RowStyle {
                     p,
                     theme: &model.theme,
@@ -267,6 +297,7 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
                     &rows,
                     &style,
                     columns,
+                    row_h,
                     (!model.click_through).then_some(config.revision),
                     model.widget_refresh.as_ref(),
                     actions,
@@ -283,7 +314,7 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 if rows.is_empty() {
                     let row = ui
-                        .allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover())
+                        .allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover())
                         .0;
                     if !model.click_through {
                         let (label, view) = if model.configured_configs.is_empty() {
@@ -307,6 +338,15 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
             });
     });
+    if cue_h > 0.0 {
+        continuation_cue(
+            ui,
+            Rect::from_min_max(pos2(body.left(), body.bottom() - cue_h), body.right_bottom()),
+            rows.len(),
+            (viewport.height() / row_h).floor().max(1.0) as usize,
+            p,
+        );
+    }
 
     if model.widget_awake {
         ui.painter().rect_stroke(
@@ -548,28 +588,35 @@ fn name_width(width: f32) -> f32 {
     (width * 0.16).clamp(44.0, 82.0)
 }
 
-fn window_cell(row: Rect, columns: WidgetColumns, index: usize) -> Rect {
+fn window_cell(rect: Rect, row_width: f32, columns: WidgetColumns, index: usize) -> Rect {
     let count = columns.iter().count();
-    let name = name_width(row.width());
+    let name = name_width(row_width);
     let name_gap = 6.0;
-    let col_gap = if row.width() >= 260.0 { 10.0 } else { 6.0 };
-    let column = ((row.width() - name - name_gap - (count.saturating_sub(1)) as f32 * col_gap)
+    let col_gap = if row_width >= 260.0 { 10.0 } else { 6.0 };
+    let column = ((row_width - name - name_gap - (count.saturating_sub(1)) as f32 * col_gap)
         / count.max(1) as f32)
         .max(0.0);
     at(
-        row,
+        rect,
         name + name_gap + index as f32 * (column + col_gap),
         0.0,
         column,
-        row.height(),
+        rect.height(),
     )
 }
 
-pub(super) fn draw_headers(ui: &Ui, header: Rect, columns: WidgetColumns, p: Palette) {
+/// The column captions, drawn on the same geometry as the rows below them.
+pub(super) fn draw_headers(
+    ui: &Ui,
+    header: Rect,
+    columns: WidgetColumns,
+    row_width: f32,
+    p: Palette,
+) {
     for (index, (_, key)) in columns.iter().enumerate() {
         text(
             ui,
-            window_cell(header, columns, index),
+            window_cell(header, row_width, columns, index),
             Align2::CENTER_CENTER,
             key.label(),
             semibold(11.0),
@@ -577,6 +624,60 @@ pub(super) fn draw_headers(ui: &Ui, header: Rect, columns: WidgetColumns, p: Pal
         );
     }
     rule(ui, header, p.line);
+}
+
+/// The same captions as a legend, for the toolbar row that has no room for a
+/// header. A ring carries its window's tint, so the legend only has to name it.
+fn window_legend(ui: &Ui, rect: Rect, columns: WidgetColumns, p: Palette) {
+    let limit = rect.left() + rect.width() - TOOLBAR_CONTROLS - 6.0;
+    let mut x = rect.left() + 24.0;
+    for (_, key) in columns.iter() {
+        let label = key.label();
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), semibold(11.0), p.secondary)
+            .size()
+            .x;
+        if x + 8.0 + 3.0 + width > limit {
+            break;
+        }
+        ui.painter().circle_filled(
+            pos2(x + 4.0, rect.center().y),
+            3.0,
+            super::ring::window_tint(key, p),
+        );
+        text(
+            ui,
+            Rect::from_min_max(pos2(x + 10.0, rect.top()), pos2(x + 10.0 + width, rect.bottom())),
+            Align2::LEFT_CENTER,
+            label,
+            semibold(11.0),
+            p.secondary,
+        );
+        x += 10.0 + width + 8.0;
+    }
+}
+
+/// The strip below the rows, naming how many of them the window cannot show.
+fn continuation_cue(ui: &Ui, rect: Rect, rows: usize, fits: usize, p: Palette) {
+    let hidden = rows.saturating_sub(fits);
+    if hidden == 0 || !rect.is_positive() {
+        return;
+    }
+    ui.painter().rect_filled(
+        Rect::from_min_max(pos2(rect.left(), rect.top()), pos2(rect.right(), rect.top() + 1.0)),
+        0.0,
+        p.row,
+    );
+    let label = crate::i18n::format!("另有 {hidden} 项 · 滚动查看", "+{hidden} more · scroll");
+    text(
+        ui,
+        rect.shrink2(vec2(2.0, 0.0)),
+        Align2::LEFT_CENTER,
+        label,
+        font(10.5),
+        p.tertiary,
+    );
 }
 
 pub(super) fn draw_guide(ctx: &egui::Context, p: Palette, actions: &mut Vec<Action>) {
@@ -835,6 +936,7 @@ pub(super) fn draw_ledger(
     items: &[ResolvedDisplayItem<'_>],
     style: &RowStyle<'_>,
     columns: WidgetColumns,
+    row_height: f32,
     revision: Option<u64>,
     refresh: Option<&(Instant, Option<String>, bool)>,
     actions: &mut Vec<Action>,
@@ -845,7 +947,7 @@ pub(super) fn draw_ledger(
     let name_w = name_width(width);
     let mut rows: Vec<_> = items.iter().collect();
     let rects: Vec<_> = (0..rows.len())
-        .map(|_| ui.allocate_exact_size(vec2(width, ROW), Sense::hover()).0)
+        .map(|_| ui.allocate_exact_size(vec2(width, row_height), Sense::hover()).0)
         .collect();
     let dragging = revision
         .and_then(|_| display_drag::preview(ui, "widget-order", &mut rows, &rects, actions));
@@ -894,8 +996,11 @@ pub(super) fn draw_ledger(
         let account_color = style.account_color(account);
         let mut text_x = 4.0;
         if is_critical {
-            ui.painter()
-                .rect_filled(at(row, 0.0, 4.0, 2.0, ROW - 8.0), 1.0, p.critical);
+            ui.painter().rect_filled(
+                at(row, 0.0, 4.0, 2.0, row_height - 8.0),
+                1.0,
+                p.critical,
+            );
             text_x = 6.0;
             if let Some(color) = account_color {
                 ui.painter()
@@ -903,12 +1008,15 @@ pub(super) fn draw_ledger(
                 text_x = 13.0;
             }
         } else if let Some(color) = account_color {
-            ui.painter()
-                .rect_filled(at(row, 0.0, 4.0, 2.0, ROW - 8.0), 1.0, color);
+            ui.painter().rect_filled(
+                at(row, 0.0, 4.0, 2.0, row_height - 8.0),
+                1.0,
+                color,
+            );
             text_x = 6.0;
         }
 
-        let name = at(row, text_x, 0.0, (name_w - text_x).max(8.0), ROW);
+        let name = at(row, text_x, 0.0, (name_w - text_x).max(8.0), row_height);
         let mut job =
             egui::text::LayoutJob::simple_singleline(label.to_owned(), semibold(12.0), p.ink);
         job.wrap.max_width = name.width();
@@ -926,7 +1034,7 @@ pub(super) fn draw_ledger(
         if item.meters().next().is_none() && account.status != quota_core::Status::Healthy {
             text(
                 ui,
-                at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), ROW),
+                at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), row_height),
                 Align2::LEFT_CENTER,
                 status_label(account),
                 font(11.0),
@@ -934,7 +1042,7 @@ pub(super) fn draw_ledger(
             );
         } else if matches!(item.item.metric, DisplayMetric::Group { .. }) {
             for (col_idx, (slot, window)) in columns.iter().enumerate() {
-                let cell = window_cell(row, columns, col_idx);
+                let cell = window_cell(row, width, columns, col_idx);
                 style.hud_cell(ui, cell, account, window, item.windows[slot]);
                 if !style.reduce_motion && item.windows[slot].is_some() {
                     if let Some((start, target, true)) = refresh {
@@ -954,7 +1062,7 @@ pub(super) fn draw_ledger(
                 }
             }
         } else if let Some(meter) = item.scalar {
-            let scalar_area = at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), ROW);
+            let scalar_area = at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), row_height);
             if !style.monetary_balance(ui, scalar_area, account, meter) {
                 let numerical = value(meter, style.theme, style.show_used);
                 if scalar_area.width() >= 110.0 {
@@ -982,7 +1090,7 @@ pub(super) fn draw_ledger(
         } else {
             text(
                 ui,
-                at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), ROW),
+                at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), row_height),
                 Align2::LEFT_CENTER,
                 "—",
                 font(11.5),

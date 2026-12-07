@@ -1,7 +1,7 @@
 use std::{collections::HashMap, time::Instant};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
-use egui::{pos2, vec2, Align2, Color32, Id, Rect, RichText, Sense, Stroke, Ui};
+use egui::{pos2, vec2, Align2, Color32, Id, Pos2, Rect, RichText, Sense, Stroke, Ui};
 use quota_core::{
     display::{DisplayMetric, ResolvedDisplayItem, WindowKey},
     format::{countdown, limit_text, percentage, status_text},
@@ -11,10 +11,18 @@ use quota_core::{
 use super::{
     burn,
     chrome::{at, text},
+    ring,
     tokens::{font, number, Palette},
 };
 use crate::{appearance::Appearance, model::AccountFilter};
 use quota_adapters::antigravity;
+
+/// The largest ring the floating widget draws, so a tall row never inflates it.
+const RING_SIDE: f32 = 22.0;
+/// The space between a ring and the countdown beside it.
+const RING_GAP: f32 = 4.0;
+/// The countdown beside a ring.
+const RING_CAPTION: f32 = 10.5;
 
 pub const PROVIDERS: [&str; 6] = [
     "opencode-go",
@@ -307,6 +315,9 @@ pub fn compact_time(seconds: i64) -> String {
 
 pub(super) fn compact_reset(meter: &Meter, theme: &Theme, now: DateTime<Utc>) -> String {
     match meter.reset {
+        // A window whose reset has already come round is due, not "0m" away:
+        // the countdown has nothing left to count and the reading is stale.
+        Reset::At { at } if at <= now => crate::i18n::text("待刷新", "Due").into(),
         Reset::At { at } if theme.show_countdown => compact_time(
             at.signed_duration_since(now)
                 .num_milliseconds()
@@ -628,25 +639,6 @@ impl RowStyle<'_> {
         recent_usage(previous, account, meter, self.now)
     }
 
-    pub fn tooltip(&self, account: &QuotaSnapshot, meter: &Meter) -> String {
-        let mut text = meter_tooltip(meter, self.theme, self.show_used);
-        if let Some(change) = self.change(account, meter) {
-            text.push_str(&crate::i18n::format!(
-                " · 最近 {} 消耗 {:.2} 个百分点",
-                " · Over the last {}: {:.2} percentage points used",
-                compact_time(change.seconds),
-                change.percent
-            ));
-        }
-        if let Some((secs, _)) = percentage(&meter.limit)
-            .and_then(|remaining| self.projected_deficit(account, meter, remaining))
-        {
-            text.push_str(" · ");
-            text.push_str(&deficit_forecast(secs));
-        }
-        text
-    }
-
     fn paint_deficit_tick(
         &self,
         ui: &Ui,
@@ -690,15 +682,23 @@ impl RowStyle<'_> {
             ),
         )
         .intersect(ui.clip_rect());
-        if !hit_rect.is_positive() {
-            return;
-        }
         let id = ui.make_persistent_id((
             "deficit-tick",
             account.account.id.as_str(),
             meter.id.as_str(),
             self.compact,
         ));
+        self.forecast_tip(ui, hit_rect, id, secs);
+    }
+
+    /// The estimate behind a forecast mark, and only while the pointer rests on
+    /// the mark itself. A window that pops text over its readings is worse than
+    /// a window that is simply read, so nothing here reacts to the cell, the row
+    /// or the window as a whole.
+    fn forecast_tip(&self, ui: &Ui, hit_rect: Rect, id: Id, secs: i64) {
+        if !hit_rect.is_positive() {
+            return;
+        }
         let p = self.p;
         ui.interact(hit_rect, id, Sense::hover()).on_hover_ui(|ui| {
             let screen = ui.ctx().screen_rect();
@@ -719,6 +719,52 @@ impl RowStyle<'_> {
                 );
             }
         });
+    }
+
+    /// The same forecast mark on a ring: a hairline across the band, at the
+    /// point the current pace would run the quota out.
+    ///
+    /// It stays inside the ring, so it can never sit on the countdown beside it,
+    /// and it is the only place in the widget that answers the pointer.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_ring_deficit_tick(
+        &self,
+        ui: &Ui,
+        cell_rect: Rect,
+        center: Pos2,
+        radius: f32,
+        band: f32,
+        account: &QuotaSnapshot,
+        meter: &Meter,
+        secs: i64,
+        frac: f32,
+    ) {
+        if radius < 2.0 {
+            return;
+        }
+        let angle =
+            -std::f32::consts::FRAC_PI_2 + std::f32::consts::TAU * frac.clamp(0.0, 1.0);
+        let mark = center + vec2(angle.cos(), angle.sin()) * radius;
+        let half = (band * 0.5 + 1.5).max(3.0);
+        let (top, bottom) = (mark.y - half, mark.y + half);
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(cell_rect))
+            .line_segment(
+                [pos2(mark.x, top), pos2(mark.x, bottom)],
+                Stroke::new(1.5_f32, self.p.warning),
+            );
+        let hit_rect = Rect::from_min_max(
+            pos2(mark.x - 4.0, top - 2.0),
+            pos2(mark.x + 4.0, bottom + 2.0),
+        )
+        .intersect(cell_rect)
+        .intersect(ui.clip_rect());
+        let id = ui.make_persistent_id((
+            "deficit-ring",
+            account.account.id.as_str(),
+            meter.id.as_str(),
+        ));
+        self.forecast_tip(ui, hit_rect, id, secs);
     }
 
     pub fn bar(
@@ -749,6 +795,57 @@ impl RowStyle<'_> {
         }
     }
 
+    /// What a window's ring should say, decided in one place so the widget and
+    /// the overview can never disagree about the same reading.
+    pub fn ring_reading(
+        &self,
+        account: &QuotaSnapshot,
+        meter: &Meter,
+    ) -> (ring::RingKind, Color32, String, Color32) {
+        let p = self.p;
+        let cached = account.status != Status::Healthy;
+        let ratio = percentage(&meter.limit);
+        let exhausted = !cached && ratio.is_some_and(|r| r <= 0.0);
+        let critical =
+            !cached && ratio.is_some_and(|r| r <= f64::from(self.theme.low_threshold));
+        match ratio {
+            Some(_) if exhausted => (
+                ring::RingKind::Exhausted,
+                p.critical,
+                ring::percent_text(0.0),
+                readable_tint(p.critical, p.surface, p.ink),
+            ),
+            Some(remaining) => (
+                ring::RingKind::Quota,
+                if cached { p.tertiary } else { self.quota_color(remaining) },
+                ring::percent_text(remaining),
+                if cached {
+                    p.secondary
+                } else if critical {
+                    readable_tint(p.critical, p.surface, p.ink)
+                } else {
+                    p.ink
+                },
+            ),
+            None => (
+                // The meter is here but has no percentage, such as a balance:
+                // a thin closed ring, which the dashed ring of an absent window
+                // can never be mistaken for.
+                ring::RingKind::Scalar,
+                p.tertiary,
+                "—".to_owned(),
+                p.tertiary,
+            ),
+        }
+    }
+
+    /// One window in the floating widget: a ring carrying the share that is
+    /// left, and the reset countdown beside it.
+    ///
+    /// The ring holds the percentage and the caption holds the time, so the two
+    /// can never be read for each other. The window's own tint keeps a column
+    /// identifiable even when no header is on screen, and the ring's shape tells
+    /// a missing window apart from a used-up one.
     pub fn hud_cell(
         &self,
         ui: &Ui,
@@ -758,171 +855,144 @@ impl RowStyle<'_> {
         meter: Option<&Meter>,
     ) {
         let p = self.p;
+        let side = ring::side(rect).min(RING_SIDE);
+        if side < 8.0 {
+            return;
+        }
+        let ring_rect = if rect.width() > side + 2.0 {
+            Rect::from_min_size(
+                pos2(rect.left(), rect.center().y - side * 0.5),
+                vec2(side, side),
+            )
+        } else {
+            Rect::from_center_size(rect.center(), vec2(side, side))
+        };
+        let tint = ring::window_tint(window, p);
         let Some(meter) = meter else {
-            text(ui, rect, Align2::CENTER_CENTER, "—", font(11.5), p.secondary);
+            ring::paint(
+                ui,
+                ring_rect,
+                &ring::Ring {
+                    kind: ring::RingKind::Missing,
+                    ratio: None,
+                    arc: p.tertiary,
+                    base: tint.gamma_multiply(0.50),
+                    center: "—",
+                    center_font: ring::center_font(side, false),
+                    center_color: p.tertiary,
+                },
+            );
             return;
         };
+
         let cached = account.status != Status::Healthy;
         let ratio = percentage(&meter.limit);
         let exhausted = !cached && ratio.is_some_and(|r| r <= 0.0);
-        let critical = !cached && ratio.is_some_and(|r| r <= f64::from(self.theme.low_threshold));
         let motion = self.live_motion(account, meter).or_else(|| {
             (account.source == Source::Mock && !cached)
                 .then_some(self.preview?)?
                 .motion(window, Instant::now(), self.appearance.effects.sensitivity)
         });
-        let value = match ratio {
-            Some(ratio) if ratio > 0.0 && ratio < 1.0 => "<1%".into(),
-            Some(ratio) => format!("{:.0}%", ratio.clamp(0.0, 100.0)),
-            None => value(meter, self.theme, self.show_used),
+        let (display_ratio, sheen) = match ratio {
+            Some(ratio) => self.recovery_motion(ui, account, meter, ratio),
+            None => (0.0, None),
         };
         let shimmer = crate::renderer::theme_text_shimmer(ui.ctx());
-        let base_value_color = if cached {
-            p.secondary
-        } else if exhausted || critical {
-            readable_tint(p.critical, p.surface, p.ink)
-        } else {
-            p.ink
-        };
-        let value_color = brighten(base_value_color, shimmer);
 
-        let deficit = ratio.and_then(|r| self.projected_deficit(account, meter, r));
-        let time_color = p.secondary;
-        let time = if !self.show_reset {
-            String::new()
-        } else if exhausted {
-            match meter.reset {
-                Reset::At { at } if at > self.now => crate::i18n::format!(
-                    "{} 后恢复",
-                    "in {}",
-                    compact_time((at - self.now).num_seconds())
-                ),
-                _ => compact_reset(meter, self.theme, self.now),
-            }
-        } else {
-            compact_reset(meter, self.theme, self.now)
-        };
+        let (kind, arc, center, center_color) = self.ring_reading(account, meter);
+        // A recovery takes the same light on the ring as it does on a bar.
+        let arc = brighten(arc, sheen.map_or(0.0, |sweep| 0.40 * (1.0 - sweep)));
+        let center_font = ring::center_font(side, center.is_ascii());
+        let square = ring::paint(
+            ui,
+            ring_rect,
+            &ring::Ring {
+                kind,
+                ratio: ratio.map(|_| display_ratio),
+                arc,
+                base: if cached {
+                    tint.gamma_multiply(0.32)
+                } else {
+                    tint.gamma_multiply(0.55)
+                },
+                center: &center,
+                center_font,
+                center_color: brighten(center_color, shimmer),
+            },
+        );
 
-        let painter = ui.painter();
-        let scale = ui.ctx().pixels_per_point();
-        let snap = |v: f32| (v * scale).round() / scale;
-        let has_reset = !time.is_empty();
-        let time_font = |size: f32| {
-            if time.is_ascii() {
-                number(size)
-            } else {
-                font(size)
-            }
-        };
-
-        let pct_w = 34.0_f32;
-        let g1 = 5.0_f32;
-        let g2 = if has_reset { 5.0 } else { 0.0 };
-        let reset_galley = painter.layout_no_wrap(time.clone(), time_font(12.0), time_color);
-        let reset_w = if has_reset {
-            reset_galley.size().x.ceil().clamp(40.0, 66.0)
-        } else {
-            0.0
-        };
-        let single_line_min = pct_w + g1 + 18.0 + g2 + reset_w;
-
-        let (track_rect, value_rect) = if rect.width() >= single_line_min {
-            let pct_rect = at(rect, 0.0, 0.0, pct_w, rect.height());
-            text(ui, pct_rect, Align2::RIGHT_CENTER, &value, number(13.0), value_color);
-            if has_reset {
-                let reset_rect = at(rect, rect.width() - reset_w, 0.0, reset_w, rect.height());
-                text(ui, reset_rect, Align2::RIGHT_CENTER, &time, time_font(12.0), time_color);
-            }
-            let track_x = snap(rect.left() + pct_w + g1);
-            let track_w = snap((rect.width() - pct_w - g1 - g2 - reset_w).max(8.0));
-            let track_h = snap(6.0);
-            let track_y = snap(rect.center().y - track_h * 0.5);
-            (Rect::from_min_size(pos2(track_x, track_y), vec2(track_w, track_h)), pct_rect)
-        } else if rect.width() >= 66.0 {
-            let top = at(rect, 0.0, 1.0, rect.width(), 14.0);
-            let num_g = painter.layout_no_wrap(value.clone(), number(12.0), value_color);
-            let time_g = painter.layout_no_wrap(time.clone(), time_font(11.0), time_color);
-            let fit_time = has_reset && num_g.size().x + time_g.size().x + 4.0 <= top.width();
-            text(ui, top, Align2::LEFT_CENTER, &value, number(12.0), value_color);
-            if fit_time {
-                text(ui, top, Align2::RIGHT_CENTER, &time, time_font(11.0), time_color);
-            }
-            let track_h = snap(4.0);
-            let track_y = snap(rect.bottom() - track_h - 1.5);
-            (Rect::from_min_size(pos2(snap(rect.left()), track_y), vec2(snap(rect.width()), track_h)), at(top, 0.0, 0.0, num_g.size().x.ceil().min(top.width()), top.height()))
-        } else {
-            let top = at(rect, 0.0, 1.0, rect.width(), 14.0);
-            text(ui, top, Align2::CENTER_CENTER, &value, number(11.5), value_color);
-            let track_h = snap(4.0);
-            let track_y = snap(rect.bottom() - track_h - 1.5);
-            (Rect::from_min_size(pos2(snap(rect.left()), track_y), vec2(snap(rect.width()), track_h)), top)
-        };
-
-        let Some(ratio) = ratio else {
-            return;
-        };
-        let rounding = (track_rect.height() * 0.5).min(3.0);
-        let track_painter = painter.with_clip_rect(ui.clip_rect().intersect(track_rect.expand2(vec2(0.0, 3.0))));
-        track_painter.rect_filled(track_rect, rounding, p.track);
-
-        let (display_ratio, sheen) = self.recovery_motion(ui, account, meter, ratio);
-        let fill_color = if cached {
-            p.tertiary
-        } else {
-            self.quota_color(ratio)
-        };
-
-        let mut filled_right = track_rect.left();
-        if exhausted {
-            paint_exhausted_hatch(&track_painter, track_rect, p.critical, rounding);
-        } else if display_ratio > 0.0 {
-            let fill_w = snap(track_rect.width() * (display_ratio.clamp(0.0, 100.0) / 100.0) as f32)
-                .clamp(2.0_f32.min(track_rect.width()), track_rect.width());
-            let fill_rect = Rect::from_min_size(track_rect.min, vec2(fill_w, track_rect.height()));
-            filled_right = fill_rect.right();
-            track_painter
-                .with_clip_rect(ui.clip_rect().intersect(fill_rect))
-                .rect_filled(track_rect, rounding, fill_color);
-            if let Some(sweep) = sheen {
-                let sweep_w = (fill_w * 0.35).max(8.0);
-                let sweep_x = track_rect.left() + (fill_w + sweep_w) * sweep - sweep_w;
-                let sweep_rect = Rect::from_min_size(
-                    pos2(sweep_x, track_rect.top()),
-                    vec2(sweep_w, track_rect.height()),
-                );
-                track_painter
-                    .with_clip_rect(ui.clip_rect().intersect(fill_rect))
-                    .rect_filled(sweep_rect, rounding, p.live.gamma_multiply(0.30));
-            }
+        // The forecast keeps its mark on the ring, so the capability survives the
+        // move from a bar to a ring without ever covering the countdown.
+        if let Some((secs, frac)) = ratio.and_then(|remaining| {
+            self.projected_deficit(account, meter, remaining)
+        }) {
+            self.paint_ring_deficit_tick(
+                ui,
+                rect,
+                square.center(),
+                (side - ring::thickness(side)) * 0.5,
+                ring::thickness(side),
+                account,
+                meter,
+                secs,
+                frac,
+            );
         }
 
-        if !exhausted {
-            if let Some(change) = self.change(account, meter).filter(|_| self.show_recent) {
-                let advanced = (display_ratio + change.percent).clamp(0.0, 100.0);
-                let adv_x = snap(track_rect.left() + track_rect.width() * (advanced / 100.0) as f32);
-                if adv_x > filled_right + 0.5 {
-                    let band = Rect::from_min_max(
-                        pos2(filled_right, track_rect.top()),
-                        pos2(adv_x, track_rect.bottom()),
+        let caption_rect = Rect::from_min_max(
+            pos2(square.right() + RING_GAP, rect.top()),
+            pos2(rect.right(), rect.bottom()),
+        );
+        if caption_rect.width() >= 10.0 {
+            let caption = match ratio {
+                Some(_) if !self.show_reset => String::new(),
+                Some(_) if exhausted => match meter.reset {
+                    Reset::At { at } if at > self.now => crate::i18n::format!(
+                        "{} 后恢复",
+                        "in {}",
+                        compact_time((at - self.now).num_seconds())
+                    ),
+                    _ => compact_reset(meter, self.theme, self.now),
+                },
+                Some(_) => compact_reset(meter, self.theme, self.now),
+                None => value(meter, self.theme, self.show_used),
+            };
+            if !caption.is_empty() {
+                let caption_font = if caption.is_ascii() {
+                    number(RING_CAPTION)
+                } else {
+                    font(RING_CAPTION)
+                };
+                let measured = ui
+                    .painter()
+                    .layout_no_wrap(caption.clone(), caption_font.clone(), p.secondary)
+                    .size()
+                    .x;
+                if measured <= caption_rect.width() {
+                    text(
+                        ui,
+                        caption_rect,
+                        Align2::RIGHT_CENTER,
+                        caption,
+                        caption_font,
+                        p.secondary,
                     );
-                    track_painter
-                        .with_clip_rect(ui.clip_rect().intersect(band))
-                        .rect_filled(track_rect, rounding, fill_color.gamma_multiply(0.35));
                 }
             }
         }
 
-        if let Some((secs, frac)) = deficit {
-            self.paint_deficit_tick(ui, rect, track_rect, account, meter, secs, frac);
-        }
-
+        // The widget never raises a bubble of its own: a HUD that pops text over
+        // the readings is worse than a HUD that is simply read. The countdown
+        // is already on the row, and the detail lives in the main window.
         if let Some(motion) = motion {
-            burn::paint_quota(
+            let radius = ring::arc_radius(side);
+            burn::paint_ring(
                 ui,
-                track_rect,
+                square.center(),
+                radius,
                 display_ratio,
                 Some(burn::QuotaAnchor {
-                    number: value_rect,
+                    number: square,
                     primary: window == WindowKey::FiveHours,
                 }),
                 &account.account.id,
@@ -1182,19 +1252,6 @@ fn deficit_forecast(secs: i64) -> String {
         "At the recent rate, estimated to run out in {}",
         compact_time(secs)
     )
-}
-
-pub fn meter_tooltip(meter: &Meter, theme: &Theme, used: bool) -> String {
-    let reset = match meter.reset {
-        Reset::At { at } => crate::i18n::format!(
-            " · 重置 {}",
-            " · Resets {}",
-            at.with_timezone(&Local).format("%m/%d %H:%M")
-        ),
-        Reset::Unknown => crate::i18n::tr(" · 重置时间未知").into(),
-        Reset::None => String::new(),
-    };
-    format!("{}  {}{}", meter.label, value(meter, theme, used), reset)
 }
 
 #[cfg(test)]

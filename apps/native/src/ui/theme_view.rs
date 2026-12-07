@@ -215,6 +215,15 @@ fn preview(ui: &mut Ui, model: &mut Model, compact_strip: bool, actions: &mut Ve
         }
     });
     ui.add_space(6.0);
+    ui.label(
+        RichText::new(text(
+            "圆环显示剩余额度，环色区分窗口；虚线环表示该窗口没有数据，中心为 0 表示已用尽。",
+            "A ring shows the quota left and its tint names the window. A dashed ring means no data; a 0 in the centre means used up.",
+        ))
+        .font(font(11.0))
+        .color(p.secondary),
+    );
+    ui.add_space(4.0);
     let effect = playback.filter(|_| sample.is_some() && model.appearance.burn_effect);
     model.studio_preview_rect = Some(preview_hud(ui, model, &theme, effect, compact_strip));
     let playing = sample.is_some();
@@ -356,6 +365,7 @@ fn preview_hud(
         balance_debits: None,
     };
     let width = ui.available_width();
+    let row_h = 22.0;
     Frame::new()
         .fill(p.surface)
         .stroke(Stroke::new(px(ui), p.line))
@@ -363,13 +373,14 @@ fn preview_hud(
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.set_width((width - 22.0).max(1.0));
-            let size = vec2(ui.available_width(), 18.0 + rows.len() as f32 * 24.0);
+            let row_width = ui.available_width();
+            let size = vec2(row_width, 18.0 + rows.len() as f32 * row_h);
             super::paint_background(ui, Rect::from_min_size(ui.cursor().min, size), model);
             let header = ui
-                .allocate_exact_size(vec2(ui.available_width(), 18.0), Sense::hover())
+                .allocate_exact_size(vec2(row_width, 18.0), Sense::hover())
                 .0;
-            widget_view::draw_headers(ui, header, columns, p);
-            widget_view::draw_ledger(ui, &rows, &style, columns, None, None, &mut Vec::new());
+            widget_view::draw_headers(ui, header, columns, row_width, p);
+            widget_view::draw_ledger(ui, &rows, &style, columns, row_h, None, None, &mut Vec::new());
         })
         .response
         .rect

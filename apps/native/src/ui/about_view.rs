@@ -1,13 +1,15 @@
-use egui::{Context, Id, Modal, RichText};
+use egui::{vec2, Align2, Context, Id, Modal, RichText, Sense};
 
 use crate::updates::{Status, Updates, VERSION};
 
 use super::{
+    chrome::{at, brand, rule, text},
     tokens::{font, semibold, Palette},
     Action,
 };
 
 const ID: &str = "about-app";
+const WIDTH: f32 = 360.0;
 
 pub(super) fn is_open(ctx: &Context) -> bool {
     ctx.data(|data| data.get_temp::<bool>(Id::new(ID)))
@@ -23,22 +25,31 @@ pub(super) fn draw(ctx: &Context, updates: &Updates, p: Palette, actions: &mut V
         return;
     }
     let dialog = Modal::new(Id::new(ID)).show(ctx, |ui| {
-        ui.set_width(360.0);
+        ui.set_width(WIDTH);
         ui.spacing_mut().item_spacing.y = 6.0;
-        ui.label(
-            RichText::new(crate::i18n::tr("关于 QuotaMochi"))
-                .font(semibold(16.0))
-                .color(p.ink),
+
+        // What this is, and which build it is, on one line.
+        let (head, _) = ui.allocate_exact_size(vec2(WIDTH, 36.0), Sense::hover());
+        brand(ui, at(head, 0.0, 9.0, 18.0, 18.0), p);
+        text(
+            ui,
+            at(head, 28.0, 0.0, 180.0, 36.0),
+            Align2::LEFT_CENTER,
+            "QuotaMochi",
+            semibold(16.0),
+            p.ink,
         );
-        ui.label(
-            RichText::new(crate::i18n::format!(
-                "当前版本 v{VERSION}",
-                "Version v{VERSION}"
-            ))
-            .font(font(12.0))
-            .color(p.secondary),
+        text(
+            ui,
+            at(head, 0.0, 0.0, WIDTH, 36.0),
+            Align2::RIGHT_CENTER,
+            crate::i18n::format!("当前版本 v{VERSION}", "Version v{VERSION}"),
+            font(12.0),
+            p.secondary,
         );
-        ui.add_space(6.0);
+        rule(ui, head, p.line);
+        ui.add_space(4.0);
+
         ui.label(
             RichText::new(crate::i18n::tr(
                 "如果 QuotaMochi 对你有帮助，欢迎点个 Star，让更多人看到。谢谢！",
@@ -50,6 +61,8 @@ pub(super) fn draw(ctx: &Context, updates: &Updates, p: Palette, actions: &mut V
             actions.push(Action::OpenProject);
         }
         ui.add_space(8.0);
+
+        // Updates: the state first, then the two controls that change it.
         let checking = matches!(updates.status, Status::Checking);
         let mut closed = false;
         let mut check_on_startup = updates.settings.check_on_startup;
@@ -59,44 +72,48 @@ pub(super) fn draw(ctx: &Context, updates: &Updates, p: Palette, actions: &mut V
         {
             actions.push(Action::SetUpdateOnStartup(check_on_startup));
         }
-        ui.add_space(4.0);
-        match &updates.status {
-            Status::Idle => {}
-            Status::Checking => {
-                ui.label(crate::i18n::tr("正在检查版本…"));
-            }
-            Status::Checked(release) if release.update_available => {
-                ui.label(
-                    RichText::new(crate::i18n::format!(
-                        "发现新版本 {}",
-                        "Update available: {}",
-                        release.tag
-                    ))
-                    .strong()
-                    .color(p.accent),
-                );
-                if ui.button(crate::i18n::tr("打开发布页")).clicked() {
-                    actions.push(Action::OpenReleasePage);
-                }
-            }
-            Status::Checked(release) => {
-                ui.label(crate::i18n::format!(
+        let (status, tone) = match &updates.status {
+            Status::Idle => (String::new(), p.secondary),
+            Status::Checking => (
+                crate::i18n::tr("正在检查版本…").to_owned(),
+                p.secondary,
+            ),
+            Status::Checked(release) if release.update_available => (
+                crate::i18n::format!(
+                    "发现新版本 {}",
+                    "Update available: {}",
+                    release.tag
+                ),
+                p.accent,
+            ),
+            Status::Checked(release) => (
+                crate::i18n::format!(
                     "已经是最新版本（{}）",
                     "Up to date ({})",
                     release.tag
-                ));
-            }
-            Status::Error(message) => {
-                ui.label(RichText::new(crate::i18n::tr(message)).color(p.warning));
-            }
+                ),
+                p.secondary,
+            ),
+            Status::Error(message) => (crate::i18n::tr(message).to_owned(), p.warning),
+        };
+        if !status.is_empty() {
+            ui.label(RichText::new(status).font(font(12.5)).color(tone));
         }
-        ui.add_space(10.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             if ui
-                .add_enabled(!checking, egui::Button::new(crate::i18n::tr("检查更新")))
+                .add_enabled(
+                    !checking,
+                    egui::Button::new(crate::i18n::tr("检查更新")),
+                )
                 .clicked()
             {
                 actions.push(Action::CheckRelease);
+            }
+            if matches!(&updates.status, Status::Checked(release) if release.update_available)
+                && ui.button(crate::i18n::tr("打开发布页")).clicked()
+            {
+                actions.push(Action::OpenReleasePage);
             }
             if ui.button(crate::i18n::tr("关闭")).clicked() {
                 closed = true;

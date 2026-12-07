@@ -143,6 +143,14 @@ pub fn tab(
     selected: bool,
 ) -> Response {
     let response = hit(ui, rect, id, label);
+    // The active tab owns a pill as well as the underline, so the current page
+    // is obvious at a glance and not only from the accent line under it.
+    let pill = rect.shrink2(vec2(0.0, (rect.height() - 28.0) * 0.5));
+    if selected {
+        ui.painter().rect_filled(pill, 5.0, p.raised);
+    } else if response.hovered() {
+        ui.painter().rect_filled(pill, 5.0, p.hover);
+    }
     text(
         ui,
         rect,

@@ -146,7 +146,7 @@ impl WidgetColumns {
                     )
                 })
         });
-        let week = present(1) || (!five_hours && !month && !monetary_balance);
+        let week = present(1) || (!five_hours && !has_month && !monetary_balance);
         Self {
             five_hours,
             week,
@@ -166,11 +166,12 @@ impl WidgetColumns {
 
     fn width_adjustment(self) -> i32 {
         let adjustment = (self.iter().count() as i32 - 2) * COLUMN_WIDTH;
-        if self.monetary_balance {
-            adjustment.max(WIDGET_BALANCE_MIN_WIDTH as i32 - WIDGET_TWO_COLUMNS as i32)
+        let minimum_width = if self.monetary_balance {
+            WIDGET_BALANCE_MIN_WIDTH
         } else {
-            adjustment
-        }
+            WIDGET_MIN.0
+        };
+        adjustment.max(minimum_width as i32 - WIDGET_TWO_COLUMNS as i32)
     }
 
     pub fn min_width(self) -> u32 {
@@ -405,6 +406,20 @@ mod tests {
         assert_eq!(balances.iter().count(), 0);
         assert_eq!(balances.sized(&settings).width, WIDGET_BALANCE_MIN_WIDTH);
         assert_eq!(balances.saved_width(WIDGET_BALANCE_MIN_WIDTH), settings.width);
+        let mut monthly_accounts = accounts.clone();
+        for account in &mut monthly_accounts {
+            account.meters.retain(|meter| meter.id == "1m");
+        }
+        let collapsed_month = columns(&monthly_accounts, false);
+        assert!(collapsed_month.has_month);
+        assert_eq!(collapsed_month.iter().count(), 0);
+        assert_eq!(collapsed_month.min_width(), WIDGET_MIN.0);
+        assert_eq!(collapsed_month.sized(&settings).width, WIDGET_MIN.0);
+        assert_eq!(collapsed_month.saved_width(WIDGET_MIN.0), settings.width);
+        assert_eq!(
+            columns(&monthly_accounts, true).iter().collect::<Vec<_>>(),
+            [(2, WindowKey::Month)]
+        );
         for account in &mut accounts {
             account.meters.retain(|meter| meter.id == "1w");
         }
