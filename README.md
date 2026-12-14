@@ -8,32 +8,32 @@
 </p>
 <p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#integrations">Integrations</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">Chinese</a></p>
 
-![QuotaMochi's floating widget playing the burn effect in demo mode](assets/demo/widget-burn-en.gif)
+<p align="center"><img src="assets/demo/afterglow-en.gif" alt="Afterglow preview. CX drops from 72% to 54% while its reset time stays visible."></p>
 
-*The widget demo uses sample quota readings.*
+**One glance for the next reset. One click for the trend.** Keep the accounts you use beside your editor. Open Overview to compare their usage, then return to the compact widget. All screenshots use sample data.
 
 ## Download
 
-| Platform | v1.2.0 | Included |
+| Platform | v1.3.0 | Included |
 | --- | --- | --- |
-| Windows x86-64 | [Installer](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-windows-x86_64-setup.exe) | Desktop dashboard, floating window, system tray, terminal dashboard, and [aqd](#custom-sources-and-automation) |
-| Linux x86-64 | [Archive](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-linux-x86_64.tar.gz) | Terminal dashboard and aqd, tested on Ubuntu 22.04 with glibc 2.35 |
+| Windows x86-64 | [Installer](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-windows-x86_64-setup.exe) | Desktop dashboard, floating window, system tray, terminal dashboard, and [aqd](#custom-sources-and-automation) |
+| Linux x86-64 | [Archive](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-linux-x86_64.tar.gz) | Terminal dashboard and aqd, tested on Ubuntu 22.04 with glibc 2.35 |
 
-[Release notes](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.2.0) · [SHA-256 checksums](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/SHA256SUMS.txt)
+[Release notes](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.3.0) · [SHA-256 checksums](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/SHA256SUMS.txt)
 
 ### Windows quick start
 
-1. Install QuotaMochi and open it from Start. Upgrading uses your existing installation directory and local profile. To switch languages, open **Appearance & settings → Settings → Language**.
-2. Open **Accounts**. Choose **Connect local tools** to detect supported local sign-ins, **Add account** to add a source, or **Try demo** to try the widget with sample data.
-3. Choose **Open widget**. Drag a row to reorder it. Click **…** to jump to **Appearance & settings** in the main window. Choose **Back to widget** to pick up where you left off.
+1. Install QuotaMochi and open **Accounts → Open demo** to explore without a key. For your own data, choose **Connect from this computer** or **Add account**.
+2. In **Theme**, try **Narrow**, **Expanded**, **Expanded + monthly**, or **Ball**. Choose **Afterglow** to see the portion just spent, then select **Apply and open widget**.
+3. With auto-dodge enabled, hold **Left Ctrl + Left Alt** over the widget to interact. Drag it to any screen edge to tuck it away. Click the handle to bring it back.
 
-The installer offers Simplified Chinese, Traditional Chinese, and English. The desktop includes a language selector and a customizable effects preview. [Windows user guide](docs/native-user-guide.en.md)
+The installer supports English, Simplified Chinese, and Traditional Chinese. Change the app language under **Settings**. Upgrades reuse the existing installation directory and profile. [Windows guide](docs/native-user-guide.en.md)
 
 ### Linux quick start
 
 ```sh
-tar -xzf QuotaMochi-1.2.0-linux-x86_64.tar.gz
-cd QuotaMochi-1.2.0-linux-x86_64
+tar -xzf QuotaMochi-1.3.0-linux-x86_64.tar.gz
+cd QuotaMochi-1.3.0-linux-x86_64
 ./ai-quota-tui --demo --once
 ./aqd source discover --json
 ```
@@ -44,19 +44,16 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 
 - **A ledger that fits beside your work.** Choose which accounts and model groups stay visible. Resize and pin the widget, fold the monthly column, or tuck the widget into any screen edge. Auto-dodge lets the pointer reach the window underneath. Hold Left Ctrl + Left Alt over the widget when you want to use its controls.
 - **A consistent view across accounts.** Compare 5h, 1w, and 1m side by side with compact reset countdowns. Missing windows stay empty. API balances and optional credits have separate rows and preserve their original units. Dashboard, widget, and terminal share the saved row order.
-- **See consumption as it happens.** Hatching marks recent use, and higher consumption rates progress from embers to flame and a directional jet. Drag the speed control to preview the effect. The dashboard compares measured trends across accounts and shows reset times and estimates in each row’s details. [Effect presets](docs/native-user-guide.en.md#shared-effect-presets)
-- **A tray app built to stay open.** The Windows desktop uses native Rust, egui, and a CPU renderer. The v1.2.0 Release profile measured about **2 MiB** of private memory in the tray, **5 MiB** for the widget, and **9 MiB** for the dashboard. The idle single-core CPU samples rounded to **0.000%** in all six tested states. [Profiling script](scripts/verify-native.ps1)
+- **Compare usage over time.** Select a row to inspect its history and reset time. Dashed forecasts are estimates. The monthly column has separate controls in Overview and the widget.
+- **Choose how spending looks.** Afterglow shows the size of the drop. Meteor, Embers, and Pixels add motion at the edge of the bar. Preview a simulated drop without changing account history.
+- **Keep only the widget running.** Rust and egui draw the widget. In a [Windows release build test](scripts/verify-native.ps1), peak private memory was **2.18 MiB** in the tray and **4.83 MiB** for the initial widget. The WebView2 dashboard runs separately and uses more memory while open. Returning to the widget closes its host.
+
+![Overview comparing five-hour quota trends and reset times](assets/demo/overview-en.png)
 
 <details>
-<summary>See the dashboard and appearance settings</summary>
+<summary>Preview layouts and effects in Theme</summary>
 
-**Dashboard**
-
-![English Windows dashboard with sample quotas and a prominent Open floating widget button](assets/demo/dashboard-en.png)
-
-**Appearance & settings**
-
-![English appearance settings with live quota and effect previews](assets/demo/widget-settings-en.png)
+![Dark theme with a live widget preview and four consumption styles](assets/demo/studio-en.png)
 
 </details>
 

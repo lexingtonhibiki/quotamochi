@@ -8,28 +8,34 @@
 </p>
 <p align="center"><a href="#下载">下载</a> · <a href="#支持的数据源">支持的数据源</a> · <a href="#工具集成">工具集成</a> · <a href="#自定义来源与自动化">自动化</a> · <a href="README.md">English</a></p>
 
-![QuotaMochi 悬浮窗演示不同消耗速率下的额度残影和粒子](assets/demo/widget-burn-zh.gif)
+<p align="center"><img src="assets/demo/afterglow-zh.gif" alt="扣血残影预览。CX 从 72% 降到 54%，重置倒计时仍然可见。"></p>
 
-*画面使用演示数据。接入账号后，特效会随两次有效采样之间的消耗速率变化。拖动悬浮窗到屏幕边缘还可收成把手。* [观看贴边演示](assets/demo/edge-dock.gif)
+**写代码时看余量，做计划时看趋势。** 把常用账号留在编辑器旁边，想知道哪一组消耗得快，就打开总览对比。图中均为演示数据。
 
 ## 下载
 
-| 系统 | v1.2.0 | 包含功能 |
+| 系统 | v1.3.0 | 包含功能 |
 | --- | --- | --- |
-| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
-| Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/QuotaMochi-1.2.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
+| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
+| Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
 
-[发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.2.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.2.0/SHA256SUMS.txt)
+[发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.3.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/SHA256SUMS.txt)
 
 ### 快速上手
 
-**Windows**　安装后从开始菜单打开 QuotaMochi。进入「账号与连接」，点「接入本机」查找可复用的登录，或按平台提示添加账号。第一次使用可先点「查看演示」，在「外观与设置」预演动效。主窗口顶部的「打开悬浮窗」可以随时打开账本。升级会沿用已有安装目录和本地配置。[Windows 使用手册](docs/native-user-guide.md)
+**Windows**
+
+1. 打开「账号 → 打开演示」，无需密钥即可试用。接入自己的账号时，选择「接入本机」或「添加账号」。
+2. 在「主题」里试选窄窗、展开、展开加月度或悬浮球。选「扣血残影」查看刚扣掉的部分，再点「应用并打开悬浮窗」。
+3. 开启自动闪避时，把鼠标移到悬浮窗上并按住 **左 Ctrl + 左 Alt** 即可操作。拖到屏幕任一边缘可收起，点击把手重新展开。[贴边演示](assets/demo/edge-dock.gif)
+
+安装器支持简体中文、繁体中文和英文。应用语言可在「设置」里切换。升级沿用现有安装目录与本地配置。[Windows 使用手册](docs/native-user-guide.md)
 
 **Linux**　解压后先看演示，也可以检查能复用的连接。
 
 ```sh
-tar -xzf QuotaMochi-1.2.0-linux-x86_64.tar.gz
-cd QuotaMochi-1.2.0-linux-x86_64
+tar -xzf QuotaMochi-1.3.0-linux-x86_64.tar.gz
+cd QuotaMochi-1.3.0-linux-x86_64
 ./ai-quota-tui --demo --once
 ./aqd source discover --json
 ```
@@ -40,19 +46,16 @@ cd QuotaMochi-1.2.0-linux-x86_64
 
 - **悬浮窗可以缩到四边。** 常驻时只勾选关心的账号和模型组，支持缩放、透明度、置顶和点击穿透。平时可折叠月额度列，想看时再展开。
 - **不同来源共用一张额度账本。** 5h、1w、1m 对齐显示，附简短重置倒计时。缺少某个窗口时留空。API 余额和备用积分各占一行，保留原单位。拖动调整的顺序会在悬浮窗、总览和终端看板中共享。
-- **看清用量和消耗变化。** 近期消耗用斜纹标出，消耗越快，效果从余烬升级为火苗与定向喷流。总览可对比多个账号的实测走势，行内详情显示重置时间与估算。悬浮窗点「…」直达主窗口的「外观与设置」，再点「回到悬浮窗」切回。「外观」可预演动效，主题默认每三天轮换一次。「设置」提供显示项、透明度、操作方式和语言选择。
-- **适合长期驻留。** Windows 客户端用 Rust、egui 和 CPU 渲染。v1.2.0 Release 实测私有内存约为托盘 **2 MiB**、悬浮窗 **5 MiB**、总览 **9 MiB**，六种空闲状态的单核 CPU 采样均显示 **0.000%**。[性能测试脚本](scripts/verify-native.ps1)
+- **从总览追到单个账号。** 点击账本中的一行查看采样历史和重置时间。虚线表示估算。总览与悬浮窗可以分别展开月额度列。
+- **自选消耗反馈。** 扣血残影标出刚扣掉的额度，流星、余烬和像素在进度条末端增加动效。试播只改变预览，不写入用量历史。
+- **常驻只保留轻量组件。** Rust 和 egui 绘制原生悬浮窗。一次 [Windows Release 采样](scripts/verify-native.ps1)中，冷启动托盘和首次打开悬浮窗的私有内存峰值分别为 **2.18 MiB** 和 **4.83 MiB**。打开主窗口时，独立的 WebView2 宿主会额外占用内存，返回悬浮窗时退出。
+
+![额度总览对比各账号的五小时额度走势与重置时间](assets/demo/overview-zh.png)
 
 <details>
-<summary>展开查看桌面总览和外观设置</summary>
+<summary>展开查看主题、布局与消耗动效</summary>
 
-**额度总览**
-
-![Windows 额度总览。展示时间窗、余额和打开悬浮窗的入口](assets/demo/dashboard.png)
-
-**外观与设置**
-
-![预设主题、额度悬浮窗与特效门槛的实时预览](assets/demo/theme-studio.png)
+![深色主题下的悬浮窗预览及四种消耗样式](assets/demo/studio-zh.png)
 
 </details>
 
@@ -62,7 +65,7 @@ cd QuotaMochi-1.2.0-linux-x86_64
 | --- | --- | --- |
 | OpenCode Go | 5 小时、周与月额度，多账号独立展示 | 复用 OpenCode 凭据或使用 API 密钥 |
 | Codex | 账号返回的限额窗口和备用 Credits | 复用 Codex CLI 登录或使用单独的 `CODEX_HOME` |
-| OpenDesign | Coding Plan 的时间窗积分，以百分比展示 | 复用 Vela 登录或使用有用量权限的 Control Key |
+| OpenDesign | Coding Plan 的时间窗积分，以百分比展示 | 浏览器授权或使用有用量权限的 Control Key |
 | Antigravity | Gemini 和 Others 模型组，可分别显示和排序 | 已登录的 Antigravity CLI |
 | DeepSeek API | 按币种显示 API 余额 | DeepSeek API 密钥 |
 | Command Code | 订阅额度窗口和上游提供的积分余额 | Command Code Studio 密钥 |

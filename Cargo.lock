@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-native"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "ai-quota-tui"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "aqd"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "quota-adapters",
@@ -2314,7 +2314,7 @@ dependencies = [
 
 [[package]]
 name = "quota-adapters"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "httpdate",
@@ -2331,7 +2331,7 @@ dependencies = [
 
 [[package]]
 name = "quota-core"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "serde",
@@ -2340,7 +2340,7 @@ dependencies = [
 
 [[package]]
 name = "quota-storage"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "chrono",
  "quota-core",
@@ -2352,7 +2352,7 @@ dependencies = [
 
 [[package]]
 name = "quota-win"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "png",
  "serde",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "quotamochi-web-host"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "quota-core",
  "quota-win",
