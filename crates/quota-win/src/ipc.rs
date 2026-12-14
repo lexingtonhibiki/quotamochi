@@ -49,6 +49,8 @@ impl View {
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Command {
     Tray,
+    WebDashboard,
+    WebPage(View),
     Show(View),
     CloseWindow,
     Refresh,
@@ -89,6 +91,7 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
             Some("--widget") => Command::Show(View::Widget),
             Some("--widget-settings") => Command::Show(View::WidgetSettings),
             Some("--dashboard") => Command::Show(View::Dashboard),
+            Some("--web-dashboard") => Command::WebDashboard,
             Some("--theme") => Command::Show(View::Theme),
             Some("--accounts") => Command::Show(View::Accounts),
             Some("--close") => Command::CloseWindow,
@@ -140,7 +143,7 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
         });
     }
     if commands.is_empty() {
-        commands.push(Command::Show(View::Dashboard));
+        commands.push(Command::WebDashboard);
     }
     Ok(commands)
 }
@@ -364,6 +367,14 @@ mod tests {
         let parse = |args: &[&str]| parse_args(args.iter().map(OsString::from));
         assert!(matches!(
             &parse(&[]).unwrap()[..],
+            [Command::WebDashboard]
+        ));
+        assert!(matches!(
+            &parse(&["--web-dashboard"]).unwrap()[..],
+            [Command::WebDashboard]
+        ));
+        assert!(matches!(
+            &parse(&["--dashboard"]).unwrap()[..],
             [Command::Show(View::Dashboard)]
         ));
         assert!(

@@ -8,6 +8,7 @@ pub mod ipc;
 pub mod overlay;
 pub mod snap;
 pub mod tray;
+pub mod web;
 pub mod window;
 
 fn wide(value: impl AsRef<OsStr>) -> Vec<u16> {

@@ -5,6 +5,7 @@ members = [
     "crates/quota-adapters",
     "crates/quota-win",
     "apps/native",
+    "apps/web-host",
     "apps/tui",
     "apps/cli",
 ]

@@ -1,0 +1,344 @@
+/* QuotaMochi · 基础层：排版、顶栏、页面骨架、焦点与全局反馈 */
+
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+/* 作者样式里的 display 会盖掉 UA 的 [hidden]，这里统一兜住。 */
+[hidden] { display: none !important; }
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font-text);
+  font-size: var(--t-body);
+  line-height: 20px;
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+h1, h2, h3, h4, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+button, input, select, textarea { font: inherit; color: inherit; }
+button { cursor: pointer; background: none; border: 0; padding: 0; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+
+.num,
+time,
+.meter-time,
+.meter-text,
+.value {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+
+.sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+/* 焦点：只在键盘焦点时出现，2px accent 环，外偏移 2px */
+:focus { outline: none; }
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--r-control);
+}
+
+/* ---------- 应用骨架 ---------- */
+#app {
+  display: grid;
+  /* 顶栏高度由内容决定：放得下时仍是 48px，放不下换行时自己长高，绝不压住页面。 */
+  grid-template-rows: auto minmax(0, 1fr);
+  height: 100vh;
+  background: var(--bg);
+}
+
+/* 顶栏：一行放不下时整块换行，导航与状态区各有空间，绝不互相覆盖。 */
+.topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-start;
+  column-gap: var(--s-2);
+  row-gap: 4px;
+  min-height: var(--topbar-h);
+  padding: 0 var(--s-4);
+  background: var(--bg);
+  border-bottom: 1px solid var(--hairline);
+  min-width: 0;
+}
+
+.brand-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  flex: none;
+}
+
+.brand-name {
+  font-weight: 600;
+  letter-spacing: .01em;
+  flex: none;
+}
+
+/* 标签本身不缩：缩了就会把文字溢出到右边的状态区上。放不下时由顶栏整块换行。 */
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin-left: var(--s-2);
+  min-width: 0;
+}
+
+.tab {
+  position: relative;
+  flex: none;
+  height: 28px;
+  padding: 0 var(--s-3);
+  border-radius: var(--r-control);
+  color: var(--ink-2);
+  font-weight: 600;
+  white-space: nowrap;
+  transition: background var(--d-fast) var(--ease-press),
+    color var(--d-fast) var(--ease-press);
+}
+.tab:hover { background: var(--hover); color: var(--ink); }
+.tab[aria-selected="true"] { color: var(--ink); background: var(--sunken); }
+.tab .badge-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.topbar-spacer { flex: 1 1 auto; min-width: 0; }
+
+.topbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--s-2);
+  min-width: 0;
+  margin-left: auto;
+}
+
+/* 图标只在窄宽度出现，宽屏保持文字；名称始终在 aria-label 与 title 里。 */
+.btn-mark,
+.mode-mark { display: none; width: 14px; height: 14px; flex: none; }
+.chip-short { display: none; }
+.sample-short { display: none; }
+
+/* 采样状态胶囊：实心=新鲜，空心=陈旧，预警色=连续失败 */
+.sample-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  background: var(--sunken);
+  color: var(--ink-2);
+  font-size: var(--t-meta);
+  white-space: nowrap;
+}
+.sample-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ink-2);
+  border: 1.5px solid var(--ink-2);
+  flex: none;
+}
+.sample-pill[data-fresh="true"] .sample-dot { background: var(--ink-2); }
+.sample-pill[data-fresh="false"] .sample-dot { background: transparent; }
+.sample-pill[data-failing="true"] .sample-dot {
+  background: var(--low);
+  border-color: var(--low);
+}
+.sample-pill[data-pulse="true"] .sample-dot { animation: sample-pulse 220ms var(--ease-base); }
+@keyframes sample-pulse {
+  0% { transform: scale(1); }
+  50% { transform: scale(1.4); }
+  100% { transform: scale(1); }
+}
+
+.mode-switch {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--r-control);
+  background: var(--sunken);
+  border: 1px solid var(--hairline);
+}
+.mode-switch button {
+  height: 22px;
+  min-width: 28px;
+  padding: 0 8px;
+  border-radius: calc(var(--r-control) - 2px);
+  color: var(--ink-2);
+  font-size: var(--t-meta);
+  font-weight: 600;
+}
+.mode-switch button[aria-pressed="true"] {
+  background: var(--raised);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
+.mode-switch button:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ---------- 页面 ---------- */
+.pages {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+}
+.page {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: var(--s-5) var(--s-6) var(--s-8);
+  scrollbar-width: thin;
+  scrollbar-color: var(--ink-3) transparent;
+}
+.page[hidden] { display: none; }
+.page-enter { animation: page-in var(--d-slow) var(--ease-base); }
+@keyframes page-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+[data-motion="reduced"] .page-enter { animation: none; }
+
+.page-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--s-3);
+  margin-bottom: var(--s-4);
+  flex-wrap: wrap;
+}
+.page-title { font-size: var(--t-h1); line-height: 28px; font-weight: 600; }
+.page-sub { color: var(--ink-2); font-size: var(--t-meta); }
+
+/* ---------- 断开 / 空状态 ---------- */
+.quiet {
+  display: grid;
+  place-items: center;
+  gap: var(--s-3);
+  height: 100%;
+  color: var(--ink-2);
+  text-align: center;
+  padding: var(--s-8);
+}
+.quiet b { color: var(--ink); font-size: var(--t-h2); }
+
+/* ---------- 吐司：最多同时 1 条 ---------- */
+.toast {
+  position: fixed;
+  right: var(--s-5);
+  bottom: var(--s-5);
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  max-width: min(420px, calc(100vw - 40px));
+  padding: 10px 14px;
+  border-radius: var(--r-card);
+  background: var(--raised);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-2);
+  z-index: 60;
+  animation: toast-in var(--d-base) var(--ease-base);
+}
+.toast[data-kind="error"] { border-color: var(--critical); }
+.toast.is-leaving { animation: toast-out 150ms var(--ease-press) forwards; }
+@keyframes toast-in {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes toast-out {
+  to { opacity: 0; transform: translateY(8px); }
+}
+
+/* ---------- 保存回执 ---------- */
+.receipt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ok);
+  font-size: var(--t-meta);
+  animation: receipt-fade 1.2s var(--ease-base) forwards;
+}
+@keyframes receipt-fade {
+  0%, 70% { opacity: 1; }
+  100% { opacity: 0; }
+}
+
+/* ---------- 弹层 ---------- */
+dialog.panel {
+  border: 1px solid var(--hairline-strong);
+  border-radius: var(--r-panel);
+  background: var(--raised);
+  color: var(--ink);
+  padding: var(--s-5);
+  max-width: min(460px, calc(100vw - 32px));
+  box-shadow: var(--shadow-2);
+}
+dialog.panel::backdrop { background: rgba(8, 10, 13, .38); }
+dialog.panel h2 { font-size: var(--t-h2); line-height: 22px; margin-bottom: var(--s-2); }
+dialog.panel p { color: var(--ink-2); margin-bottom: var(--s-3); }
+.dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: var(--s-2);
+  margin-top: var(--s-4);
+}
+
+/* ---------- 脚本错误 ---------- */
+.errbox {
+  position: fixed;
+  left: var(--s-5);
+  bottom: var(--s-5);
+  max-width: min(420px, calc(100vw - 40px));
+  padding: 10px 14px;
+  border-radius: var(--r-card);
+  background: var(--raised);
+  border: 1px solid var(--critical);
+  color: var(--critical);
+  font-size: var(--t-meta);
+  z-index: 80;
+}
+
+/* ---------- 提示卡（悬停 400ms） ---------- */
+.tip {
+  position: fixed;
+  z-index: 70;
+  max-width: 260px;
+  padding: 6px 8px;
+  border-radius: var(--r-control);
+  background: var(--raised);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-2);
+  font-size: var(--t-meta);
+  color: var(--ink-2);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--d-fast) var(--ease-press);
+}
+.tip.is-open { opacity: 1; }

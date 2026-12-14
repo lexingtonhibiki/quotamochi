@@ -159,7 +159,7 @@ pub fn paint_balance_debit(
                         Stroke::new(0.9_f32, coin.gamma_multiply(0.8)),
                     );
                 }
-                ParticleStyle::Sparks => {
+                ParticleStyle::Trail | ParticleStyle::Sparks => {
                     let tilt = vec2(sign * 2.6, -2.2);
                     painter
                         .line_segment([center - tilt, center + tilt], Stroke::new(1.1_f32, coin));

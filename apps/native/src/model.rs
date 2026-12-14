@@ -87,24 +87,7 @@ impl ThemeDraft {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CredentialKind {
-    WindowsCredential,
-    Environment,
-    ProfilePath,
-    LocalCodex,
-    LocalOpenCodeGo,
-    LocalOpenDesign,
-    None,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HarnessKind {
-    None,
-    Cli,
-    Http,
-    File,
-}
+pub use quota_core::dashboard::{CredentialKind, HarnessKind};
 
 #[derive(Clone)]
 pub struct AccountForm {

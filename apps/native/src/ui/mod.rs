@@ -16,7 +16,10 @@ mod dashboard_insights;
 mod dashboard_view;
 mod display_drag;
 mod display_picker;
+mod format;
 mod ledger;
+mod meter;
+mod rate;
 mod ring;
 mod theme_view;
 mod tokens;
@@ -54,6 +57,7 @@ pub enum Action {
         never_again: bool,
     },
     SetEdgeAutoHide(bool),
+    SetWidgetBall(bool),
     Drag,
     RefreshAll,
     RefreshAccount(String),
@@ -346,6 +350,26 @@ fn titlebar(ui: &mut Ui, model: &Model, view: View, p: Palette, actions: &mut Ve
         )
         .clicked()
         {
+            actions.push(Action::Show(View::Widget));
+        }
+    }
+
+    if right - tab_x >= 34.0 {
+        right -= 34.0;
+        if icon_button(
+            ui,
+            at(r, right, 7.0, 30.0, 30.0),
+            "title-ball",
+            crate::i18n::text("收成悬浮球", "Switch to floating ball"),
+            Icon::Ball,
+            p,
+            false,
+        )
+        .clicked()
+        {
+            // Set the shape first, then show it: the show is queued behind the
+            // appearance change, so the widget opens as the ball.
+            actions.push(Action::SetWidgetBall(true));
             actions.push(Action::Show(View::Widget));
         }
     }

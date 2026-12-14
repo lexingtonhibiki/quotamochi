@@ -207,6 +207,7 @@ pub enum Icon {
     More,
     Theme,
     ReturnWidget,
+    Ball,
 }
 
 pub fn icon_button(
@@ -330,6 +331,10 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
                 StrokeKind::Inside,
             );
             path(&[(-5.0, -2.5), (-2.2, 0.0), (-5.0, 2.5)]);
+        }
+        Icon::Ball => {
+            painter.circle_stroke(center, 5.4, stroke);
+            painter.circle_filled(center, 2.0, fg);
         }
     }
 }

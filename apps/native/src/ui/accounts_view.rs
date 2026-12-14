@@ -11,10 +11,8 @@ use quota_core::{
 };
 
 use super::{
-    burn,
     chrome::{at, hit, label_button, px, rule, text},
     ledger::{self, observed_label, short_time, status_label, RowStyle},
-    ring,
     tokens::{font, number, semibold, Palette},
     widgets::{draw_notice, muted_text, problem_hint, section_title},
     AccountFile, Action,
@@ -706,37 +704,20 @@ fn meter_readings(ui: &mut Ui, account: &QuotaSnapshot, model: &Model, p: Palett
     let width = ui.available_width();
     for meter in &account.meters {
         let (row, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
-        let side = 26.0;
-        let ring_rect = Rect::from_min_size(
-            pos2(row.left(), row.center().y - side * 0.5),
-            vec2(side, side),
-        );
-        let (kind, arc, center, center_color) = style.ring_reading(account, meter);
-        let base = match burn::window_for(&meter.id) {
-            Some(window) => ring::window_tint(window, p).gamma_multiply(0.55),
-            None => p.tertiary,
-        };
-        ring::paint(
+        // The window's own line: its name, the reading, when it comes back, and
+        // a thin bar carrying the share that is left. A ring would spend the
+        // row's height on a shape and leave the number small.
+        let bar = super::meter::aligned(
             ui,
-            ring_rect,
-            &ring::Ring {
-                kind,
-                ratio: percentage(&meter.limit),
-                arc,
-                base,
-                center: &center,
-                center_font: ring::center_font(side, center.is_ascii()),
-                center_color,
-            },
+            Rect::from_min_max(
+                pos2(row.left(), row.bottom() - 4.0),
+                pos2(row.right(), row.bottom() - 1.0),
+            ),
         );
-        let text_left = ring_rect.right() + 10.0;
-        let head = Rect::from_min_max(
-            pos2(text_left, row.top()),
-            pos2(row.right(), row.center().y),
-        );
+        let head = Rect::from_min_max(pos2(row.left(), row.top()), pos2(row.right(), row.center().y));
         let foot = Rect::from_min_max(
-            pos2(text_left, row.center().y),
-            pos2(row.right(), row.bottom()),
+            pos2(row.left(), row.center().y),
+            pos2(row.right(), row.bottom() - 6.0),
         );
         text(
             ui,
@@ -746,6 +727,22 @@ fn meter_readings(ui: &mut Ui, account: &QuotaSnapshot, model: &Model, p: Palett
             semibold(12.5),
             p.ink,
         );
+        let cached = account.status != Status::Healthy;
+        let remaining = percentage(&meter.limit);
+        super::meter::paint_track(ui, bar, p, false);
+        if let Some(left) = remaining {
+            let fill = if cached {
+                p.tertiary
+            } else {
+                style.quota_color(left)
+            };
+            super::meter::paint_fill(ui, bar, left, fill, false);
+            if !cached {
+                super::meter::paint_edge(ui, bar, left, fill, 2.0);
+            }
+        } else {
+            super::meter::paint_absent(ui, bar, p.tertiary);
+        }
         let reset = match meter.reset {
             quota_core::Reset::At { at } if at > style.now => crate::i18n::format!(
                 "{} 后恢复",

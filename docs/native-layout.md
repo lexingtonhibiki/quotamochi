@@ -44,6 +44,7 @@
 | `widget.accounts` | 填写账号页所列的账号 ID。`null` 显示所有启用账号，`[]` 隐藏所有账号。 |
 | `widget.showReset`、`widget.showBalances` | 分别显示倒计时和余额，缺省均为 `true`。 |
 | `widget.showMonthly`、`widget.scale` | 悬浮窗独立月列开关和缩放。默认隐藏月列，缩放支持 90、100 和 115。 |
+| `widget.compactBall` | 是否收成悬浮球。缺省 `false`。展开时恢复保存的悬浮窗尺寸。 |
 | `background` | `null` 使用主题底色。`{"png":"paper.png","opacity":18}` 使用与 JSON 同目录的 PNG，浓度 0–35%。 |
 
 导入接受至多 32 KiB 的 JSON。背景 PNG 至多 8 MiB，边长至多 2048 像素，总面积至多 200 万像素。应用用居中覆盖方式绘制背景，并保留文件引用。布局和图片可作为一组分享。外部编辑后可再次导入，应用会重新读取布局和图片。无效布局会保留当前设置。颜色、密度与数值显示偏好使用独立的 Theme v1 文件。

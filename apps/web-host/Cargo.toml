@@ -1,0 +1,14 @@
+[package]
+name = "quotamochi-web-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+quota-core = { path = "../../crates/quota-core" }
+quota-win = { path = "../../crates/quota-win" }
+serde_json.workspace = true
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+wry = { version = "=0.58.2", default-features = false }

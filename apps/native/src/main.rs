@@ -31,6 +31,8 @@ mod updates;
 #[cfg(windows)]
 mod usage_history;
 #[cfg(windows)]
+mod web_dashboard;
+#[cfg(windows)]
 mod widget_input;
 
 #[cfg(windows)]

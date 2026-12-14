@@ -38,6 +38,8 @@ pub struct Renderer {
     cursor_passthrough: Cell<bool>,
     applied_widget_effects: Cell<Option<(bool, u8)>>,
     is_widget: bool,
+    compact_ball: bool,
+    ball_region_size: Option<(i32, i32)>,
     widget_min_size: (u32, u32),
     widget_keep_right: bool,
 }
@@ -48,22 +50,6 @@ const THEME_WIPE_DURATION: Duration = Duration::from_millis(200);
 const THEME_PREVIEW_DURATION: Duration = Duration::from_millis(180);
 const MAIN_ENTRANCE_DURATION: Duration = Duration::from_millis(160);
 const TEXT_SHIMMER: &str = "theme-wipe-numerals";
-
-fn application_icon() -> Option<Icon> {
-    let png = include_bytes!("../../../assets/icon.png");
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(png.as_slice()));
-    decoder.set_transformations(
-        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
-    );
-    let mut reader = decoder.read_info().ok()?;
-    let mut pixels = vec![0; reader.output_buffer_size()?];
-    let frame = reader.next_frame(&mut pixels).ok()?;
-    if frame.color_type != png::ColorType::Rgba {
-        return None;
-    }
-    pixels.truncate(frame.buffer_size());
-    Icon::from_rgba(pixels, frame.width, frame.height).ok()
-}
 
 struct ThemeWipe {
     started: Instant,
@@ -179,7 +165,8 @@ impl Renderer {
         widget_options: &WidgetOptions,
         initial_passthrough: bool,
     ) -> Result<Self, String> {
-        let icon = application_icon();
+        let icon = win32::application_icon_rgba()
+            .and_then(|(rgba, width, height)| Icon::from_rgba(rgba, width, height).ok());
         let attrs = Window::default_attributes()
             .with_visible(false)
             .with_decorations(false)
@@ -232,6 +219,8 @@ impl Renderer {
             cursor_passthrough: Cell::new(false),
             applied_widget_effects: Cell::new(None),
             is_widget: false,
+            compact_ball: false,
+            ball_region_size: None,
             widget_min_size: WIDGET_MIN,
             widget_keep_right: false,
         })
@@ -298,7 +287,7 @@ impl Renderer {
     pub fn settle_widget_drag(&mut self, collapse: bool) {
         self.widget_keep_right = false;
         const THRESHOLD_DP: f32 = 12.0;
-        let dock = collapse
+        let dock = (collapse && !self.compact_ball)
             .then(|| snap::widget_dock(self.hwnd(), THRESHOLD_DP))
             .flatten();
         if let Some((dock, from)) = dock.zip(snap::widget_rect(self.hwnd())) {
@@ -345,27 +334,42 @@ impl Renderer {
     fn finish_expansion(&mut self) {
         self.dock_motion = None;
         self.dock = None;
-        self.window.set_resizable(true);
+        self.window.set_resizable(!self.compact_ball);
         self.invalidate_widget_effects();
         self.window.set_min_inner_size(Some(LogicalSize::new(
             self.widget_min_size.0,
             self.widget_min_size.1,
         )));
+        self.sync_window_region();
     }
 
     pub fn size_widget(&mut self, widget: &WidgetOptions, min_width: u32, resize: bool) {
         self.invalidate_widget_effects();
-        self.widget_min_size = (widget.scaled(min_width), widget.scaled(WIDGET_MIN.1));
+        let changed_ball = self.compact_ball != widget.compact_ball;
+        self.compact_ball = widget.compact_ball;
+        let dimensions = (widget.width, widget.height);
+        let maximum = if self.compact_ball {
+            self.widget_min_size = dimensions;
+            dimensions
+        } else {
+            self.widget_min_size = (widget.scaled(min_width), widget.scaled(WIDGET_MIN.1));
+            (widget.scaled(WIDGET_MAX.0), widget.scaled(WIDGET_MAX.1))
+        };
         self.egui.set_zoom_factor(f32::from(widget.scale) / 100.0);
+        if changed_ball && self.dock.is_some() {
+            self.expand_widget(widget, false);
+        }
         if self.dock.is_none() {
+            if changed_ball {
+                self.window.set_resizable(!self.compact_ball);
+                self.window.set_max_inner_size(None::<LogicalSize<u32>>);
+            }
             self.window.set_min_inner_size(Some(LogicalSize::new(
                 self.widget_min_size.0,
                 self.widget_min_size.1,
             )));
-            self.window.set_max_inner_size(Some(LogicalSize::new(
-                widget.scaled(WIDGET_MAX.0),
-                widget.scaled(WIDGET_MAX.1),
-            )));
+            self.window
+                .set_max_inner_size(Some(LogicalSize::new(maximum.0, maximum.1)));
             if resize
                 && !snap::resize_widget_in_work_area(
                     self.hwnd(),
@@ -378,6 +382,21 @@ impl Renderer {
                     .window
                     .request_inner_size(LogicalSize::new(widget.width, widget.height));
             }
+            self.sync_window_region();
+        }
+    }
+
+    pub fn sync_window_region(&mut self) {
+        let desired = if self.compact_ball && self.dock.is_none() {
+            let size = self.window.inner_size();
+            Some((size.width as i32, size.height as i32))
+        } else {
+            None
+        };
+        if desired != self.ball_region_size
+            && win32::set_elliptical_window_region(self.hwnd(), desired)
+        {
+            self.ball_region_size = desired;
         }
     }
 
@@ -458,6 +477,7 @@ impl Renderer {
             self.main_maximized = self.window.is_maximized();
         }
         self.is_widget = widget;
+        self.compact_ball = widget && widget_options.compact_ball;
         if change_shape {
             self.end_spark_spill();
             self.theme_wipe = None;
@@ -469,7 +489,10 @@ impl Renderer {
             }
             self.window.set_maximized(false);
         }
-        let (min, max) = if widget {
+        let (min, max) = if self.compact_ball {
+            let dimensions = (widget_options.width, widget_options.height);
+            (dimensions, Some(dimensions))
+        } else if widget {
             let scaled = |(w, h)| (widget_options.scaled(w), widget_options.scaled(h));
             (scaled(WIDGET_MIN), Some(scaled(WIDGET_MAX)))
         } else {
@@ -480,6 +503,8 @@ impl Renderer {
         } else {
             1.0
         });
+        self.window.set_resizable(!self.compact_ball);
+        self.window.set_max_inner_size(None::<LogicalSize<u32>>);
         self.window
             .set_min_inner_size(Some(LogicalSize::new(min.0, min.1)));
         self.window
@@ -493,6 +518,7 @@ impl Renderer {
         let hwnd = self.hwnd();
         self.set_pin(widget && pinned);
         win32::set_rounded_corners(hwnd);
+        self.sync_window_region();
         let click_through = widget && initial_passthrough;
         let opacity = if widget { widget_options.opacity } else { 100 };
         self.set_widget_effects(click_through, opacity);
@@ -1251,7 +1277,15 @@ mod tests {
         use quota_core::config::WidgetInputMode;
         model.widget_toolbar = true;
         model.prefs.widget_input_suspended = true;
-        let apply_mode = egui::pos2(262.0, 9.0);
+        let toolbar = ui::widget_drag_area(340.0);
+        let control = |index: u8| {
+            egui::pos2(toolbar.right() + 9.0 + f32::from(index) * 19.0, toolbar.center().y)
+        };
+        let apply_mode = control(1);
+        assert!(matches!(
+            click(&mut model, View::Widget, control(4)).as_slice(),
+            [ui::Action::SetWidgetBall(true)]
+        ));
         for mode in [
             WidgetInputMode::AutoDodge,
             WidgetInputMode::HoverReveal,

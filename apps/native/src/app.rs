@@ -17,7 +17,8 @@ use chrono::Utc;
 use quota_adapters::{antigravity, credentials, opendesign::DeviceAuthorization, scheduler::Scheduler};
 use quota_core::{
     config::{AccountConfig, CredentialRef, DataMode, Language, StudioColors, StudioPreset, ThemeRotation, WidgetInputMode, WindowPrefs},
-    display::{resolve_display_items, DisplayEdit, DisplayItemId},
+    display::{resolve_display_items, DisplayEdit, DisplayItemId, DisplayScope},
+    dashboard::{self as web, Action as WebAction},
     state_machine::FetchOutcome,
     Density, QuotaSnapshot, Reset, Status, Theme,
 };
@@ -48,7 +49,10 @@ use crate::{
     renderer::Renderer,
     ui::{self, burn::{self, Level, Playback, Preview}}, updates,
     widget_input::{Pointer, WidgetInput},
+    web_dashboard,
 };
+
+mod dashboard;
 
 type Reply = mpsc::SyncSender<Result<(), String>>;
 
@@ -68,6 +72,7 @@ impl Request {
 
 enum Event {
     Request(Request),
+    WebRequest(u64, Option<web::HostMessage>),
     SnapshotUpdated(u64, QuotaSnapshot),
     AccountProbed(u64, Box<AccountProbe>, Result<QuotaSnapshot, String>),
     OpenDesignApproval(u64, String, String),
@@ -290,6 +295,10 @@ struct App {
     model: Model,
     burn_samples: HashMap<String, [Option<BurnSample>; burn::METERS.len()]>,
     active: Option<ActiveWindow>,
+    web: Option<web_dashboard::Dashboard>,
+    web_generation: u64,
+    web_state_requests: u64,
+    web_account_editor: bool,
     last_view: View,
     recreate_count: u64,
     frame_count: u64,
@@ -448,6 +457,10 @@ pub fn run() -> Result<(), String> {
         model,
         burn_samples: HashMap::new(),
         active: None,
+        web: None,
+        web_generation: 0,
+        web_state_requests: 0,
+        web_account_editor: false,
         last_view: initial_last_view,
         recreate_count: 0,
         frame_count: 0,
@@ -603,12 +616,60 @@ impl App {
             .ok().map(UsageHistory::load);
     }
 
+    fn open_web(&mut self, view: View) -> Result<(), String> {
+        let page = dashboard::page_for_view(view);
+        if let Some(dashboard) = &mut self.web {
+            if dashboard.running() && dashboard.send(web::Reply::Focus { page }) {
+                return Ok(());
+            }
+        }
+        self.web = None;
+        self.end_web_account_editor();
+        self.web_generation = self.web_generation.wrapping_add(1);
+        let generation = self.web_generation;
+        let proxy = self.proxy.clone();
+        let startup = web::Startup {
+            api_version: web::API_VERSION,
+            page,
+            language: if i18n::english() { "en" } else { "zh-CN" }.into(),
+            width: self.model.prefs.dashboard_w,
+            height: self.model.prefs.dashboard_h,
+            profile: self.profile_dir.clone(),
+        };
+        self.web = Some(web_dashboard::Dashboard::start(startup, generation, move |request| {
+            proxy.send_event(Event::WebRequest(generation, request)).is_ok()
+        }).map_err(|error| error.to_string())?);
+        self.load_usage_history();
+        Ok(())
+    }
+
+    fn set_widget_ball(&mut self, enabled: bool) -> Result<(), String> {
+        if self.model.appearance.widget.compact_ball != enabled {
+            let mut appearance = self.model.appearance.clone();
+            appearance.widget.compact_ball = enabled;
+            self.apply_appearance(appearance, false)?;
+        }
+        Ok(())
+    }
+
+    fn show_widget_or_guide(&mut self, event_loop: &ActiveEventLoop) -> Result<View, String> {
+        if self.model.prefs.widget_guide_dismissed || self.widget_guide_seen {
+            self.show(event_loop, View::Widget)?;
+            return Ok(View::Widget);
+        }
+        let parent = self.active.as_ref().map(|window| window.view)
+            .filter(|view| view.is_main()).unwrap_or(View::Dashboard);
+        self.show(event_loop, parent)?;
+        self.model.widget_guide = Some(true);
+        Ok(parent)
+    }
+
     fn show(&mut self, event_loop: &ActiveEventLoop, view: View) -> Result<(), String> {
         let entering = self.active.as_ref().is_none_or(|current| current.view != view);
         if entering {
             if view == View::Dashboard {
                 self.load_usage_history();
-            } else {
+            } else if self.web.is_none() {
                 self.model.usage_history = None;
             }
             self.model.system_reduced_motion = quota_win::window::reduce_motion();
@@ -892,7 +953,9 @@ impl App {
         self.widget_input = WidgetInput::default();
         self.widget_drag = None;
         self.active = None;
-        self.model.usage_history = None;
+        if self.web.is_none() {
+            self.model.usage_history = None;
+        }
         self.repaint_at = None;
         self.model.studio_preview = None;
         self.model.studio_theme_preview = None;
@@ -1131,6 +1194,17 @@ impl App {
                 Some(ui::Action::Show(View::WidgetSettings)),
             ),
             (
+                if self.model.appearance.widget.compact_ball {
+                    i18n::text("还原悬浮窗", "Restore floating widget")
+                } else {
+                    i18n::text("收成悬浮球", "Switch to floating ball")
+                },
+                self.model.appearance.widget.compact_ball,
+                Some(ui::Action::SetWidgetBall(
+                    !self.model.appearance.widget.compact_ball,
+                )),
+            ),
+            (
                 crate::i18n::tr("隐藏到托盘"),
                 false,
                 Some(ui::Action::Close),
@@ -1152,6 +1226,9 @@ impl App {
             Some(View::WidgetSettings | View::Theme) => View::Widget,
             _ => return,
         };
+        if next == View::WidgetSettings && self.open_web(next).is_ok() {
+            return;
+        }
         if let Err(text) = self.show(event_loop, next) {
             self.model.layout_notice = Some(Notice { kind: NoticeKind::Error, text });
             self.redraw();
@@ -1206,16 +1283,19 @@ impl App {
             let local_request = request.reply.is_none();
             let result = match command {
                 Command::Tray => Ok(()),
-                Command::Show(View::Widget) if local_request
-                    && !self.model.prefs.widget_guide_dismissed
-                    && !self.widget_guide_seen => {
-                    let parent = self.active.as_ref().map(|window| window.view)
-                        .filter(|view| view.is_main()).unwrap_or(View::Dashboard);
-                    self.show(event_loop, parent).map(|()| {
-                        self.model.widget_guide = Some(true);
-                        self.pending_frame = Some(Command::Show(parent));
+                Command::WebDashboard | Command::WebPage(_) => {
+                    let view = match command {
+                        Command::WebPage(view) => view,
+                        _ => View::Dashboard,
+                    };
+                    self.open_web(view).or_else(|_| {
+                        self.show(event_loop, view).map(|()| {
+                            self.pending_frame = Some(Command::Show(view));
+                        })
                     })
                 }
+                Command::Show(View::Widget) if local_request => self.show_widget_or_guide(event_loop)
+                    .map(|view| self.pending_frame = Some(Command::Show(view))),
                 Command::Show(view) => self.show(event_loop, view).map(|()| {
                     self.pending_frame = Some(Command::Show(view));
                 }),
@@ -1517,10 +1597,12 @@ impl App {
             current.widget.width,
             current.widget.height,
             current.widget.scale,
+            current.widget.compact_ball,
         ) != (
             appearance.widget.width,
             appearance.widget.height,
             appearance.widget.scale,
+            appearance.widget.compact_ball,
         );
         let path =
             |appearance: &Appearance| appearance.background.as_ref().map(|bg| bg.png.clone());
@@ -1560,6 +1642,9 @@ impl App {
 
     fn save_widget_size(&mut self) {
         if self.widget_resize_at.take().is_none() {
+            return;
+        }
+        if self.model.appearance.widget.compact_ball {
             return;
         }
         let Some(active) = self.active.as_ref().filter(|active| {
@@ -1662,6 +1747,8 @@ impl App {
             recreate_count: u64,
             frame_count: u64,
             tray_attached: bool,
+            web_dashboard_open: bool,
+            web_state_requests: u64,
             accounts_count: usize,
             configured_accounts_count: usize,
             widget_accounts_count: usize,
@@ -1671,6 +1758,7 @@ impl App {
             widget_width: u32,
             widget_height: u32,
             widget_client_width: Option<u32>,
+            widget_ball: bool,
             widget_monthly_available: bool,
             widget_opacity: u8,
             show_monthly: bool,
@@ -1724,6 +1812,8 @@ impl App {
             recreate_count: self.recreate_count,
             frame_count: self.frame_count,
             tray_attached: self.tray_attached.load(Ordering::Relaxed),
+            web_dashboard_open: self.web.is_some(),
+            web_state_requests: self.web_state_requests,
             accounts_count: snapshots.len(),
             configured_accounts_count: self.model.configured_configs.len(),
             widget_accounts_count: widget_items
@@ -1739,6 +1829,7 @@ impl App {
                 .collect(),
             widget_display_order: widget_items.map(|item| item.item.id.as_str()).collect(),
             widget_width: self.model.appearance.widget.width,
+            widget_ball: self.model.appearance.widget.compact_ball,
             widget_height: self.model.appearance.widget.height,
             widget_client_width: self
                 .active
@@ -1890,7 +1981,17 @@ impl App {
     fn handle_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<ui::Action>) {
         for action in actions {
             match action {
+                ui::Action::Show(view) if view.is_main()
+                    && (self.web.is_some() || self.active.as_ref().is_some_and(|window| window.view == View::Widget)) =>
+                {
+                    self.enqueue(event_loop, Command::WebPage(view));
+                }
                 ui::Action::Show(view) => self.enqueue(event_loop, Command::Show(view)),
+                ui::Action::SetWidgetBall(enabled) => {
+                    if let Err(text) = self.set_widget_ball(enabled) {
+                        self.model.layout_notice = Some(Notice { kind: NoticeKind::Error, text });
+                    }
+                }
                 ui::Action::Close => self.enqueue(event_loop, Command::CloseWindow),
                 ui::Action::TogglePin => {
                     self.model.pinned = !self.model.pinned;
@@ -2272,13 +2373,7 @@ impl App {
                             })
                             .and_then(|config| config.cli_path.as_deref())
                     };
-                    let result = antigravity::locate_binary(path)
-                        .ok_or_else(|| {
-                            crate::i18n::tr("请先安装或选择 Antigravity CLI。").to_owned()
-                        })
-                        .and_then(|exe| {
-                            start_local_login(std::process::Command::new(exe).args(["acp", "--login"]))
-                        });
+                    let result = self.open_antigravity_login(path);
                     if let Err(text) = result {
                         self.model.account_notice = Some(Notice {
                             kind: NoticeKind::Error,
@@ -2323,43 +2418,8 @@ impl App {
                     self.redraw();
                 }
                 ui::Action::ToggleAccountEnabled { id, enabled } => {
-                    if let Some(index) = self
-                        .model
-                        .configured_configs
-                        .iter()
-                        .position(|c| c.account.id == id)
-                    {
-                        let mut config = self.model.configured_configs[index].clone();
-                        let reenabled = !config.enabled && enabled;
-                        config.enabled = enabled;
-                        self.scheduler = None;
-                        let result = if reenabled {
-                            self.storage.save_account_config_and_clear_snapshot(&config)
-                        } else {
-                            self.storage.save_account_config(&config)
-                        };
-                        match result {
-                            Ok(()) => {
-                                self.model.configured_configs[index] = config;
-                                self.model.heat.remove(&id);
-                                self.burn_samples.remove(&id);
-                                self.model.balance_debits.remove(&id);
-                                if reenabled {
-                                    self.model.configured_snapshots.remove(&id);
-                                    self.model.previous_snapshots.remove(&id);
-                                }
-                            }
-                            Err(error) => {
-                                self.model.account_notice = Some(Notice {
-                                    kind: NoticeKind::Error,
-                                    text: crate::i18n::format!(
-                                        "更新账号状态失败：{error}",
-                                        "Could not update the account ({error})."
-                                    ),
-                                });
-                            }
-                        }
-                        self.sync_scheduler();
+                    if let Err(text) = self.change_account_enabled(&id, enabled) {
+                        self.account_error(text);
                     }
                     self.redraw();
                 }
@@ -2627,6 +2687,13 @@ impl App {
         Ok(config.account.alias.clone())
     }
 
+    fn open_antigravity_login(&self, path: Option<&Path>) -> Result<(), String> {
+        let executable = antigravity::locate_binary(path).ok_or_else(|| {
+            i18n::tr("请先安装或选择 Antigravity CLI。").to_owned()
+        })?;
+        start_local_login(std::process::Command::new(executable).args(["acp", "--login"]))
+    }
+
     fn open_codex_login(&self) -> Result<(), String> {
         let form = &self.model.account_form;
         let exe = quota_adapters::codex::locate_binary(form.tool_path()).ok_or(crate::i18n::tr(
@@ -2645,10 +2712,11 @@ impl App {
     }
 
     fn browse_account_file(&mut self, field: ui::AccountFile) {
-        let owner = self
-            .active
-            .as_ref()
-            .map(|active| active.renderer.hwnd_raw());
+        let owner = self.active.as_ref().map(|active| active.renderer.hwnd_raw());
+        self.browse_account_file_at(field, owner);
+    }
+
+    fn browse_account_file_at(&mut self, field: ui::AccountFile, owner: Option<*mut std::ffi::c_void>) -> bool {
         let selected = match field {
             ui::AccountFile::CodexLogin | ui::AccountFile::HarnessJson | ui::AccountFile::AgentSource => {
                 dialog::open_json_file(owner)
@@ -2658,7 +2726,7 @@ impl App {
             }
         };
         let Some(path) = selected else {
-            return;
+            return false;
         };
         if matches!(field, ui::AccountFile::AgentSource) {
             let text = std::fs::File::open(&path).and_then(|file| {
@@ -2671,7 +2739,7 @@ impl App {
                 Err(_) => self.account_error(crate::i18n::text("无法读取来源配置。请选择 UTF-8 JSON 文件。", "Unable to read the source configuration. Choose a UTF-8 JSON file.").into()),
             }
             self.redraw();
-            return;
+            return true;
         }
         let form = &mut self.model.account_form;
         let selected = path.to_string_lossy().into_owned();
@@ -2719,6 +2787,7 @@ impl App {
             ui::AccountFile::AgentSource => unreachable!(),
         }
         self.redraw();
+        true
     }
 
     fn account_error(&mut self, text: String) {
@@ -2857,7 +2926,7 @@ impl App {
             .and_then(|login| login.approval.as_ref()) else {
             return;
         };
-        let owner = self.active.as_ref().map(|active| active.renderer.hwnd_raw());
+        let owner = self.active.as_ref().map(|active| active.renderer.hwnd_raw()).or_else(|| self.web_owner());
         if !dialog::open_https_page(owner, url) {
             self.account_error(i18n::text(
                 "无法打开默认浏览器。请检查浏览器设置后，点「重新打开授权页」。",
@@ -3012,6 +3081,38 @@ impl App {
         self.sync_display();
     }
 
+    fn change_account_enabled(&mut self, id: &str, enabled: bool) -> Result<(), String> {
+        let index = self
+            .model
+            .configured_configs
+            .iter()
+            .position(|config| config.account.id == id)
+            .ok_or_else(|| i18n::text("未找到此账号。", "Account not found.").to_owned())?;
+        let mut config = self.model.configured_configs[index].clone();
+        if config.enabled == enabled {
+            return Ok(());
+        }
+        self.scheduler = None;
+        config.enabled = enabled;
+        let result = if enabled {
+            self.storage.save_account_config_and_clear_snapshot(&config)
+        } else {
+            self.storage.save_account_config(&config)
+        };
+        if result.is_ok() {
+            self.model.configured_configs[index] = config;
+            self.model.heat.remove(id);
+            self.burn_samples.remove(id);
+            self.model.balance_debits.remove(id);
+            if enabled {
+                self.model.configured_snapshots.remove(id);
+                self.model.previous_snapshots.remove(id);
+            }
+        }
+        self.sync_scheduler();
+        result.map_err(|error| i18n::format!("更新账号状态失败：{error}", "Could not update the account ({error})."))
+    }
+
     fn delete_account(&mut self, id: &str) {
         if let Some(pos) = self
             .model
@@ -3116,6 +3217,56 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
+            Event::WebRequest(generation, message) => {
+                let Some(dashboard) = self.web.as_mut().filter(|web| web.generation == generation) else {
+                    return;
+                };
+                match message {
+                    Some(web::HostMessage::Ready { owner }) => {
+                        dashboard.ready = true;
+                        dashboard.owner = Some(owner);
+                    }
+                    Some(web::HostMessage::Request(request)) => {
+                        let switch_to_widget = matches!(&request.action, WebAction::ShowWidget { .. });
+                        let result = if request.api_version == web::API_VERSION {
+                            self.handle_web_action(event_loop, request.action)
+                        } else {
+                            Err("Unsupported QuotaMochi main-window protocol".into())
+                        };
+                        if let Some(dashboard) = &self.web {
+                            let reply = if switch_to_widget && result.is_ok() {
+                                web::Reply::Close
+                            } else {
+                                web::Reply::Response { id: request.id, result }
+                            };
+                            dashboard.send(reply);
+                        }
+                    }
+                    Some(web::HostMessage::InvalidRequest { id }) => {
+                        dashboard.send(web::Reply::Response {
+                            id,
+                            result: Err("Invalid main-window request".into()),
+                        });
+                    }
+                    Some(web::HostMessage::Closing { width, height }) => {
+                        if (680..=2560).contains(&width) && (520..=1600).contains(&height) {
+                            self.model.prefs.dashboard_w = width;
+                            self.model.prefs.dashboard_h = height;
+                            let _ = self.storage.save_window_prefs(&self.model.prefs);
+                        }
+                    }
+                    None => {
+                        let failed_to_start = !dashboard.ready;
+                        self.web = None;
+                        self.end_web_account_editor();
+                        if failed_to_start {
+                            let _ = self.show(event_loop, View::Dashboard);
+                        } else if !self.active.as_ref().is_some_and(|active| active.view == View::Dashboard) {
+                            self.model.usage_history = None;
+                        }
+                    }
+                }
+            }
             Event::Request(request) => {
                 self.requests.push_back(request);
                 self.process_requests(event_loop);
@@ -3230,14 +3381,16 @@ impl ApplicationHandler<Event> for App {
             && active.view == View::Widget
             && active.renderer.docked_edge().is_none()
             && !self.model.click_through
-            && self.model.widget_toolbar
+            && (self.model.widget_toolbar || self.model.appearance.widget.compact_ball)
         {
             if let Some((point, client)) = active.pointer.zip(window.inner_position().ok()) {
                 let scale =
                     window.scale_factor() * f64::from(self.model.appearance.widget.scale) / 100.0;
                 let logical = point.to_logical::<f32>(scale);
                 let width = window.inner_size().to_logical::<f32>(scale).width;
-                if ui::widget_drag_area(width).contains(egui::pos2(logical.x, logical.y)) {
+                if self.model.appearance.widget.compact_ball
+                    || ui::widget_drag_area(width).contains(egui::pos2(logical.x, logical.y))
+                {
                     self.widget_drag = active.renderer.window_origin().map(|origin| WidgetDrag {
                         window: origin,
                         cursor: (
@@ -3313,6 +3466,7 @@ impl ApplicationHandler<Event> for App {
                 );
                 if active.view == View::Widget && window_geometry_changed {
                     renderer.invalidate_widget_effects();
+                    renderer.sync_window_region();
                 }
                 let suppress_focus_repaint =
                     matches!(event, WindowEvent::Focused(_)) && !renderer.wants_keyboard_input();

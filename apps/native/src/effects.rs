@@ -3,14 +3,7 @@ use std::{fs::File, io::Read, path::Path};
 use quota_win::window::write_atomic;
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ParticleStyle {
-    #[default]
-    Sparks,
-    Embers,
-    Pixels,
-}
+pub use quota_core::dashboard::ParticleStyle;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -23,12 +23,7 @@ const COLUMN_WIDTH: i32 = 84;
 const JSON_LIMIT: usize = 32 * 1024;
 const PNG_LIMIT: u64 = 8 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DashboardComponent {
-    Focus,
-    Accounts,
-}
+pub use quota_core::dashboard::DashboardComponent;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -79,6 +74,8 @@ pub struct WidgetOptions {
     pub show_balances: bool,
     pub show_monthly: bool,
     pub scale: u8,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub compact_ball: bool,
 }
 
 impl Default for WidgetOptions {
@@ -92,6 +89,7 @@ impl Default for WidgetOptions {
             show_balances: true,
             show_monthly: false,
             scale: 100,
+            compact_ball: false,
         }
     }
 }
@@ -180,6 +178,12 @@ impl WidgetColumns {
 
     pub fn sized(self, settings: &WidgetOptions) -> WidgetOptions {
         let mut options = settings.clone();
+        if settings.compact_ball {
+            let size = settings.scaled(56);
+            options.width = size;
+            options.height = size;
+            return options;
+        }
         options.width = settings.scaled(
             settings
                 .width
@@ -383,6 +387,25 @@ mod tests {
         let mut invalid = layout;
         invalid.widget.opacity = 0;
         assert!(invalid.validate().is_err());
+    }
+
+    #[test]
+    fn compact_ball_keeps_the_expanded_size_and_independent_month_setting() {
+        let columns = WidgetColumns::default();
+        let mut settings = WidgetOptions {
+            width: 384,
+            height: 112,
+            show_monthly: true,
+            scale: 115,
+            ..WidgetOptions::default()
+        };
+        let expanded = columns.sized(&settings);
+        settings.compact_ball = true;
+        let ball = columns.sized(&settings);
+        assert_eq!((ball.width, ball.height), (64, 64));
+        assert!(ball.show_monthly);
+        settings.compact_ball = false;
+        assert_eq!(columns.sized(&settings), expanded);
     }
 
     #[test]

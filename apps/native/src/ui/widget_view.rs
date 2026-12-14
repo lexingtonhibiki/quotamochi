@@ -8,7 +8,7 @@ use egui::{
 };
 use quota_core::config::WidgetInputMode;
 use quota_core::display::{
-    resolve_display_items, DisplayMetric, DisplayScope, ResolvedDisplayItem,
+    resolve_display_items, DisplayMetric, DisplayScope, ResolvedDisplayItem, WindowKey,
 };
 use quota_core::format::percentage;
 use quota_win::{ipc::View, snap::Edge};
@@ -21,48 +21,187 @@ use crate::{
 };
 
 use super::{
+    burn,
     chrome::{at, hit, icon_control, label_button, px, rule, text, Icon},
     display_drag, display_picker,
-    ledger::{row_label, status_label, value, RowStyle},
+    format,
+    ledger::{row_label, status_label, value, CellForm, RowStyle},
+    meter,
+    ring,
     tokens::{font, number, semibold, Palette},
     Action,
 };
 
 const TITLE: f32 = 18.0;
-/// The shortest row a ring still reads in, and the tallest a row may grow to
-/// before the widget spends its height on fewer accounts instead.
-const ROW_MIN: f32 = 20.0;
-const ROW_MAX: f32 = 24.0;
 /// The strip that says how many rows the widget cannot show at rest.
 const CUE_H: f32 = 13.0;
-const TOOLBAR_CONTROLS: f32 = 106.0;
+const TOOLBAR_CONTROLS: f32 = 125.0;
+/// A widget narrower than this is the floating ball, and the whole of it drags.
+const BALL_WIDTH: f32 = 120.0;
 
-/// The row height that fills `body` with whole rows, so a row is never cut in
-/// half by the bottom edge of the window.
-pub(super) fn row_height(body: f32) -> f32 {
-    let rows = (body / ROW_MIN).floor().max(1.0);
-    (body / rows).clamp(ROW_MIN, ROW_MAX)
+/// The row height of a form (design §6.1, §6.2): fixed, never negotiated.
+fn row_height_of(form: CellForm) -> f32 {
+    match form {
+        CellForm::Narrow => 22.0,
+        CellForm::Expanded => 46.0,
+    }
 }
+
+/// The header height of a form.
+fn header_height_of(form: CellForm) -> f32 {
+    match form {
+        CellForm::Narrow => 18.0,
+        CellForm::Expanded => 28.0,
+    }
+}
+
+/// The form a window of this width takes.
+///
+/// The design fixes the two forms at 252 and 330 logical points, but the window
+/// geometry lives in `appearance.rs`, outside this directory, so the form is read
+/// from the width the window actually has: the expanded form needs a cell wide
+/// enough for a value and a reset on one line.
+fn form_of(width: f32, columns: usize) -> CellForm {
+    let columns = columns.max(1) as f32;
+    let cell = (width - 24.0 - 72.0 - (columns - 1.0) * 8.0) / columns;
+    if cell >= 104.0 {
+        CellForm::Expanded
+    } else {
+        CellForm::Narrow
+    }
+}
+
+/// The form implied by a row height, so a caller that only passes heights still
+/// draws the same grid.
+fn form_of_row(row_height: f32) -> CellForm {
+    if row_height >= 36.0 {
+        CellForm::Expanded
+    } else {
+        CellForm::Narrow
+    }
+}
+
+/// The narrow form's floor: below this a row cannot hold a reading and a bar.
+const NARROW_FLOOR: f32 = 18.0;
 
 /// The row height and the continuation strip for `rows` rows in `body`.
 ///
-/// When everything fits the strip is absent and the rows own the whole body.
-/// When it does not, the strip is reserved below the scroll viewport, so the
-/// count of unseen rows is readable without ever covering a reading.
-pub(super) fn row_layout(body: f32, rows: usize) -> (f32, f32) {
-    let row_h = row_height(body);
-    if rows as f32 * row_h <= body + 0.5 {
+/// The form is the widest one whose rows all fit: an expanded cell that pushes
+/// rows below the fold is worse than a narrow cell that shows every one of them,
+/// because a row that cannot be seen cannot be read and cannot be dragged to.
+/// A narrow row may shrink to [`NARROW_FLOOR`] before the window starts to
+/// scroll; when it does, the strip is reserved below the viewport so the count
+/// of unseen rows is readable without ever covering a reading.
+fn row_layout(form: CellForm, body: f32, rows: usize) -> (f32, f32) {
+    let row_h = row_height_of(form);
+    if rows == 0 || rows as f32 * row_h <= body + 0.5 {
         return (row_h, 0.0);
     }
-    let viewport = (body - CUE_H).max(ROW_MIN);
-    let fits = (viewport / ROW_MIN).floor().max(1.0);
-    ((viewport / fits).clamp(ROW_MIN, ROW_MAX), CUE_H)
+    let squeezed = (body / rows as f32).floor();
+    if squeezed >= NARROW_FLOOR {
+        return (squeezed, 0.0);
+    }
+    (NARROW_FLOOR, CUE_H)
+}
+
+/// The vertical geometry of a widget of this size: which form it takes, where
+/// its rows start, how tall a row is, and how much of the body shows whole rows.
+///
+/// `draw` paints from this and from nothing else, so a check can ask for the same
+/// numbers without rendering anything and the two can never drift apart.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WidgetGrid {
+    pub form: CellForm,
+    pub pad_x: f32,
+    pub pad_bottom: f32,
+    pub header_h: f32,
+    /// Where the first row starts, measured from the top of the window.
+    pub body_top: f32,
+    pub row_h: f32,
+    /// The height of the part of the body that shows whole rows.
+    pub viewport_h: f32,
+    pub cue_h: f32,
+}
+
+pub(crate) fn widget_grid(
+    width: f32,
+    height: f32,
+    toolbar: bool,
+    columns: usize,
+    rows: usize,
+) -> WidgetGrid {
+    let pad_top = if toolbar {
+        0.0
+    } else if height >= 84.0 {
+        4.0
+    } else {
+        2.0
+    };
+    let pad_bottom = if height >= 84.0 { 6.0 } else { 3.0 };
+    let header_of = |form: CellForm| {
+        if toolbar {
+            TITLE
+        } else {
+            header_height_of(form)
+        }
+    };
+    let body_of = |form: CellForm| height - pad_top - header_of(form) - pad_bottom;
+    // The form is the widest one whose rows all fit the window it was given: an
+    // expanded cell that pushes rows below the fold is worse than a narrow cell
+    // that shows every one of them, because a row that cannot be seen cannot be
+    // read and cannot be dragged to.
+    let mut form = form_of(width, columns);
+    if form == CellForm::Expanded
+        && rows as f32 * row_height_of(CellForm::Expanded) > body_of(CellForm::Expanded) + 0.5
+    {
+        form = CellForm::Narrow;
+    }
+    let body = body_of(form);
+    let (row_h, mut cue_h) = row_layout(form, body, rows);
+    // The window never shows half a row: when there is a strip, the viewport is
+    // cut at a whole row and the strip sits directly under the last whole row. A
+    // row cut by the bottom edge would show a reading nobody can read.
+    let mut viewport_h = body;
+    if cue_h > 0.0 {
+        let visible = ((body - cue_h) / row_h).floor();
+        if visible >= 1.0 {
+            viewport_h = visible * row_h;
+        } else {
+            // Too short for one whole row and the strip: the strip goes, and the
+            // rows scroll inside what is left.
+            cue_h = 0.0;
+        }
+    }
+    WidgetGrid {
+        form,
+        pad_x: match form {
+            CellForm::Narrow => 8.0,
+            CellForm::Expanded => 12.0,
+        },
+        pad_bottom,
+        header_h: header_of(form),
+        body_top: pad_top + header_of(form),
+        row_h,
+        viewport_h,
+        cue_h,
+    }
 }
 
 pub(crate) fn drag_area(width: f32) -> Rect {
+    if width <= BALL_WIDTH {
+        // The floating ball is all handle: a ball that can only be dragged by a
+        // strip of itself would be a ball nobody can move.
+        return Rect::from_min_max(pos2(0.0, 0.0), pos2(width, width));
+    }
     Rect::from_min_max(pos2(0.0, 0.0), pos2(width - TOOLBAR_CONTROLS, TITLE))
 }
 
+/// The docked handle, drawn from the theme alone.
+///
+/// Its signature carries no model, so it cannot show account state. The six
+/// dots of design §6.4 live in [`draw_docked_model`], which `app.rs` has to call
+/// instead; until it does, the handle stays the plain affordance it has always
+/// been.
 pub(crate) fn draw_docked(
     ctx: &egui::Context,
     edge: Edge,
@@ -77,25 +216,142 @@ pub(crate) fn draw_docked(
             let handle = hit(ui, rect, "widget-edge-tab", crate::i18n::tr("展开悬浮窗"))
                 .on_hover_cursor(CursorIcon::PointingHand);
             let hover = if handle.hovered() { 1.0_f32 } else { 0.0 };
-            let painter = ui.painter();
-            painter.rect_filled(rect, 6.0, p.accent.gamma_multiply(0.08 + hover * 0.20));
-            painter.rect_stroke(
-                rect.shrink(0.5),
-                6.0,
-                Stroke::new(1.0_f32, if handle.has_focus() { p.ink } else { p.strong }),
-                StrokeKind::Inside,
-            );
-            let direction = inward(edge);
-            chevron(
-                painter,
-                rect.center() + direction * (hover * 2.5),
-                direction,
-                if hover > 0.0 { p.accent } else { p.ink },
-            );
+            paint_handle(ui, rect, edge, &[], hover, handle.has_focus(), p);
             if handle.clicked() {
                 actions.push(Action::Show(View::Widget));
             }
         });
+}
+
+/// The docked handle with its six dots (design §6.4).
+///
+/// Each dot is one account's tightest window: solid in the account's colour when
+/// it is normal, a warning ring when it is low, solid critical when it is
+/// critical, hollow with a slash when it is used up, and half transparent when
+/// the sample is stale. The dots never move and never animate at rest.
+#[allow(dead_code)]
+pub(crate) fn draw_docked_model(
+    ctx: &egui::Context,
+    edge: Edge,
+    model: &Model,
+    actions: &mut Vec<Action>,
+) {
+    let p = Palette::new(&model.theme);
+    let dots = handle_dots(model, &p);
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(p.surface))
+        .show(ctx, |ui| {
+            let rect = ui.max_rect();
+            let handle = hit(ui, rect, "widget-edge-tab", crate::i18n::tr("展开悬浮窗"))
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let hover = if handle.hovered() { 1.0_f32 } else { 0.0 };
+            paint_handle(ui, rect, edge, &dots, hover, handle.has_focus(), p);
+            if handle.clicked() {
+                actions.push(Action::Show(View::Widget));
+            }
+        });
+}
+
+/// One dot of the handle.
+#[derive(Clone, Copy)]
+struct HandleDot {
+    color: egui::Color32,
+    low: bool,
+    exhausted: bool,
+    stale: bool,
+}
+
+/// Six dots, one per account, or fewer when there are fewer accounts.
+fn handle_dots(model: &Model, p: &Palette) -> Vec<HandleDot> {
+    let snapshots = model.visible_accounts();
+    let mut dots: Vec<HandleDot> = snapshots
+        .iter()
+        .filter_map(|account| {
+            let left = account
+                .meters
+                .iter()
+                .filter_map(|meter| percentage(&meter.limit))
+                .fold(f64::INFINITY, f64::min);
+            if !left.is_finite() {
+                return None;
+            }
+            let stale = account.status != quota_core::Status::Healthy;
+            let exhausted = !stale && left <= 0.0;
+            let critical = !stale && left <= f64::from(model.theme.low_threshold);
+            let low = !stale && !critical && left <= f64::from(model.appearance.quota_colors.watch_at);
+            Some(HandleDot {
+                color: if critical || exhausted {
+                    p.critical
+                } else if low {
+                    p.warning
+                } else {
+                    account_color(model, account).unwrap_or(p.bar)
+                },
+                low,
+                exhausted,
+                stale,
+            })
+        })
+        .collect();
+    dots.truncate(6);
+    dots
+}
+
+fn paint_handle(
+    ui: &Ui,
+    rect: Rect,
+    edge: Edge,
+    dots: &[HandleDot],
+    hover: f32,
+    focused: bool,
+    p: Palette,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, p.accent.gamma_multiply(0.08 + hover * 0.20));
+    painter.rect_stroke(
+        rect.shrink(0.5),
+        6.0,
+        Stroke::new(1.0_f32, if focused { p.ink } else { p.strong }),
+        StrokeKind::Inside,
+    );
+    if dots.is_empty() {
+        let direction = inward(edge);
+        chevron(
+            painter,
+            rect.center() + direction * (hover * 2.5),
+            direction,
+            if hover > 0.0 { p.accent } else { p.ink },
+        );
+        return;
+    }
+    // Six dots, 4 across and 6 apart, vertically centred; scaled down only when
+    // the handle the window gives us is shorter than the design's 72 points.
+    let count = dots.len() as f32;
+    let span = (rect.height() - 6.0).max(4.0);
+    let pitch = (span / count).min(10.0);
+    let diameter = (pitch - 2.0).clamp(2.0, 4.0);
+    let total = pitch * (count - 1.0);
+    let top = rect.center().y - total * 0.5;
+    for (index, dot) in dots.iter().enumerate() {
+        let center = pos2(rect.center().x, top + pitch * index as f32);
+        let radius = diameter * 0.5;
+        let color = if dot.stale {
+            dot.color.gamma_multiply(0.5)
+        } else {
+            dot.color
+        };
+        if dot.exhausted {
+            painter.circle_stroke(center, radius, Stroke::new(1.0_f32, color));
+            painter.line_segment(
+                [center + vec2(-radius, radius), center + vec2(radius, -radius)],
+                Stroke::new(1.0_f32, color),
+            );
+        } else if dot.low {
+            painter.circle_stroke(center, radius, Stroke::new(1.2_f32, color));
+        } else {
+            painter.circle_filled(center, radius, color);
+        }
+    }
 }
 
 fn inward(edge: Edge) -> egui::Vec2 {
@@ -204,14 +460,37 @@ pub(crate) fn draw_widget_motion(ctx: &egui::Context, model: &Model, motion: Doc
 }
 
 pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
+    if model.appearance.widget.compact_ball {
+        draw_ball(ui, model, actions);
+        return;
+    }
     ui.spacing_mut().item_spacing.y = 0.0;
     let p = Palette::new(&model.theme);
     let rect = ui.max_rect();
-    let pad_x = if rect.width() >= 260.0 { 10.0 } else { 6.0 };
-    let pad_top = if rect.height() >= 84.0 { 4.0 } else { 2.0 };
-    let pad_bottom = if rect.height() >= 84.0 { 6.0 } else { 3.0 };
-    let toolbar_visible = model.widget_toolbar;
     let columns = model.widget_columns;
+    let snapshots = model.visible_accounts();
+    let catalog = model.display_catalog(&snapshots);
+    let config = model.active_display_config();
+    let rows: Vec<_> = resolve_display_items(&snapshots, &catalog, config)
+        .into_iter()
+        .filter(ResolvedDisplayItem::visible_in_widget)
+        .collect();
+    let toolbar_visible = model.widget_toolbar;
+    let grid = widget_grid(
+        rect.width(),
+        rect.height(),
+        toolbar_visible,
+        columns.iter().count(),
+        rows.len(),
+    );
+    let form = grid.form;
+    let pad_x = grid.pad_x;
+    let header_h = grid.header_h;
+    let pad_top = grid.body_top - grid.header_h;
+    let pad_bottom = grid.pad_bottom;
+    let row_h = grid.row_h;
+    let cue_h = grid.cue_h;
+    let viewport_h = grid.viewport_h;
 
     let top_rect = if toolbar_visible {
         ui.allocate_exact_size(vec2(rect.width(), TITLE), Sense::hover()).0
@@ -219,7 +498,7 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         if pad_top > 0.0 {
             ui.add_space(pad_top);
         }
-        ui.allocate_exact_size(vec2(rect.width(), TITLE), Sense::hover()).0
+        ui.allocate_exact_size(vec2(rect.width(), header_h), Sense::hover()).0
     };
     let right_pad = if toolbar_visible && columns.has_month {
         12.0_f32.max(pad_x)
@@ -237,14 +516,24 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
             pos2(top_rect.left() + pad_x + body_width, top_rect.bottom()),
         );
         draw_headers(ui, header, columns, body_width, p);
+        // The name column of the header holds one thing only: the demo mark when
+        // the data is demo, otherwise the freshness line in the expanded form.
+        // Painting both would put two labels on the same point.
         if model.is_demo() {
             text(
                 ui,
-                at(top_rect, pad_x, 0.0, 44.0, TITLE),
+                at(header, 0.0, 0.0, name_width(body_width, form), header.height()),
                 Align2::LEFT_CENTER,
                 crate::i18n::tr("演示"),
                 font(11.0),
                 p.demo,
+            );
+        } else if form == CellForm::Expanded {
+            status_line(
+                ui,
+                at(header, 0.0, 0.0, name_width(body_width, form), header.height()),
+                model,
+                p,
             );
         }
         corner_menu_button(ui, rect, p, model.click_through, actions);
@@ -254,15 +543,8 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         top_rect.left_bottom() + vec2(pad_x, 0.0),
         rect.right_bottom() - vec2(right_pad, pad_bottom),
     );
-    let snapshots = model.visible_accounts();
-    let catalog = model.display_catalog(&snapshots);
-    let config = model.active_display_config();
-    let rows: Vec<_> = resolve_display_items(&snapshots, &catalog, config)
-        .into_iter()
-        .filter(ResolvedDisplayItem::visible_in_widget)
-        .collect();
-    let (row_h, cue_h) = row_layout(body.height(), rows.len());
-    let viewport = Rect::from_min_max(body.min, pos2(body.right(), body.bottom() - cue_h));
+    let viewport = Rect::from_min_max(body.min, pos2(body.right(), body.min.y + viewport_h));
+    let fits = (viewport_h / row_h).floor().max(1.0) as usize;
     ui.scope_builder(UiBuilder::new().max_rect(viewport), |ui| {
         ui.set_clip_rect(ui.clip_rect().intersect(viewport));
         ScrollArea::vertical()
@@ -341,10 +623,15 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     if cue_h > 0.0 {
         continuation_cue(
             ui,
-            Rect::from_min_max(pos2(body.left(), body.bottom() - cue_h), body.right_bottom()),
+            Rect::from_min_max(
+                pos2(body.left(), viewport.bottom()),
+                pos2(body.right(), viewport.bottom() + cue_h),
+            ),
             rows.len(),
-            (viewport.height() / row_h).floor().max(1.0) as usize,
+            fits,
             p,
+            model.click_through,
+            actions,
         );
     }
 
@@ -438,6 +725,296 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
             actions.push(Action::Resize(ResizeDirection::SouthEast));
         }
     }
+}
+
+/// The expanded header's own line: the brand dot, how fresh the sample is, and
+/// the fastest gear currently burning (design §6.2).
+fn status_line(ui: &Ui, rect: Rect, model: &Model, p: Palette) {
+    if !rect.is_positive() {
+        return;
+    }
+    let snapshots = model.visible_accounts();
+    let newest = snapshots.iter().filter_map(|account| account.observed_at).max();
+    ui.painter().circle_filled(
+        pos2(rect.left() + 3.0, rect.center().y),
+        3.0,
+        if newest.is_some() { p.live } else { p.tertiary },
+    );
+    let interval = model.appearance.sample_interval_seconds;
+    let label = match newest {
+        Some(at) => {
+            let ago = format::ago((Utc::now() - at).num_seconds());
+            crate::i18n::format!("{interval}s · {ago} 前", "{interval}s · {ago} ago")
+        }
+        None => crate::i18n::text("尚未采样", "No sample yet").to_owned(),
+    };
+    let text_rect = Rect::from_min_max(
+        pos2(rect.left() + 10.0, rect.top()),
+        pos2(rect.right(), rect.bottom()),
+    );
+    text(ui, text_rect, Align2::LEFT_CENTER, label.clone(), font(11.0), p.secondary);
+
+    // The gear word only appears when something is actually burning fast, so a
+    // quiet widget says nothing.
+    let fastest = model
+        .visible_heat()
+        .and_then(|heat| {
+            snapshots
+                .iter()
+                .filter_map(|account| heat.get(&account.account.id))
+                .flat_map(|windows| windows.iter())
+                .filter_map(|slot| slot.as_ref().map(|heat| heat.level()))
+                .max()
+        })
+        .filter(|level| *level >= burn::Level::Hot);
+    if let Some(level) = fastest {
+        let used = ui
+            .painter()
+            .layout_no_wrap(label, font(11.0), p.secondary)
+            .size()
+            .x;
+        let tier_rect = Rect::from_min_max(
+            pos2(text_rect.left() + used + 6.0, rect.top()),
+            pos2(rect.right(), rect.bottom()),
+        );
+        if tier_rect.width() >= 20.0 {
+            text(
+                ui,
+                tier_rect,
+                Align2::LEFT_CENTER,
+                level.name(),
+                semibold(11.0),
+                if level == burn::Level::Blaze { p.critical } else { p.warning },
+            );
+        }
+    }
+}
+
+fn account_color(model: &Model, account: &quota_core::QuotaSnapshot) -> Option<egui::Color32> {
+    model
+        .appearance
+        .account_colors
+        .get(&account.account.id)
+        .map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b))
+}
+
+/// The floating ball: one segment per account around a reading that never moves
+/// (design §6.3).
+///
+/// The ring answers "which account is closest to running out" without a list.
+/// The centre carries the tightest reading and a short latin label; the reading
+/// changes only when a candidate has been at least a fifth tighter for two
+/// samples in a row, so a jittering sample cannot make it flicker.
+fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
+    let p = Palette::new(&model.theme);
+    let rect = ui.max_rect();
+    let side = ring::side(rect);
+    if side < 16.0 {
+        return;
+    }
+    let center = rect.center();
+    let hairline = meter::hairline(ui);
+    let thickness = (side * 0.07).max(2.0);
+    let outer = side * 0.5 - thickness * 0.5;
+    let inner = outer - thickness * 0.5;
+
+    let painter = ui.painter();
+    painter.circle_filled(center, inner, p.surface);
+    painter.circle_stroke(
+        center,
+        side * 0.5 - hairline * 0.5,
+        Stroke::new(hairline, p.line),
+    );
+
+    let snapshots = model.visible_accounts();
+    let tightest: Vec<(f64, &quota_core::QuotaSnapshot, &quota_core::Meter)> = snapshots
+        .iter()
+        .filter_map(|account| {
+            account
+                .meters
+                .iter()
+                .filter_map(|meter| percentage(&meter.limit).map(|left| (left, meter)))
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(left, meter)| (left, account, meter))
+        })
+        .collect();
+
+    let mut segments: Vec<ring::Segment> = tightest
+        .iter()
+        .map(|(left, account, _)| ring::Segment {
+            ratio: *left,
+            fill: account_color(model, account).unwrap_or(p.bar),
+            exhausted: *left <= 0.0,
+            overflow: false,
+        })
+        .collect();
+    if segments.len() > 6 {
+        segments.truncate(5);
+        segments.push(ring::Segment {
+            ratio: 0.0,
+            fill: p.tertiary,
+            exhausted: false,
+            overflow: true,
+        });
+    }
+    ring::paint_segments(ui, center, outer, thickness, &segments, p.sunken, p.tertiary);
+
+    // Which account the centre speaks for, with the focus card's hysteresis.
+    let focus_id = Id::new("widget-ball-focus");
+    let focus = ui.ctx().data_mut(|data| {
+        let mut focus = data.get_temp::<BallFocus>(focus_id).unwrap_or_default();
+        if let Some((left, account, _)) = tightest.first() {
+            let id = account.account.id.clone();
+            let observed = account.observed_at.map(|at| at.timestamp());
+            if focus.id.is_empty() || focus.id == id {
+                focus.id = id;
+                focus.ratio = *left;
+                focus.candidate.clear();
+                focus.streak = 0;
+            } else if *left < focus.ratio * 0.8 {
+                if focus.candidate != id {
+                    focus.candidate = id.clone();
+                    focus.candidate_at = observed;
+                    focus.streak = 1;
+                } else if focus.candidate_at != observed {
+                    focus.candidate_at = observed;
+                    focus.streak = focus.streak.saturating_add(1);
+                }
+                if focus.streak >= 2 {
+                    focus.id = id;
+                    focus.ratio = *left;
+                    focus.candidate.clear();
+                    focus.streak = 0;
+                }
+            } else {
+                focus.candidate.clear();
+                focus.streak = 0;
+            }
+        }
+        data.insert_temp(focus_id, focus.clone());
+        focus
+    });
+    let shown = tightest
+        .iter()
+        .find(|(_, account, _)| account.account.id == focus.id)
+        .or_else(|| tightest.first())
+        .copied();
+
+    if let Some((left, account, meter)) = shown {
+        let value_rect =
+            Rect::from_center_size(center - vec2(0.0, inner * 0.16), vec2(inner * 1.9, inner * 0.7));
+        let label_rect =
+            Rect::from_center_size(center + vec2(0.0, inner * 0.46), vec2(inner * 1.9, inner * 0.4));
+        let color = if left <= 0.0 {
+            p.critical
+        } else if left <= f64::from(model.theme.low_threshold) {
+            p.critical
+        } else if left <= f64::from(model.appearance.quota_colors.watch_at) {
+            p.warning
+        } else {
+            p.ink
+        };
+        text(
+            ui,
+            value_rect,
+            Align2::CENTER_CENTER,
+            format!("{}%", format::percent_text(left)),
+            number((20.0 * side / 72.0).clamp(11.0, 22.0)),
+            color,
+        );
+        let window = burn::window_for(&meter.id).unwrap_or(WindowKey::FiveHours);
+        let name = crate::i18n::account_name(account);
+        let short: String = name.chars().filter(|c| c.is_ascii()).take(4).collect();
+        let label = if short.is_empty() {
+            window.label().to_owned()
+        } else {
+            format!("{}\u{00B7}{short}", window.label())
+        };
+        text(
+            ui,
+            label_rect,
+            Align2::CENTER_CENTER,
+            label,
+            semibold((10.0 * side / 72.0).clamp(8.0, 12.0)),
+            p.secondary,
+        );
+    }
+
+    // Click-through must never bind: a ball that passes clicks cannot answer them.
+    let label = crate::i18n::text("展开悬浮窗", "Expand widget");
+    let (hovered, clicked, dragged) = if model.click_through {
+        (false, false, false)
+    } else {
+        let response = ui
+            .interact(rect, ui.make_persistent_id("widget-ball"), Sense::click_and_drag())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        (response.hovered(), response.clicked(), response.drag_started())
+    };
+    if clicked {
+        actions.push(Action::SetWidgetBall(false));
+    }
+    if dragged {
+        actions.push(Action::Drag);
+    }
+
+    // The tooltip waits 400 ms, so passing over the ball does not pop a card.
+    let hover_id = Id::new("widget-ball-hover");
+    let since = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<Option<Instant>>(hover_id).unwrap_or(None);
+        let next = if hovered {
+            previous.or_else(|| Some(Instant::now()))
+        } else {
+            None
+        };
+        data.insert_temp(hover_id, next);
+        next
+    });
+    if let Some(since) = since {
+        let elapsed = since.elapsed();
+        if elapsed < Duration::from_millis(400) {
+            ui.ctx()
+                .request_repaint_after(Duration::from_millis(400) - elapsed);
+        } else if !tightest.is_empty() {
+            egui::Area::new(Id::new("widget-ball-tip"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(rect.right_bottom() + vec2(6.0, 0.0))
+                .show(ui.ctx(), |ui| {
+                    Frame::new()
+                        .fill(p.raised)
+                        .stroke(Stroke::new(1.0_f32, p.line))
+                        .corner_radius(6.0)
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            for (left, account, meter) in &tightest {
+                                let name = crate::i18n::account_name(account);
+                                let reset = format::reset_text(meter, Utc::now())
+                                    .unwrap_or_else(|| format::DASH.to_owned());
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{name} · {}% · {reset}",
+                                        format::percent_text(*left)
+                                    ))
+                                    .font(font(11.0))
+                                    .color(p.ink),
+                                );
+                            }
+                        });
+                });
+        }
+    }
+}
+
+/// Which account the ball's centre speaks for, and how long the challenger has
+/// been better.
+#[derive(Clone, Default)]
+struct BallFocus {
+    id: String,
+    ratio: f64,
+    candidate: String,
+    candidate_at: Option<i64>,
+    streak: u8,
 }
 
 fn corner_menu_button(
@@ -555,6 +1132,12 @@ fn toolbar(ui: &Ui, rect: Rect, model: &Model, p: Palette, actions: &mut Vec<Act
             Action::ToggleWidgetAppearance,
         ),
         (
+            crate::i18n::text("收成悬浮球", "Switch to floating ball"),
+            Icon::Ball,
+            false,
+            Action::SetWidgetBall(true),
+        ),
+        (
             crate::i18n::tr("隐藏到托盘"),
             Icon::Close,
             false,
@@ -563,7 +1146,7 @@ fn toolbar(ui: &Ui, rect: Rect, model: &Model, p: Palette, actions: &mut Vec<Act
     ];
     let start = rect.width() - TOOLBAR_CONTROLS;
     for (index, (label, icon, active, action)) in controls.into_iter().enumerate() {
-        let x = start + index as f32 * 19.0 + if index == 4 { 8.0 } else { 0.0 };
+        let x = start + index as f32 * 19.0 + if index == 5 { 8.0 } else { 0.0 };
         let cell = at(rect, x, 0.0, 18.0, TITLE);
         let response = icon_control(ui, cell, ("widget-toolbar", index), label, icon, p, active);
         let enabled = !model.click_through
@@ -584,21 +1167,33 @@ fn toolbar(ui: &Ui, rect: Rect, model: &Model, p: Palette, actions: &mut Vec<Act
     }
 }
 
-fn name_width(width: f32) -> f32 {
-    (width * 0.16).clamp(44.0, 82.0)
+fn name_width(width: f32, form: CellForm) -> f32 {
+    let wanted: f32 = match form {
+        CellForm::Narrow => 48.0,
+        CellForm::Expanded => 72.0,
+    };
+    wanted.min((width * 0.32).max(24.0))
 }
 
-fn window_cell(rect: Rect, row_width: f32, columns: WidgetColumns, index: usize) -> Rect {
+fn window_cell(
+    rect: Rect,
+    row_width: f32,
+    columns: WidgetColumns,
+    index: usize,
+    form: CellForm,
+) -> Rect {
     let count = columns.iter().count();
-    let name = name_width(row_width);
-    let name_gap = 6.0;
-    let col_gap = if row_width >= 260.0 { 10.0 } else { 6.0 };
-    let column = ((row_width - name - name_gap - (count.saturating_sub(1)) as f32 * col_gap)
+    let name = name_width(row_width, form);
+    let gap = match form {
+        CellForm::Narrow => 4.0,
+        CellForm::Expanded => 8.0,
+    };
+    let column = ((row_width - name - gap - (count.saturating_sub(1)) as f32 * gap)
         / count.max(1) as f32)
         .max(0.0);
     at(
         rect,
-        name + name_gap + index as f32 * (column + col_gap),
+        name + gap + index as f32 * (column + gap),
         0.0,
         column,
         rect.height(),
@@ -606,6 +1201,9 @@ fn window_cell(rect: Rect, row_width: f32, columns: WidgetColumns, index: usize)
 }
 
 /// The column captions, drawn on the same geometry as the rows below them.
+///
+/// The design fixes the captions at `5h / 1w / 1m` in both languages, so nothing
+/// here depends on the locale.
 pub(super) fn draw_headers(
     ui: &Ui,
     header: Rect,
@@ -613,10 +1211,15 @@ pub(super) fn draw_headers(
     row_width: f32,
     p: Palette,
 ) {
+    let form = if header.height() >= 24.0 {
+        CellForm::Expanded
+    } else {
+        CellForm::Narrow
+    };
     for (index, (_, key)) in columns.iter().enumerate() {
         text(
             ui,
-            window_cell(header, row_width, columns, index),
+            window_cell(header, row_width, columns, index, form),
             Align2::CENTER_CENTER,
             key.label(),
             semibold(11.0),
@@ -658,8 +1261,17 @@ fn window_legend(ui: &Ui, rect: Rect, columns: WidgetColumns, p: Palette) {
     }
 }
 
-/// The strip below the rows, naming how many of them the window cannot show.
-fn continuation_cue(ui: &Ui, rect: Rect, rows: usize, fits: usize, p: Palette) {
+/// The strip below the rows: how many of them the window cannot show, and a way
+/// to see them (design §6.1).
+fn continuation_cue(
+    ui: &Ui,
+    rect: Rect,
+    rows: usize,
+    fits: usize,
+    p: Palette,
+    click_through: bool,
+    actions: &mut Vec<Action>,
+) {
     let hidden = rows.saturating_sub(fits);
     if hidden == 0 || !rect.is_positive() {
         return;
@@ -669,15 +1281,25 @@ fn continuation_cue(ui: &Ui, rect: Rect, rows: usize, fits: usize, p: Palette) {
         0.0,
         p.row,
     );
-    let label = crate::i18n::format!("另有 {hidden} 项 · 滚动查看", "+{hidden} more · scroll");
+    let label = crate::i18n::format!("+{hidden}", "+{hidden}");
+    let clicked = if click_through {
+        false
+    } else {
+        hit(ui, rect, "widget-overflow", crate::i18n::tr("打开主窗口"))
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+    };
     text(
         ui,
         rect.shrink2(vec2(2.0, 0.0)),
         Align2::LEFT_CENTER,
         label,
-        font(10.5),
+        semibold(11.0),
         p.tertiary,
     );
+    if clicked {
+        actions.push(Action::Show(View::Dashboard));
+    }
 }
 
 pub(super) fn draw_guide(ctx: &egui::Context, p: Palette, actions: &mut Vec<Action>) {
@@ -792,7 +1414,7 @@ pub(super) fn settings_behavior(
             actions.push(Action::SetEdgeAutoHide(auto_hide));
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label(crate::i18n::tr("缩放"));
         for (label, scale) in [("90%", 90), ("100%", 100), ("115%", 115)] {
             ui.selectable_value(&mut widget.scale, scale, label);
@@ -804,14 +1426,22 @@ pub(super) fn settings_behavior(
     let mut key_wake = old_wake;
     ui.label(RichText::new(locale("悬浮窗操作", "Widget interaction")).strong());
     let mut reapply = false;
+    // A narrow settings window must reflow the four modes into a button group
+    // instead of squeezing a label until it breaks one character per line.
     ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
         for (option, label) in [
             (WidgetInputMode::AutoDodge, locale("自动闪避", "Auto-dodge")),
             (WidgetInputMode::HoverReveal, locale("悬停显形", "Hover to reveal")),
             (WidgetInputMode::PassThrough, locale("常驻穿透", "Click-through")),
             (WidgetInputMode::Interactive, locale("普通", "Normal")),
         ] {
-            if ui.selectable_value(&mut mode, option, label).clicked() {
+            let selected = mode == option;
+            let button = egui::Button::new(label)
+                .selected(selected)
+                .wrap_mode(egui::TextWrapMode::Extend);
+            if ui.add(button).clicked() {
+                mode = option;
                 reapply = model.prefs.widget_input_suspended;
             }
         }
@@ -944,7 +1574,8 @@ pub(super) fn draw_ledger(
     ui.spacing_mut().item_spacing.y = 0.0;
     let p = style.p;
     let width = ui.available_width();
-    let name_w = name_width(width);
+    let form = form_of_row(row_height);
+    let name_w = name_width(width, form);
     let mut rows: Vec<_> = items.iter().collect();
     let rects: Vec<_> = (0..rows.len())
         .map(|_| ui.allocate_exact_size(vec2(width, row_height), Sense::hover()).0)
@@ -1042,8 +1673,8 @@ pub(super) fn draw_ledger(
             );
         } else if matches!(item.item.metric, DisplayMetric::Group { .. }) {
             for (col_idx, (slot, window)) in columns.iter().enumerate() {
-                let cell = window_cell(row, width, columns, col_idx);
-                style.hud_cell(ui, cell, account, window, item.windows[slot]);
+                let cell = window_cell(row, width, columns, col_idx, form);
+                style.edge_cell(ui, cell, account, window, item.windows[slot], form);
                 if !style.reduce_motion && item.windows[slot].is_some() {
                     if let Some((start, target, true)) = refresh {
                         let t = start.elapsed().as_secs_f32() / 0.42;
@@ -1063,6 +1694,18 @@ pub(super) fn draw_ledger(
             }
         } else if let Some(meter) = item.scalar {
             let scalar_area = at(row, name_w + 6.0, 0.0, (width - name_w - 6.0).max(0.0), row_height);
+            if index > 0 && matches!(item.item.metric, DisplayMetric::Balance { .. }) {
+                // A balance row is its own block: it carries no bar and no
+                // percentage, so it gets a rule of its own above it.
+                rule(
+                    ui,
+                    Rect::from_min_max(
+                        pos2(row.left(), row.top()),
+                        pos2(row.right(), row.top() + 1.0),
+                    ),
+                    p.row,
+                );
+            }
             if !style.monetary_balance(ui, scalar_area, account, meter) {
                 let numerical = value(meter, style.theme, style.show_used);
                 if scalar_area.width() >= 110.0 {
@@ -1100,6 +1743,336 @@ pub(super) fn draw_ledger(
 
         if index + 1 < row_count {
             rule(ui, row, p.row);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fonts the app installs, wired the way the renderer wires them. An
+    /// overlap measured on fallback glyphs would prove nothing about the real
+    /// widget, so the check loads the same faces the user sees.
+    fn fonts() -> egui::FontDefinitions {
+        let loaded = quota_win::fonts::load().expect("the Windows fonts");
+        let mut definitions = egui::FontDefinitions::empty();
+        for (name, bytes, index) in [
+            ("Segoe UI", loaded.segoe, 0),
+            (
+                "Microsoft YaHei UI / SimHei",
+                Some(loaded.cjk),
+                loaded.cjk_index,
+            ),
+            ("System Mono", loaded.consolas, 0),
+            ("Segoe UI Semibold", loaded.segoe_semibold, 0),
+            ("Microsoft YaHei UI Bold", loaded.cjk_bold, 1),
+            ("Bahnschrift", loaded.bahnschrift, 0),
+        ] {
+            if let Some(bytes) = bytes {
+                definitions.font_data.insert(
+                    name.into(),
+                    std::sync::Arc::new(egui::FontData {
+                        index,
+                        ..egui::FontData::from_static(bytes)
+                    }),
+                );
+            }
+        }
+        let proportional = definitions
+            .families
+            .get_mut(&egui::FontFamily::Proportional)
+            .expect("the proportional family");
+        if loaded.segoe.is_some() {
+            proportional.push("Segoe UI".into());
+        }
+        proportional.push("Microsoft YaHei UI / SimHei".into());
+        let mut monospace = proportional.clone();
+        let mut semibold = proportional.clone();
+        let mut numbers = proportional.clone();
+        if loaded.consolas.is_some() {
+            monospace.insert(0, "System Mono".into());
+        }
+        if loaded.cjk_bold.is_some() {
+            semibold.insert(0, "Microsoft YaHei UI Bold".into());
+        }
+        if loaded.segoe_semibold.is_some() {
+            semibold.insert(0, "Segoe UI Semibold".into());
+        }
+        if loaded.bahnschrift.is_some() {
+            numbers.insert(0, "Bahnschrift".into());
+        }
+        definitions
+            .families
+            .insert(egui::FontFamily::Monospace, monospace);
+        definitions
+            .families
+            .insert(egui::FontFamily::Name("Semibold".into()), semibold);
+        definitions
+            .families
+            .insert(egui::FontFamily::Name("Numbers".into()), numbers);
+        definitions
+    }
+
+    /// Every glyph the widget painted, with the space it actually occupies.
+    fn inks(output: &egui::FullOutput) -> Vec<(String, Rect, Rect)> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if !text.galley.text().trim().is_empty() => Some((
+                    text.galley.text().to_owned(),
+                    Rect::from_min_size(text.pos, text.galley.size()),
+                    shape.clip_rect,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn overlap(a: Rect, b: Rect) -> bool {
+        let both = a.intersect(b);
+        // A hairline of contact is not an overlap; a readable area is.
+        both.width() > 0.5 && both.height() > 0.5
+    }
+
+    fn demo_model() -> Model {
+        let mut model = Model::for_test();
+        let mut accounts: Vec<quota_core::QuotaSnapshot> = serde_json::from_str(include_str!(
+            "../../../../crates/quota-adapters/tests/fixtures/display/ledger-snapshots.v1.json"
+        ))
+        .unwrap();
+        let now = Utc::now();
+        for row in &mut accounts {
+            if let Some(observed) = row.observed_at {
+                let offset = now - observed;
+                row.observed_at = Some(now);
+                for meter in &mut row.meters {
+                    if let quota_core::Reset::At { at } = &mut meter.reset {
+                        *at += offset;
+                    }
+                }
+            }
+        }
+        model.demo_display = Default::default();
+        model
+            .demo_display
+            .reconcile(&model.display_catalog(&accounts));
+        model.mock_batch.accounts = accounts;
+        model
+    }
+
+    fn visible_rows(model: &Model) -> usize {
+        let snapshots = model.visible_accounts();
+        let catalog = model.display_catalog(&snapshots);
+        let config = model.active_display_config();
+        resolve_display_items(&snapshots, &catalog, config)
+            .into_iter()
+            .filter(ResolvedDisplayItem::visible_in_widget)
+            .count()
+    }
+
+    /// The user's ruling on the HUD, measured rather than asserted in prose: at
+    /// the three logical widths the design names, at 150%, no two labels share
+    /// space, nothing leaves the window, and nothing is painted into the row
+    /// above or below the one it belongs to.
+    #[test]
+    fn the_widget_paints_no_label_over_another_and_no_row_over_its_neighbour() {
+        let mut model = demo_model();
+        for (width, height) in [(252_u32, 158_u32), (330, 184), (428, 208)] {
+            for toolbar in [false, true] {
+                model.appearance.widget.width = width;
+                model.appearance.widget.height = height;
+                model.widget_toolbar = toolbar;
+                model.widget_columns = model.next_widget_columns();
+                let where_ = format!("{width}x{height} toolbar={toolbar}");
+
+                let ctx = egui::Context::default();
+                ctx.set_fonts(fonts());
+                ctx.set_style(crate::ui::style(&model.theme));
+                ctx.set_pixels_per_point(1.5);
+                let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width as f32, height as f32));
+                let mut run = || {
+                    let mut actions = Vec::new();
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut actions),
+                    )
+                };
+                // Three passes, so the layout has settled before it is measured.
+                run();
+                run();
+                let output = run();
+
+                let grid = widget_grid(
+                    width as f32,
+                    height as f32,
+                    toolbar,
+                    model.widget_columns.iter().count(),
+                    visible_rows(&model),
+                );
+                let viewport_bottom = grid.body_top + grid.viewport_h;
+                let whole_rows = (grid.viewport_h / grid.row_h).floor() as usize;
+
+                let all = inks(&output);
+                assert!(!all.is_empty(), "{where_}: the widget painted no text");
+                for (index, (text, rect, clip)) in all.iter().enumerate() {
+                    assert!(
+                        screen.expand(0.5).contains_rect(*rect),
+                        "{where_}: {text:?} leaves the window at {rect:?}"
+                    );
+                    // A row that is not on screen is not a row that overlaps.
+                    if rect.top() >= viewport_bottom - 0.5 {
+                        continue;
+                    }
+                    assert!(
+                        clip.expand(2.0).contains_rect(*rect),
+                        "{where_}: {text:?} is cut by its clip rect {clip:?} at {rect:?}"
+                    );
+                    let row = ((rect.center().y - grid.body_top) / grid.row_h).floor();
+                    if rect.bottom() > grid.body_top {
+                        assert!(
+                            row >= 0.0
+                                && row < whole_rows as f32
+                                && rect.top() >= grid.body_top + row * grid.row_h - 2.0
+                                && rect.bottom()
+                                    <= grid.body_top + (row + 1.0) * grid.row_h + 2.0,
+                            "{where_}: {text:?} at {rect:?} is outside its row (row {row} of {whole_rows}, row height {})",
+                            grid.row_h
+                        );
+                    }
+                    for (other, other_rect, _) in all.iter().skip(index + 1) {
+                        if other_rect.top() >= viewport_bottom - 0.5 {
+                            continue;
+                        }
+                        assert!(
+                            !overlap(*rect, *other_rect),
+                            "{where_}: {text:?} and {other:?} overlap ({rect:?} vs {other_rect:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The window shows whole rows or none: a row cut by the bottom edge is a
+    /// reading nobody can read.
+    #[test]
+    fn a_row_is_whole_or_absent_at_every_size() {
+        for height in [66.0_f32, 84.0, 158.0, 184.0, 208.0, 420.0] {
+            for width in [252.0_f32, 330.0, 428.0] {
+                for rows in 0..9_usize {
+                    for toolbar in [false, true] {
+                        let grid = widget_grid(width, height, toolbar, 2, rows);
+                        let body = height - grid.body_top - grid.pad_bottom;
+                        assert!(
+                            grid.viewport_h <= body + 0.01,
+                            "{width}x{height} rows={rows}: viewport {} exceeds the body {body}",
+                            grid.viewport_h
+                        );
+                        if grid.cue_h > 0.0 {
+                            let whole = (grid.viewport_h / grid.row_h).floor();
+                            assert!(
+                                (grid.viewport_h - whole * grid.row_h).abs() < 0.01,
+                                "{width}x{height} rows={rows}: viewport {} is not a whole number of {} rows",
+                                grid.viewport_h,
+                                grid.row_h
+                            );
+                            assert!(
+                                grid.viewport_h + grid.cue_h <= body + 0.01,
+                                "{width}x{height} rows={rows}: the strip falls outside the body"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// One rate-limited account, with or without an observation on record: 5h at
+    /// 0% and 1w at 32%, the row the recovered 252px build drew as two dashes.
+    fn rate_limited_model(observed: bool) -> Model {
+        let mut model = Model::for_test();
+        let mut accounts: Vec<quota_core::QuotaSnapshot> = serde_json::from_str(include_str!(
+            "../../../../crates/quota-adapters/tests/fixtures/display/ledger-snapshots.v1.json"
+        ))
+        .unwrap();
+        let now = Utc::now();
+        for row in &mut accounts {
+            if let Some(at) = row.observed_at {
+                let offset = now - at;
+                row.observed_at = Some(now);
+                for meter in &mut row.meters {
+                    if let quota_core::Reset::At { at } = &mut meter.reset {
+                        *at += offset;
+                    }
+                }
+            }
+        }
+        let mut account = accounts
+            .into_iter()
+            .find(|row| row.account.id == "opencode-go-app")
+            .expect("the account with a 5h and a 1w window");
+        account.status = quota_core::Status::RateLimited;
+        account.observed_at = observed.then_some(now);
+        for meter in &mut account.meters {
+            match meter.id.as_str() {
+                "5h" => meter.limit = quota_core::Limit::Ratio { remaining_percent: 0.0 },
+                "1w" => meter.limit = quota_core::Limit::Ratio { remaining_percent: 32.0 },
+                _ => {}
+            }
+        }
+        let accounts = vec![account];
+        model.demo_display = Default::default();
+        model.demo_display.reconcile(&model.display_catalog(&accounts));
+        model.mock_batch.accounts = accounts;
+        model
+    }
+
+    /// A throttled account with an observation on record keeps that observation
+    /// on screen; one with nothing on record keeps the placeholder. The original
+    /// failure drew both as dashes, so the two readings were indistinguishable
+    /// from a window the account does not have.
+    #[test]
+    fn a_rate_limited_account_keeps_the_last_observation_it_has_evidence_for() {
+        for observed in [true, false] {
+            let mut model = rate_limited_model(observed);
+            model.appearance.widget.width = 252;
+            model.appearance.widget.height = 158;
+            model.widget_toolbar = false;
+            model.widget_columns = model.next_widget_columns();
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts());
+            ctx.set_style(crate::ui::style(&model.theme));
+            ctx.set_pixels_per_point(1.5);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(252.0, 158.0));
+            let mut run = || {
+                let mut actions = Vec::new();
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut actions),
+                )
+            };
+            run();
+            run();
+            let output = run();
+            let texts: Vec<String> = inks(&output)
+                .into_iter()
+                .map(|(text, _, _)| text)
+                .collect();
+            if observed {
+                assert!(texts.iter().any(|text| text == "0%"), "{texts:?}");
+                assert!(texts.iter().any(|text| text == "32%"), "{texts:?}");
+                assert!(!texts.iter().any(|text| text == format::DASH), "{texts:?}");
+            } else {
+                assert!(texts.iter().any(|text| text == format::DASH), "{texts:?}");
+            }
         }
     }
 }

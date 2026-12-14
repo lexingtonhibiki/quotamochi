@@ -11,9 +11,9 @@ use windows_sys::Win32::{
     Graphics::{
         Dwm::DwmSetWindowAttribute,
         Gdi::{
-            GetDC, GetMonitorInfoW, MonitorFromRect, MonitorFromWindow, ReleaseDC,
-            SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO,
-            MONITOR_DEFAULTTONEAREST,
+            CreateEllipticRgn, DeleteObject, GetDC, GetMonitorInfoW, MonitorFromRect,
+            MonitorFromWindow, ReleaseDC, SetDIBitsToDevice, SetWindowRgn, BITMAPINFO,
+            BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
     },
     UI::{
@@ -25,6 +25,47 @@ use windows_sys::Win32::{
         WindowsAndMessaging::*,
     },
 };
+
+pub fn application_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
+    let png = include_bytes!("../../../assets/icon.png");
+    let mut decoder = png::Decoder::new(io::Cursor::new(png.as_slice()));
+    decoder.set_transformations(
+        png::Transformations::normalize_to_color8() | png::Transformations::ALPHA,
+    );
+    let mut reader = decoder.read_info().ok()?;
+    let mut pixels = vec![0; reader.output_buffer_size()?];
+    let frame = reader.next_frame(&mut pixels).ok()?;
+    if frame.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    pixels.truncate(frame.buffer_size());
+    Some((pixels, frame.width, frame.height))
+}
+
+pub fn set_elliptical_window_region(hwnd: HWND, size: Option<(i32, i32)>) -> bool {
+    unsafe {
+        let region = match size {
+            Some((width, height)) if width > 0 && height > 0 => {
+                let region = CreateEllipticRgn(0, 0, width, height);
+                if region.is_null() {
+                    return false;
+                }
+                region
+            }
+            Some(_) => return false,
+            None => ptr::null_mut(),
+        };
+        if SetWindowRgn(hwnd, region, 1) != 0 {
+            // On success Windows owns the region.
+            true
+        } else {
+            if !region.is_null() {
+                DeleteObject(region);
+            }
+            false
+        }
+    }
+}
 
 pub fn set_always_on_top(hwnd: HWND, top: bool) {
     unsafe {

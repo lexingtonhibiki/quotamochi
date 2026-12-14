@@ -1,0 +1,210 @@
+/* QuotaMochi · 设计令牌（总稿 §3）
+ * 分层：[data-mode] 决定亮/暗两套独立调校；[data-material] 只覆盖材质差异
+ * （圆角倍率、条形、刻度、粒子形状）。宿主主题的 accent / bg / surface 由
+ * store.js 写在 --accent / --bg / --surface 上，其余令牌不随宿主漂移。
+ */
+
+/* ---------- 亮面 · 瓷 ---------- */
+:root,
+[data-mode="light"] {
+  --bg: #F4F3EF;
+  --surface: #FBFAF7;
+  --raised: #FFFFFF;
+  --sunken: #ECEAE4;
+  --ink: #17181B;
+  --ink-2: #55585F;
+  --ink-3: #8A8D93;
+  --hairline: rgba(23, 24, 27, .10);
+  --hairline-strong: rgba(23, 24, 27, .18);
+  --accent: #2F55E4;
+  --accent-ink: #FFFFFF;
+  --shadow-1: 0 1px 2px rgba(20, 22, 26, .06);
+  --shadow-2: 0 8px 24px rgba(20, 22, 26, .10), 0 1px 2px rgba(20, 22, 26, .06);
+  --overlay-fill: rgba(251, 250, 247, .94);
+
+  /* 状态色：账号色与特效不得占用 */
+  --low: #9A5B00;
+  --critical: #C2361F;
+  --exhausted-fill: rgba(194, 54, 31, .10);
+  --exhausted-line: rgba(194, 54, 31, .22);
+  --stale-fill: rgba(23, 24, 27, .04);
+  --stale-line: rgba(23, 24, 27, .08);
+  --ok: #2E7D32;
+
+  /* 特效：亮面只用普通 alpha 混合，不用叠加发光 */
+  --fx-ember: #9A4A12;
+  --fx-core: #FFFFFF;
+  --fx-halo: #C2361F;
+  --fx-ink-mix: 0.35;
+  --fx-glow: 0;
+
+  --hover: rgba(23, 24, 27, .04);
+  --press: rgba(23, 24, 27, .08);
+}
+
+/* ---------- 暗面 · 墨 ---------- */
+[data-mode="dark"] {
+  --bg: #0B0D11;
+  --surface: #12151B;
+  --raised: #181C23;
+  --sunken: #080A0D;
+  --ink: #ECEEF2;
+  --ink-2: #A3A9B4;
+  --ink-3: #6E7581;
+  --hairline: rgba(236, 238, 242, .08);
+  --hairline-strong: rgba(236, 238, 242, .16);
+  --accent: #8EA6FF;
+  --accent-ink: #0B0D11;
+  --shadow-1: none;
+  --shadow-2: inset 0 1px 0 rgba(255, 255, 255, .04);
+  --overlay-fill: rgba(18, 21, 27, .92);
+
+  --low: #F0B23E;
+  --critical: #FF6B57;
+  --exhausted-fill: rgba(255, 107, 87, .10);
+  --exhausted-line: rgba(255, 107, 87, .24);
+  --stale-fill: rgba(236, 238, 242, .04);
+  --stale-line: rgba(236, 238, 242, .10);
+  --ok: #6FD98A;
+
+  --fx-ember: #FF9A3C;
+  --fx-core: #FFF3DC;
+  --fx-halo: #FF5A36;
+  --fx-ink-mix: 0;
+  --fx-glow: 1;
+
+  --hover: rgba(236, 238, 242, .06);
+  --press: rgba(236, 238, 242, .10);
+}
+
+/* ---------- 字体与数字 ---------- */
+:root {
+  --font-text: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC",
+    "Noto Sans SC", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI",
+    "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-num: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+
+  --t-display: 34px;
+  --t-h1: 20px;
+  --t-h2: 15px;
+  --t-body: 13px;
+  --t-value: 15px;
+  --t-meta: 12px;
+  --t-micro: 11px;
+
+  --s-1: 4px;
+  --s-2: 8px;
+  --s-3: 12px;
+  --s-4: 16px;
+  --s-5: 20px;
+  --s-6: 24px;
+  --s-8: 32px;
+  --s-10: 40px;
+
+  --r-control: 6px;
+  --r-card: 10px;
+  --r-panel: 14px;
+  --r-pill: 999px;
+
+  --topbar-h: 48px;
+
+  /* 动效令牌 */
+  --ease-press: cubic-bezier(.2, 0, 0, 1);
+  --ease-base: cubic-bezier(.05, .7, .1, 1);
+  --ease-squish: cubic-bezier(.34, 1.36, .64, 1);
+  --ease-ghost: cubic-bezier(.4, 0, .2, 1);
+  --d-press: 80ms;
+  --d-fast: 140ms;
+  --d-base: 220ms;
+  --d-slow: 360ms;
+  --d-ghost-hold: 160ms;
+  --d-ghost: 600ms;
+}
+
+/* ---------- 材质预设：只覆盖变量 ---------- */
+[data-material="porcelain"] {
+  --radius-scale: 1;
+  --bar-h: 6px;
+  --bar-radius: 3px;
+  --bar-ticks: 0;
+  --bar-capsule: 0;
+  --particle: chip;
+}
+[data-material="telemetry"] {
+  --radius-scale: .6;
+  --bar-h: 6px;
+  --bar-radius: 1px;
+  --bar-ticks: 1;
+  --bar-capsule: 0;
+  --particle: spark;
+}
+[data-material="mochi"] {
+  --radius-scale: 1.4;
+  --bar-h: 8px;
+  --bar-radius: 999px;
+  --bar-ticks: 0;
+  --bar-capsule: 1;
+  --particle: drop;
+}
+[data-material="swiss"] {
+  --radius-scale: .2;
+  --bar-h: 6px;
+  --bar-radius: 0px;
+  --bar-ticks: 1;
+  --bar-capsule: 0;
+  --particle: pixel;
+}
+
+/* 材质只改圆角倍率：卡片、面板、控件都走同一组基准圆角 */
+[data-material] {
+  --r-control: calc(6px * var(--radius-scale));
+  --r-card: calc(10px * var(--radius-scale));
+  --r-panel: calc(14px * var(--radius-scale));
+}
+
+/* ---------- 账号色板（10 对，避开琥珀与朱红） ---------- */
+:root {
+  --acct-indigo: #3651D6;
+  --acct-sky: #1769C2;
+  --acct-teal: #0B7676;
+  --acct-pine: #2E7D32;
+  --acct-moss: #5A7A12;
+  --acct-violet: #6A43D9;
+  --acct-rose: #B8235A;
+  --acct-chestnut: #8F4A2B;
+  --acct-stone: #4B5563;
+  --acct-ink: #23262B;
+}
+[data-mode="dark"] {
+  --acct-indigo: #8EA2FF;
+  --acct-sky: #6CB8FF;
+  --acct-teal: #4FD1C5;
+  --acct-pine: #6FD98A;
+  --acct-moss: #B5DB5C;
+  --acct-violet: #B79CFF;
+  --acct-rose: #FF8DB5;
+  --acct-chestnut: #F0A97F;
+  --acct-stone: #AEB7C4;
+  --acct-ink: #E6E8EC;
+}
+
+/* ---------- 减少动态 ---------- */
+[data-motion="reduced"] {
+  --d-press: 0ms;
+  --d-fast: 0ms;
+  --d-base: 0ms;
+  --d-slow: 0ms;
+  --d-ghost-hold: 0ms;
+  --d-ghost: 0ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) {
+    --d-press: 0ms;
+    --d-fast: 0ms;
+    --d-base: 0ms;
+    --d-slow: 0ms;
+    --d-ghost-hold: 0ms;
+    --d-ghost: 0ms;
+  }
+}

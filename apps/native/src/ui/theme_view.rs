@@ -1252,6 +1252,7 @@ fn rgb_tone(
 fn preset_controls(ui: &mut Ui, preset: &mut EffectPreset, actions: &mut Vec<Action>, p: Palette, background: &str) {
     ui.horizontal_wrapped(|ui| {
         for (style, name) in [
+            (ParticleStyle::Trail, text("扣血残影", "Afterglow")),
             (ParticleStyle::Sparks, text("火花", "Sparks")),
             (ParticleStyle::Embers, text("余烬", "Embers")),
             (ParticleStyle::Pixels, text("像素", "Pixels")),

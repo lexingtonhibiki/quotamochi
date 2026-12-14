@@ -12,6 +12,7 @@
   !define OUTPUT_FILE "..\dist\QuotaMochi-${APP_VERSION}-windows-x86_64-setup.exe"
 !endif
 !define APP_EXE "ai-quota-native.exe"
+!define WEB_EXE "quotamochi-web-host.exe"
 !define TUI_EXE "ai-quota-tui.exe"
 !define CLI_EXE "aqd.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_REG_ID}"
@@ -40,7 +41,7 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "QuotaMochi contributors"
 !define MUI_LANGDLL_REGISTRY_KEY "${UNINSTALL_KEY}"
 !define MUI_LANGDLL_REGISTRY_VALUENAME "InstallerLanguage"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
-!define MUI_FINISHPAGE_RUN_PARAMETERS "--dashboard"
+!define MUI_FINISHPAGE_RUN_PARAMETERS "--web-dashboard"
 !define MUI_FINISHPAGE_RUN_TEXT "$(StartClient)"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -100,6 +101,7 @@ Section "$(CoreTitle)" SecCore
   copy_files:
   SetOutPath "$INSTDIR"
   File "..\target\release\${APP_EXE}"
+  File "..\target\release\${WEB_EXE}"
   File "..\target\release\${CLI_EXE}"
   File "..\assets\icon.ico"
   File "..\LICENSE"
@@ -113,7 +115,7 @@ Section "$(CoreTitle)" SecCore
     !insertmacro DeleteShortcuts "AI Quota Dashboard" "AI Quota TUI"
   shortcuts:
   CreateDirectory "$SMPROGRAMS\${APP_NAME}"
-  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--dashboard" "$INSTDIR\icon.ico"
+  CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--web-dashboard" "$INSTDIR\icon.ico"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\${APP_NAME} (悬浮窗).lnk" "$INSTDIR\${APP_EXE}" "--widget" "$INSTDIR\icon.ico"
   CreateShortCut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe"
 
@@ -133,7 +135,7 @@ Section "$(TuiTitle)" SecTui
 SectionEnd
 
 Section "$(DesktopTitle)" SecDesktop
-  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--dashboard" "$INSTDIR\icon.ico"
+  CreateShortCut "$DESKTOP\${APP_NAME}.lnk" "$INSTDIR\${APP_EXE}" "--web-dashboard" "$INSTDIR\icon.ico"
 SectionEnd
 
 Section /o "$(AutostartTitle)" SecAutostart
@@ -195,6 +197,7 @@ Section "Uninstall"
   SetOutPath "$TEMP"
   ClearErrors
   Delete "$INSTDIR\${APP_EXE}"
+  Delete "$INSTDIR\${WEB_EXE}"
   Delete "$INSTDIR\${TUI_EXE}"
   Delete "$INSTDIR\icon.ico"
   Delete "$INSTDIR\LICENSE"

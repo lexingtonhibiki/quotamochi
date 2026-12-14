@@ -94,6 +94,8 @@ cd QuotaMochi-1.2.0-linux-x86_64
 
 账号设置、规范化的额度快照及外观设置保存在本机。Windows 上粘贴的密钥由凭据管理器保管。通过环境变量接入时，配置只保存变量名。额度采集连接你配置的数据源。开启版本检查后，应用读取 GitHub 的公开发行版本，可按需打开发布页。
 
+Windows 主窗口按需启动 WebView2，无法启动时会打开原生界面。托盘和悬浮窗始终独立运行。
+
 如果它对你有帮助，欢迎到 [GitHub 点个 Star](https://github.com/lexingtonhibiki/quotamochi)，让更多人找到它。问题和建议可提交到 [Issues](https://github.com/lexingtonhibiki/quotamochi/issues)。
 
 [从源码构建](README.md#build-from-source) · [Apache-2.0 开源协议](LICENSE) · [第三方许可](THIRD-PARTY-NOTICES.txt)

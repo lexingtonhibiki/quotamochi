@@ -100,11 +100,11 @@ Account settings, normalized quota samples, and appearance settings stay on your
 
 ## Build from source
 
-Use Rust 1.92 or newer. Windows needs the MSVC C++ build tools and Windows SDK. Linux needs a C compiler and system linker.
+Use Rust 1.92 or newer. Windows needs the MSVC C++ build tools and Windows SDK. The main window uses the WebView2 Runtime and falls back to the native view if it cannot start. The floating widget and tray use the native renderer independently. Linux needs a C compiler and system linker.
 
 ```powershell
 cargo test --locked --release --workspace
-cargo build --locked --release -p ai-quota-native -p ai-quota-tui -p aqd
+cargo build --locked --release -p ai-quota-native -p quotamochi-web-host -p ai-quota-tui -p aqd
 New-Item -ItemType Directory -Path dist -Force
 makensis installer/ai-quota-native.nsi
 ```

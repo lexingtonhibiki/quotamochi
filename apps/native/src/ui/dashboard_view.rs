@@ -21,7 +21,6 @@ use super::{
     ledger::{
         self, item_severity, observed_label, short_time, status_label, RowStyle,
     },
-    ring,
     tokens::{font, number, semibold, Palette},
     widgets::problem_hint,
     Action,
@@ -1162,8 +1161,12 @@ fn details(
     .inner
 }
 
-/// One tile per window: the ring with the share that is left, the reading in
-/// full beside it, and when it comes back.
+/// One tile per window: the reading in full, when it comes back, and a thin bar
+/// carrying the share that is left.
+///
+/// The bar replaces the ring this strip used to draw: a ring spends the tile's
+/// height on a shape and leaves the number small, while the bar keeps the number
+/// at full size and still says how much is left at a glance.
 fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &RowStyle<'_>) {
     let p = style.p;
     let account = item.snapshot;
@@ -1181,12 +1184,7 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
         ui.painter().rect_filled(tile, 5.0, p.canvas);
         ui.painter()
             .rect_stroke(tile, 5.0, Stroke::new(px(ui), p.line), StrokeKind::Inside);
-        let side = (tile.height() - 20.0).clamp(24.0, 46.0);
-        let ring_rect = Rect::from_min_size(
-            pos2(tile.left() + 10.0, tile.center().y - side * 0.5),
-            vec2(side, side),
-        );
-        let text_left = ring_rect.right() + 12.0;
+        let text_left = tile.left() + 12.0;
         let text_right = tile.right() - 12.0;
         let head = Rect::from_min_max(
             pos2(text_left, tile.top() + 8.0),
@@ -1194,9 +1192,15 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
         );
         let body = Rect::from_min_max(
             pos2(text_left, tile.top() + 26.0),
-            pos2(text_right.max(text_left + 10.0), tile.bottom() - 10.0),
+            pos2(text_right.max(text_left + 10.0), tile.bottom() - 12.0),
         );
-        let tint = ring::window_tint(key, p);
+        let bar = super::meter::aligned(
+            ui,
+            Rect::from_min_max(
+                pos2(text_left, tile.bottom() - 9.0),
+                pos2(text_right.max(text_left + 10.0), tile.bottom() - 5.0),
+            ),
+        );
         text(
             ui,
             head,
@@ -1206,19 +1210,7 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
             p.secondary,
         );
         let Some(meter) = meter else {
-            ring::paint(
-                ui,
-                ring_rect,
-                &ring::Ring {
-                    kind: ring::RingKind::Missing,
-                    ratio: None,
-                    arc: p.tertiary,
-                    base: tint.gamma_multiply(0.50),
-                    center: "—",
-                    center_font: ring::center_font(side, false),
-                    center_color: p.tertiary,
-                },
-            );
+            super::meter::paint_absent(ui, bar, p.tertiary);
             text(
                 ui,
                 body,
@@ -1229,27 +1221,25 @@ fn paint_glance(ui: &Ui, strip: Rect, item: &ResolvedDisplayItem<'_>, style: &Ro
             );
             continue;
         };
-        let (kind, arc, center, center_color) = style.ring_reading(account, meter);
         let cached = account.status != Status::Healthy;
-        ring::paint(
-            ui,
-            ring_rect,
-            &ring::Ring {
-                kind,
-                ratio: percentage(&meter.limit),
-                arc,
-                base: if cached {
-                    tint.gamma_multiply(0.32)
-                } else {
-                    tint.gamma_multiply(0.55)
-                },
-                center: &center,
-                center_font: ring::center_font(side, center.is_ascii()),
-                center_color,
-            },
-        );
-        // The ring carries the share; the line beside it carries the amount, so
-        // a window that reports both never makes the reader choose.
+        let remaining = percentage(&meter.limit);
+        super::meter::paint_track(ui, bar, p, false);
+        if let Some(left) = remaining {
+            let fill = if cached {
+                p.tertiary
+            } else {
+                style.quota_color(left)
+            };
+            super::meter::paint_fill(ui, bar, left, fill, false);
+            if let Some(change) = style.change(account, meter).filter(|_| style.show_recent) {
+                ledger::recent_track(ui, bar, left, change.percent, style.show_used, p);
+            }
+            if !cached {
+                super::meter::paint_edge(ui, bar, left, fill, 2.0);
+            }
+        }
+        // The bar carries the share; the line above it carries the amount, so a
+        // window that reports both never makes the reader choose.
         let numerical = match &meter.limit {
             Limit::Amount {
                 remaining,

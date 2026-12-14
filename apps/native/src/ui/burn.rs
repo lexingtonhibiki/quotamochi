@@ -12,7 +12,15 @@ mod sparks;
 #[allow(unused_imports)]
 pub use balance::paint_balance_debit;
 
-pub const METERS: [&str; 6] = ["5h", "1w", "gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly"];
+pub const METERS: [&str; 7] = [
+    "5h",
+    "1w",
+    "1m",
+    "gemini-5h",
+    "gemini-weekly",
+    "3p-5h",
+    "3p-weekly",
+];
 pub type AccountHeat = [Option<Heat>; METERS.len()];
 /// How long one auditioned burn stays on screen.
 pub const HOLD: Duration = Duration::from_millis(3600);
@@ -76,10 +84,12 @@ pub struct Heat {
     first_ignition: Instant,
     level: Level,
     from: f32,
+    consumed: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Motion {
+    consumed: f32,
     level: Level,
     alpha: f32,
     elapsed: f32,
@@ -189,15 +199,22 @@ impl PreviewSample {
 }
 
 impl Heat {
-    pub fn new(previous: Option<Self>, now: Instant, level: Level, hold: Duration, _consumed: f64) -> Self {
+    pub fn new(previous: Option<Self>, now: Instant, level: Level, hold: Duration, consumed: f64) -> Self {
         let live = previous.filter(|old| now < old.ends_at);
         Self {
+            consumed: consumed.clamp(0.0, 100.0) as f32,
             changed_at: now,
             ends_at: now + hold,
             first_ignition: live.map_or(now, |old| old.first_ignition),
             level,
             from: live.and_then(|old| old.motion(now)).map_or(0.35, |motion| motion.alpha),
         }
+    }
+
+    /// The gear this heat settled in, so a header can name the fastest one
+    /// without reaching into the envelope.
+    pub fn level(self) -> Level {
+        self.level
     }
 
     pub fn motion(self, now: Instant) -> Option<Motion> {
@@ -209,6 +226,7 @@ impl Heat {
         let ignition = self.from + (1.0 - self.from) * (elapsed / 0.18).min(1.0);
         let cool = (remaining.as_secs_f32() / 0.60).min(1.0);
         Some(Motion {
+            consumed: self.consumed,
             level: self.level,
             alpha: ignition * cool,
             elapsed,
@@ -218,19 +236,22 @@ impl Heat {
     }
 }
 
+/// The raw-rate gates of one window (design §7.1).
+///
+/// The shared tiers are weighted by the window first, so the same drop reads
+/// higher on 5h than on 1w, and the sensitivity divides them: 200% ignites at
+/// half the rate, 50% at twice it.
 pub fn thresholds(window: WindowKey, sensitivity: u16) -> Option<[f32; 3]> {
-    // A short window reacts to half the percentage-point rate of a weekly window.
-    let factor = match window {
-        WindowKey::FiveHours => 0.5,
-        WindowKey::Week => 1.0,
-        WindowKey::Month => return None,
-    } * 100.0 / f32::from(sensitivity.max(1));
-    Some([0.03 * factor, 0.35 * factor, 1.50 * factor])
+    Some(super::rate::thresholds_for(window, sensitivity))
 }
 
 fn rate_level(window: WindowKey, rate: f32, sensitivity: u16) -> Option<Level> {
-    Level::ALL.into_iter().zip(thresholds(window, sensitivity)?)
-        .rev().find_map(|(level, at)| (rate >= at).then_some(level))
+    let gates = thresholds(window, sensitivity)?;
+    Level::ALL
+        .into_iter()
+        .zip(gates)
+        .rev()
+        .find_map(|(level, at)| (rate >= at).then_some(level))
 }
 
 /// The window a meter belongs to, so every caller treats 5h as the fast one.
@@ -238,6 +259,7 @@ pub fn window_for(meter_id: &str) -> Option<WindowKey> {
     match meter_id {
         "5h" | "gemini-5h" | "3p-5h" => Some(WindowKey::FiveHours),
         "1w" | "gemini-weekly" | "3p-weekly" => Some(WindowKey::Week),
+        "1m" => Some(WindowKey::Month),
         _ => None,
     }
 }
@@ -333,7 +355,7 @@ fn core_color(light: bool) -> Color32 {
     }
 }
 
-fn unit(v: Vec2) -> Vec2 {
+pub(super) fn unit(v: Vec2) -> Vec2 {
     let len = v.length();
     if len > 1e-4 {
         v / len
@@ -354,6 +376,11 @@ fn jitter(seed: usize, channel: u32) -> f32 {
 }
 
 impl Motion {
+    /// The gear this motion is in, so a bar can colour its edge by rate.
+    pub fn level(self) -> Level {
+        self.level
+    }
+
     fn palette(preset: &EffectPreset, light: bool) -> [[u8; 3]; 3] {
         if light && preset.colors == EffectPreset::WARM_COLORS {
             [[217, 130, 26], [224, 96, 36], [214, 63, 68]]
@@ -409,7 +436,7 @@ pub fn paint_quota(
         ui,
         clip,
         pos2(head, track.center().y),
-        Some(track),
+        track,
         anchor,
         account_id,
         motion,
@@ -419,49 +446,14 @@ pub fn paint_quota(
     );
 }
 
-/// The same burn on a ring: the head sits where the arc ends, so the ring and
-/// the bar express one consumption sample the same way.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_ring(
-    ui: &Ui,
-    center: Pos2,
-    radius: f32,
-    ratio: f64,
-    anchor: Option<QuotaAnchor>,
-    account_id: &str,
-    motion: Motion,
-    preset: &EffectPreset,
-    light: bool,
-    reduced: bool,
-) {
-    let clip = Rect::from_center_size(center, vec2(radius, radius) * 2.0 + vec2(6.0, 6.0))
-        .intersect(ui.clip_rect());
-    if !ratio.is_finite() || radius < 2.0 || !ui.is_rect_visible(clip) {
-        return;
-    }
-    let origin = super::ring::head_at(center, radius, ratio);
-    paint_head(
-        ui,
-        clip,
-        origin,
-        None,
-        anchor,
-        account_id,
-        motion,
-        preset,
-        light,
-        reduced,
-    );
-}
-
-/// The one brush behind both readings: the head mark, the light the reading
+/// The one brush behind every reading: the head mark, the light the reading
 /// takes from it, and the particles that leave it.
 #[allow(clippy::too_many_arguments)]
 fn paint_head(
     ui: &Ui,
     clip: Rect,
     origin: Pos2,
-    track: Option<Rect>,
+    track: Rect,
     anchor: Option<QuotaAnchor>,
     account_id: &str,
     motion: Motion,
@@ -477,25 +469,24 @@ fn paint_head(
 
     if !animated {
         ui.ctx().request_repaint_after(motion.remaining);
-        match track {
-            Some(track) => {
-                painter
-                    .with_clip_rect(track.intersect(clip))
-                    .rect_filled(
-                        Rect::from_center_size(origin, vec2(2.0, track.height())),
-                        1.0,
-                        tier,
-                    );
-            }
-            None => {
-                painter.circle_filled(origin, 1.6, tier);
-            }
-        }
+        painter
+            .with_clip_rect(track.intersect(clip))
+            .rect_filled(
+                Rect::from_center_size(origin, vec2(2.0, track.height())),
+                1.0,
+                tier,
+            );
         return;
     }
 
     ui.ctx().data_mut(|data| data.insert_temp(Id::new(VISIBLE_BURN), true));
 
+    // The gap is measured in percentage points, never amplified by intensity.
+    let decay = ((motion.elapsed - 0.30) * 1000.0 / f32::from(preset.trail_millis.max(1))).clamp(0.0, 1.0);
+    let end = (origin.x + track.width() * motion.consumed * 0.01 * (1.0-decay).powi(2)).min(track.right());
+    if end > origin.x {
+        painter.rect_filled(Rect::from_min_max(pos2(origin.x, track.top()),pos2(end, track.bottom())),0.0,lerp_color(tier,hot,0.34));
+    }
     let raw = f32::from(preset.intensity) / 100.0;
     let gain = (0.82 + 0.26 * raw.clamp(0.0, 1.5)).clamp(0.70, 1.35);
     let envelope = (motion.alpha * (0.45 + 0.55 * raw.clamp(0.0, 1.0).sqrt())).clamp(0.0, 1.0);
@@ -507,36 +498,33 @@ fn paint_head(
     ui.ctx()
         .request_repaint_after(Duration::from_millis(repaint).min(motion.remaining));
 
-    if let Some(track) = track {
-        // Afterglow: the fill behind the head cools from the tier colour back to warm.
-        let warm = Motion::warm_color(preset, light);
-        let tail = ([9.0_f32, 14.0, 20.0][motion.level.index()] * gain)
-            .min((origin.x - track.left()).max(0.0));
-        if tail > 0.5 {
-            let steps = 5usize;
-            let seg = tail / steps as f32;
-            let tail_painter = painter.with_clip_rect(track.intersect(clip));
-            for step in 0..steps {
-                let frac = (step as f32 + 0.5) / steps as f32;
-                let right = origin.x - step as f32 * seg;
-                tail_painter.rect_filled(
-                    Rect::from_min_max(
-                        pos2(right - seg - 0.25, track.top()),
-                        pos2(right, track.bottom()),
-                    ),
-                    0.0,
-                    lerp_color(tier, warm, frac)
-                        .gamma_multiply(((1.0 - frac).powf(1.8) * 0.55 * envelope).clamp(0.0, 0.75)),
-                );
-            }
+    // Afterglow: the fill behind the head cools from the tier colour back to warm.
+    let warm = Motion::warm_color(preset, light);
+    let tail = ([9.0_f32, 14.0, 20.0][motion.level.index()] * gain)
+        .min((origin.x - track.left()).max(0.0));
+    if tail > 0.5 {
+        let steps = 5usize;
+        let seg = tail / steps as f32;
+        let tail_painter = painter.with_clip_rect(track.intersect(clip));
+        for step in 0..steps {
+            let frac = (step as f32 + 0.5) / steps as f32;
+            let right = origin.x - step as f32 * seg;
+            tail_painter.rect_filled(
+                Rect::from_min_max(
+                    pos2(right - seg - 0.25, track.top()),
+                    pos2(right, track.bottom()),
+                ),
+                0.0,
+                lerp_color(tier, warm, frac)
+                    .gamma_multiply(((1.0 - frac).powf(1.8) * 0.55 * envelope).clamp(0.0, 0.75)),
+            );
         }
-        painter
-            .with_clip_rect(track.intersect(clip))
-            .rect_filled(Rect::from_center_size(origin, vec2(2.0, track.height())), 1.0, tier);
-    } else {
-        painter.circle_filled(origin, 1.8, lerp_color(tier, hot, 0.35));
     }
+    painter
+        .with_clip_rect(track.intersect(clip))
+        .rect_filled(Rect::from_center_size(origin, vec2(2.0, track.height())), 1.0, tier);
 
+    // The burn only reaches a reading through a track.
     if let Some(anchor) = anchor {
         paint_reading(ui, anchor, origin, tier, hot, flash, envelope);
     }
@@ -556,7 +544,7 @@ fn paint_head(
         return;
     }
 
-    let free = ui.painter();
+    let free = ui.painter().with_clip_rect(track.expand2(vec2(0.0, 3.0)).intersect(clip));
     if !spill || !ui.clip_rect().contains(origin) {
         free.extend(shapes);
         return;
@@ -643,19 +631,57 @@ mod tests {
 
     #[test]
     fn sensitivity_moves_the_gate_without_treating_a_short_sample_as_a_burn() {
+        // The gates are the design's tiers divided by the window weight and by
+        // the sensitivity: 5h at 1x is 0.05 / 0.33 / 1.0 percentage points a
+        // minute, 1w is the same tiers over 0.4.
         assert_eq!(level_for_sample("5h", 0.12, 60, 100), Some(Level::Warm));
-        assert_eq!(level_for_sample("5h", 0.12, 60, 250), Some(Level::Hot));
-        assert_eq!(level_for_sample("5h", 0.196, 333, 100), Some(Level::Warm));
+        assert_eq!(level_for_sample("5h", 0.12, 60, 250), Some(Level::Warm));
+        assert_eq!(level_for_sample("5h", 0.35, 60, 250), Some(Level::Hot));
+        assert_eq!(level_for_sample("5h", 0.196, 333, 100), None);
         assert_eq!(level_for_sample("1w", 0.065, 333, 100), None);
         assert_eq!(level_for_sample("5h", 0.04, 333, 100), None);
         assert_eq!(level_for_sample("5h", 4.5, 60, 100), Some(Level::Blaze));
         assert_eq!(level_for_sample("5h", 4.5, 10, 100), Some(Level::Blaze));
         assert_eq!(level_for_sample("5h", 4.5, 9, 100), None);
-        assert_eq!(level_for_sample("gemini-5h", 0.028, 60, 100), Some(Level::Warm));
+        assert_eq!(level_for_sample("gemini-5h", 0.028, 60, 100), None);
         assert_eq!(level_for_sample("gemini-weekly", 0.028, 60, 100), None);
-        assert_eq!(level_for_sample("3p-5h", 0.90, 60, 100), Some(Level::Blaze));
+        assert_eq!(level_for_sample("3p-5h", 0.90, 60, 100), Some(Level::Hot));
         assert_eq!(level_for_sample("3p-weekly", 0.90, 60, 100), Some(Level::Hot));
         assert_eq!(level_for_sample("credits", 40.0, 60, 250), None);
+    }
+
+    #[test]
+    fn the_same_drop_reads_higher_on_a_short_window() {
+        // 0.5 points a minute: a gear up on 5h, one gear down on 1w.
+        assert_eq!(level_for_sample("5h", 0.5, 60, 100), Some(Level::Hot));
+        assert_eq!(level_for_sample("1w", 0.5, 60, 100), Some(Level::Warm));
+        // The monthly window is the slowest to react of all three.
+        assert_eq!(level_for_sample("5h", 0.15, 60, 100), Some(Level::Warm));
+        assert_eq!(level_for_sample("1m", 0.15, 60, 100), None);
+    }
+
+    #[test]
+    fn the_gates_are_the_shared_tiers_over_the_window_weight() {
+        let close = |a: [f32; 3], b: [f32; 3]| {
+            a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-5)
+        };
+        assert!(close(
+            thresholds(WindowKey::FiveHours, 100).unwrap(),
+            [0.05, 0.33, 1.0]
+        ));
+        assert!(close(
+            thresholds(WindowKey::Week, 100).unwrap(),
+            [0.125, 0.825, 2.5]
+        ));
+        assert!(close(
+            thresholds(WindowKey::Month, 100).unwrap(),
+            [0.2, 1.32, 4.0]
+        ));
+        // Sensitivity divides the gates, so 2x ignites at half the rate.
+        assert!(close(
+            thresholds(WindowKey::FiveHours, 200).unwrap(),
+            [0.025, 0.165, 0.5]
+        ));
     }
 
     #[test]
@@ -700,7 +726,8 @@ mod tests {
         assert_eq!(sample.stage, None);
         assert_eq!(sample.rate(WindowKey::FiveHours), Some(4.5));
         let motion = blaze.motion(WindowKey::Week, moved + Duration::from_secs(2), 100).unwrap();
-        assert_eq!(motion.level, Level::Hot);
+        // 4.5 points a minute on 5h is 0.75 on the weekly window: one gear down.
+        assert_eq!(motion.level, Level::Warm);
         assert!(blaze.motion(WindowKey::FiveHours, moved + HOLD, 100).is_none());
         let restarted = Preview::scrub(Some(blaze), moved + HOLD, 0.6);
         assert_eq!(restarted.start, moved + HOLD);

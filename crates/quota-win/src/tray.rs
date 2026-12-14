@@ -191,7 +191,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         CALLBACK => {
             if let Some(state) = state.as_ref() {
                 let command = match l as u32 {
-                    WM_LBUTTONUP => Some(Command::Show(View::Dashboard)),
+                    WM_LBUTTONUP => Some(Command::WebDashboard),
                     WM_RBUTTONUP => popup(hwnd, state.english.load(Ordering::Relaxed)),
                     _ => None,
                 };
@@ -214,20 +214,20 @@ unsafe fn popup(hwnd: HWND, english: bool) -> Option<Command> {
         (
             "打开额度总览",
             "Open dashboard",
-            Command::Show(View::Dashboard),
+            Command::WebDashboard,
         ),
         ("打开悬浮窗", "Open widget", Command::Show(View::Widget)),
         (
             "外观与设置",
             "Appearance & settings",
-            Command::Show(View::WidgetSettings),
+            Command::WebPage(View::WidgetSettings),
         ),
         ("立即换主题", "Rotate theme now", Command::RotateTheme),
         ("暂停或恢复动效", "Pause or resume effects", Command::SnoozeBurn),
         (
             "账号与数据源",
             "Accounts & connections",
-            Command::Show(View::Accounts),
+            Command::WebPage(View::Accounts),
         ),
         (
             "悬浮窗纯显示 · 禁止按键唤醒",
