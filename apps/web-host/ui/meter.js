@@ -90,7 +90,7 @@
     o = o || {};
     var s = QM.S.settings;
     var valueText = w.remainingText || (w.pct == null ? '—' : F.percentText(w.pct) + '%');
-    var parts = /^(.*?)(%| tokens| 次| credits)$/.exec(valueText);
+    var parts = /^(.*?)(%| tokens| 次| credits| req)$/.exec(valueText);
     var main = parts ? parts[1] : valueText;
     var unit = parts ? parts[2] : '';
     var timeText = w.resetText || '—';

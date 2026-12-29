@@ -949,17 +949,20 @@ impl RowStyle<'_> {
             }
         }
 
-        let edge = match state {
-            WindowState::Critical | WindowState::Exhausted => p.critical,
-            WindowState::Low => p.warning,
+        let (edge, edge_width) = match state {
+            WindowState::Critical | WindowState::Exhausted => (p.critical, 2.0),
+            WindowState::Low => (p.warning, 2.0),
             _ => match motion.map(|motion| motion.level()) {
-                Some(burn::Level::Blaze) => p.critical,
-                Some(burn::Level::Hot) => p.warning,
-                _ => p.ink,
+                Some(burn::Level::Blaze) => (p.critical, 2.0),
+                Some(burn::Level::Hot) => (p.warning, 2.0),
+                _ => (
+                    p.ink.gamma_multiply(if p.light { 0.38 } else { 0.65 }),
+                    1.5,
+                ),
             },
         };
         if !degraded {
-            super::meter::paint_edge(ui, bar, display_ratio, edge, 2.0);
+            super::meter::paint_edge(ui, bar, display_ratio, edge, edge_width);
             if let Some((secs, frac)) = forecast {
                 // The forecast keeps its mark inside the track and its estimate
                 // behind a hover on that mark alone, so nothing ever covers the
@@ -1377,5 +1380,122 @@ mod tests {
         assert!(recent_usage(&old, &new, &new.meters[0], now).is_none());
         assert_eq!(compact_time(2 * 3600 + 17 * 60), "2h17m");
         assert_eq!(compact_time(4 * 86400 + 22 * 3600), "4d22h");
+    }
+
+    #[test]
+    fn rest_edge_uses_subtle_needle_and_preserves_full_saturation_on_low_and_critical() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 2, 1, 0, 0).unwrap();
+        let make_account = |remaining: f64| {
+            let mut account = Batch::demo_at(now).accounts.remove(0);
+            account.source = Source::Live;
+            account.status = Status::Healthy;
+            account.observed_at = Some(now);
+            account.meters[0].id = "5h".into();
+            account.meters[0].limit = Limit::Ratio {
+                remaining_percent: remaining,
+            };
+            account.meters[0].reset = Reset::At {
+                at: now + TimeDelta::hours(2),
+            };
+            account
+        };
+        let render = |theme: &Theme, remaining: f64| {
+            let p = Palette::new(theme);
+            let appearance = Appearance::default();
+            let account = make_account(remaining);
+            let style = RowStyle {
+                p,
+                theme,
+                appearance: &appearance,
+                now,
+                show_used: false,
+                compact: true,
+                show_reset: false,
+                recent: None,
+                show_recent: false,
+                heat: None,
+                preview: None,
+                reduce_motion: true,
+                balance_debits: None,
+            };
+            let ctx = egui::Context::default();
+            let mut defs = egui::FontDefinitions::default();
+            let proportional = defs.families[&egui::FontFamily::Proportional].clone();
+            defs.families
+                .insert(egui::FontFamily::Name("Numbers".into()), proportional.clone());
+            defs.families
+                .insert(egui::FontFamily::Name("Semibold".into()), proportional);
+            ctx.set_fonts(defs);
+            ctx.set_pixels_per_point(1.0);
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(80.0, 22.0));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        style.edge_cell(
+                            ui,
+                            rect,
+                            &account,
+                            WindowKey::FiveHours,
+                            Some(&account.meters[0]),
+                            CellForm::Narrow,
+                        );
+                    });
+                },
+            );
+            (p, output.shapes)
+        };
+
+        let light_theme = crate::ui::default_theme();
+        let (p_light, light_rest) = render(&light_theme, 80.0);
+        let expected_light = p_light.ink.gamma_multiply(0.38);
+        assert!(
+            light_rest.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Rect(r) if r.fill == expected_light && (r.rect.width() - 1.5).abs() < 0.05
+            )),
+            "expected subtle 1.5px light rest needle {expected_light:?}"
+        );
+        // Must NOT draw solid 100% p.ink block at rest in Light mode.
+        assert!(!light_rest.iter().any(|s| matches!(
+            &s.shape,
+            egui::Shape::Rect(r) if r.fill == p_light.ink && r.rect.height() <= 4.0
+        )));
+
+        let dark_theme = crate::ui::preset_theme(
+            quota_core::config::StudioPreset::Graphite,
+            &light_theme,
+            &quota_core::config::ThemeRotation::default(),
+        );
+        let (p_dark, dark_rest) = render(&dark_theme, 80.0);
+        let expected_dark = p_dark.ink.gamma_multiply(0.65);
+        assert!(
+            dark_rest.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Rect(r) if r.fill == expected_dark && (r.rect.width() - 1.5).abs() < 0.05
+            )),
+            "expected subtle 1.5px dark rest needle {expected_dark:?}"
+        );
+
+        let (p_low, low_shapes) = render(&light_theme, 20.0);
+        assert!(
+            low_shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Rect(r) if r.fill == p_low.warning && (r.rect.width() - 2.0).abs() < 0.05
+            )),
+            "expected full-saturation 2.0px warning edge on Low"
+        );
+
+        let (p_crit, crit_shapes) = render(&light_theme, 5.0);
+        assert!(
+            crit_shapes.iter().any(|s| matches!(
+                &s.shape,
+                egui::Shape::Rect(r) if r.fill == p_crit.critical && (r.rect.width() - 2.0).abs() < 0.05
+            )),
+            "expected full-saturation 2.0px critical edge on Critical"
+        );
     }
 }

@@ -7,29 +7,41 @@
 /* ---------- 亮面 · 瓷 ---------- */
 :root,
 [data-mode="light"] {
-  --bg: #F4F3EF;
-  --surface: #FBFAF7;
-  --raised: #FFFFFF;
-  --sunken: #ECEAE4;
+  color-scheme: light;
+  --bg: #F5F3EE;
+  --surface: #FFFFFF;
+  --raised: #F8F7F4;
+  --elevated: #FFFFFF;
+  --sunken: #ECEAE3;
   --ink: #17181B;
-  --ink-2: #55585F;
-  --ink-3: #8A8D93;
-  --hairline: rgba(23, 24, 27, .10);
-  --hairline-strong: rgba(23, 24, 27, .18);
+  --ink-2: #434750;
+  --ink-3: #7A7E87;
+  --hairline: rgba(23, 24, 27, .08);
+  --hairline-strong: rgba(23, 24, 27, .15);
   --accent: #2F55E4;
   --accent-ink: #FFFFFF;
-  --shadow-1: 0 1px 2px rgba(20, 22, 26, .06);
-  --shadow-2: 0 8px 24px rgba(20, 22, 26, .10), 0 1px 2px rgba(20, 22, 26, .06);
-  --overlay-fill: rgba(251, 250, 247, .94);
+  --shadow-card: 0 1px 3px rgba(20, 22, 26, .05);
+  --shadow-1: 0 1px 2px rgba(20, 22, 26, .07);
+  --shadow-2: 0 10px 28px rgba(20, 22, 26, .11), 0 1px 3px rgba(20, 22, 26, .06);
+  --overlay-fill: rgba(255, 255, 255, .95);
 
   /* 状态色：账号色与特效不得占用 */
   --low: #9A5B00;
+  --low-fill: rgba(154, 91, 0, .10);
+  --low-line: rgba(154, 91, 0, .24);
   --critical: #C2361F;
   --exhausted-fill: rgba(194, 54, 31, .10);
-  --exhausted-line: rgba(194, 54, 31, .22);
+  --exhausted-line: rgba(194, 54, 31, .24);
   --stale-fill: rgba(23, 24, 27, .04);
-  --stale-line: rgba(23, 24, 27, .08);
-  --ok: #2E7D32;
+  --stale-line: rgba(23, 24, 27, .09);
+  --ok: #1E7A46;
+  --ok-fill: rgba(30, 122, 70, .10);
+  --ok-line: rgba(30, 122, 70, .22);
+
+  /* 积分池品牌强调色（亮面可读） */
+  --cp-openai: #0D8568;
+  --cp-workbuddy: #0B8A73;
+  --cp-trae: #158A4E;
 
   /* 特效：亮面只用普通 alpha 混合，不用叠加发光 */
   --fx-ember: #9A4A12;
@@ -44,28 +56,39 @@
 
 /* ---------- 暗面 · 墨 ---------- */
 [data-mode="dark"] {
+  color-scheme: dark;
   --bg: #0B0D11;
   --surface: #12151B;
-  --raised: #181C23;
+  --raised: #191D25;
+  --elevated: #202530;
   --sunken: #080A0D;
   --ink: #ECEEF2;
-  --ink-2: #A3A9B4;
-  --ink-3: #6E7581;
-  --hairline: rgba(236, 238, 242, .08);
+  --ink-2: #A5ACB7;
+  --ink-3: #717885;
+  --hairline: rgba(236, 238, 242, .09);
   --hairline-strong: rgba(236, 238, 242, .16);
   --accent: #8EA6FF;
   --accent-ink: #0B0D11;
-  --shadow-1: none;
-  --shadow-2: inset 0 1px 0 rgba(255, 255, 255, .04);
-  --overlay-fill: rgba(18, 21, 27, .92);
+  --shadow-card: inset 0 1px 0 rgba(255, 255, 255, .04), 0 4px 16px rgba(0, 0, 0, .22);
+  --shadow-1: 0 1px 2px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .04);
+  --shadow-2: inset 0 1px 0 rgba(255, 255, 255, .05), 0 12px 32px rgba(0, 0, 0, .42);
+  --overlay-fill: rgba(18, 21, 27, .94);
 
   --low: #F0B23E;
+  --low-fill: rgba(240, 178, 62, .14);
+  --low-line: rgba(240, 178, 62, .30);
   --critical: #FF6B57;
-  --exhausted-fill: rgba(255, 107, 87, .10);
-  --exhausted-line: rgba(255, 107, 87, .24);
+  --exhausted-fill: rgba(255, 107, 87, .12);
+  --exhausted-line: rgba(255, 107, 87, .28);
   --stale-fill: rgba(236, 238, 242, .04);
-  --stale-line: rgba(236, 238, 242, .10);
+  --stale-line: rgba(236, 238, 242, .11);
   --ok: #6FD98A;
+  --ok-fill: rgba(111, 217, 138, .12);
+  --ok-line: rgba(111, 217, 138, .26);
+
+  --cp-openai: #34D3A8;
+  --cp-workbuddy: #2BDAB8;
+  --cp-trae: #3AE28B;
 
   --fx-ember: #FF9A3C;
   --fx-core: #FFF3DC;

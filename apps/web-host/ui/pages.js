@@ -78,7 +78,6 @@
       '<div class="mode-switch" role="group" aria-label="' + U.esc(QM.t('chrome.mode.hint')) + '">' +
       modeButton('light', S.mode === 'light') +
       modeButton('dark', S.mode === 'dark') +
-      modeButton('system', false) +
       '</div>' +
       '<button type="button" class="btn btn-ghost btn-sm" id="btn-refresh"' +
       ' aria-label="' + U.esc(QM.t('chrome.refresh')) + '" title="' + U.esc(QM.t('chrome.refresh')) + '">' +
@@ -99,7 +98,7 @@
       '</div>';
   }
 
-  /* 亮 / 暗 / 系统：宽屏显示文字，窄屏只留图标；aria-label 与 title 始终是完整名称。 */
+  /* 亮 / 暗：宽屏显示文字，窄屏只留图标；aria-label 与 title 始终是完整名称。 */
   function modeButton(mode, pressed) {
     var label = QM.t('chrome.mode.' + mode);
     var mark = {
@@ -107,12 +106,9 @@
         '<path d="M8 1.8v1.9M8 12.3v1.9M1.8 8h1.9M12.3 8h1.9M3.6 3.6l1.3 1.3M11.1 11.1l1.3 1.3M3.6 12.4l1.3-1.3M11.1 4.9l1.3-1.3"' +
         ' fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>',
       dark: '<path d="M12.6 9.9A5 5 0 0 1 6.1 3.4a5 5 0 1 0 6.5 6.5Z" fill="none" stroke="currentColor"' +
-        ' stroke-width="1.3" stroke-linejoin="round"/>',
-      system: '<circle cx="8" cy="8" r="5" fill="none" stroke="currentColor" stroke-width="1.3"/>' +
-        '<path d="M8 3v10a5 5 0 0 0 0-10Z" fill="currentColor"/>'
+        ' stroke-width="1.3" stroke-linejoin="round"/>'
     }[mode];
     return '<button type="button" data-mode-pick="' + mode + '"' +
-      (mode === 'system' ? ' aria-disabled="true"' : '') +
       ' aria-pressed="' + (pressed ? 'true' : 'false') + '"' +
       ' aria-label="' + U.esc(label) + '" title="' + U.esc(label) + '">' +
       '<svg class="mode-mark" viewBox="0 0 16 16" aria-hidden="true" focusable="false">' + mark + '</svg>' +
@@ -123,21 +119,19 @@
     var el = $('topbar');
     if (!el) return;
     var focused = document.activeElement;
-    var keepFocus = focused && el.contains(focused) && focused.id;
+    var focusId = (focused && el.contains(focused) && focused.id &&
+      focused.matches && focused.matches(':focus-visible')) ? focused.id : null;
     el.innerHTML = topbarHtml();
-    if (keepFocus) {
-      var again = document.getElementById(keepFocus);
-      if (again) again.focus();
+    if (focusId) {
+      var again = document.getElementById(focusId);
+      if (again) again.focus({ preventScroll: true });
     }
   }
 
   /* ---------- 外观切换 ---------- */
 
   function pickMode(mode) {
-    if (mode === 'system') {
-      QM.toast({ text: QM.t('chrome.mode.systemHint'), ms: 6000 });
-      return;
-    }
+    if (mode !== 'light' && mode !== 'dark') return;
     var material = QM.S.material;
     var preset = mode === 'light' ? (LIGHT_FOR[material] || 'paper') : (DARK_FOR[material] || 'graphite');
     QM.api.applyPreset(preset).then(function (ok) {
@@ -174,7 +168,7 @@
 
   /* ---------- 页面切换 ---------- */
 
-  function showPage(id) {
+  function showPage(id, moveFocus) {
     if (PAGES.indexOf(id) < 0) return;
     if (id !== 'theme') QM.S.audition = null;
     QM.S.page = id;
@@ -193,8 +187,10 @@
       }
     });
     render();
-    var tab = $('tab-' + id);
-    if (tab) tab.focus({ preventScroll: true });
+    if (moveFocus) {
+      var tab = $('tab-' + id);
+      if (tab) tab.focus({ preventScroll: true });
+    }
   }
 
   function editing(pageId) {
@@ -234,7 +230,7 @@
     if (topbar) {
       topbar.addEventListener('click', function (event) {
         var tab = event.target.closest('[data-page]');
-        if (tab) { showPage(tab.getAttribute('data-page')); return; }
+        if (tab) { showPage(tab.getAttribute('data-page'), false); return; }
         var mode = event.target.closest('[data-mode-pick]');
         if (mode) { pickMode(mode.getAttribute('data-mode-pick')); return; }
         if (event.target.closest('#btn-refresh')) { QM.api.refresh(null); return; }
@@ -252,7 +248,7 @@
         else if (event.key === 'End') next = PAGES[PAGES.length - 1];
         if (!next) return;
         event.preventDefault();
-        showPage(next);
+        showPage(next, true);
       });
     }
 

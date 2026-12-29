@@ -29,7 +29,11 @@ mod widgets;
 pub(crate) use ledger::recent_usage;
 pub(crate) use widgets::problem_hint;
 pub use tokens::{color, default_theme, migrate_stock_threshold, preset_name, preset_theme, style, PRESETS};
-pub(crate) use widget_view::{drag_area as widget_drag_area, draw_docked, draw_widget_motion};
+pub(crate) use widget_view::{
+    drag_area as widget_drag_area, draw_docked_model, draw_widget_motion,
+};
+#[cfg(test)]
+pub(crate) use widget_view::draw_docked;
 
 use chrome::{at, brand, hit, icon_button, icon_label_button, pill, rule, tab, text, Icon};
 use tokens::{semibold, Palette};

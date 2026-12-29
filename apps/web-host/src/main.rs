@@ -5,10 +5,20 @@ fn main() {}
 
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod credits;
 
 #[cfg(windows)]
 fn main() -> std::process::ExitCode {
-    match windows::run() {
+    let result = if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--credit-grants" | "--credit-reader")
+    ) {
+        credits::run()
+    } else {
+        windows::run()
+    };
+    match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("{error}");

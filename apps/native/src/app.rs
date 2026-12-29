@@ -42,7 +42,7 @@ use winit::{
 
 pub use crate::model::Model;
 use crate::{
-    appearance::{self, Appearance, Background, WIDGET_MAX, WIDGET_MIN},
+    appearance::{self, Appearance, Background},
     effects::EffectPreset,
     i18n,
     model::{discover_local_accounts, update_legacy_gog_label, BrowserLogin, Notice, NoticeKind, ThemeDraft},
@@ -53,6 +53,7 @@ use crate::{
 };
 
 mod dashboard;
+mod grants;
 
 type Reply = mpsc::SyncSender<Result<(), String>>;
 
@@ -71,6 +72,7 @@ impl Request {
 }
 
 enum Event {
+    Credits(String, u64, quota_core::credits::CreditReaderOutcome),
     Request(Request),
     WebRequest(u64, Option<web::HostMessage>),
     SnapshotUpdated(u64, QuotaSnapshot),
@@ -108,7 +110,8 @@ fn connection_problem(code: &str) -> String {
         "opendesign_approval_unavailable" => i18n::text("暂时无法发起 OpenDesign 浏览器授权。请重试，或在其他连接方式中使用已有的额度授权。", "OpenDesign browser authorization is unavailable. Retry or use an existing quota grant under Other connection methods.").into(),
         "opendesign_approval_expired" => i18n::text("这次浏览器授权已过期，请重新点击连接。", "The browser authorization expired. Start the connection again.").into(),
         "opendesign_approval_denied" => i18n::text("浏览器中的授权未获批准。可以重新连接并选择正确的工作区。", "Browser approval was declined. You can retry and choose the correct workspace.").into(),
-        "antigravity_login_required" => i18n::text("本机还没有可用的 Antigravity 登录。请点「通过 Google 登录」，完成后再测试。", "No Antigravity login was found. Choose Sign in with Google, then test again.").into(),
+        "antigravity_timeout" | "antigravity_process_failed" => i18n::text("官方 CLI 未能返回额度。请检查网络并重试。", "The CLI could not return usage. Check the connection and retry.").into(),
+        "antigravity_login_required" => i18n::text("官方 CLI 尚未登录。请打开 Antigravity 登录，完成浏览器授权后再测试。无需粘贴令牌。", "Sign in to the official Antigravity CLI in your browser, then test again. No token is needed.").into(),
         "entitlement_required" => i18n::text("已联系平台，该账号缺少套餐或额度查询权限。", "The account has no eligible plan or quota-reading permission.").into(),
         "timeout" | "network_error" => i18n::text("暂时没有连上用量接口。请检查连接，然后重试。", "Could not reach the quota endpoint. Check the connection and retry.").into(),
         "process_unavailable" => i18n::text("找不到本机程序。请在高级设置选择已安装的可执行文件。", "The local tool was not found. Choose its installed executable in advanced settings.").into(),
@@ -287,6 +290,7 @@ impl BurnSample {
 }
 
 struct App {
+    grants: grants::Sync,
     profile_dir: PathBuf,
     storage: Storage,
     scheduler: Option<SchedulerHost>,
@@ -378,8 +382,7 @@ pub fn run() -> Result<(), String> {
     }
     i18n::set(prefs.language);
     let snapshots = storage.snapshots()?;
-    let audit_events = storage.audit_events()?;
-    let mut model = Model::from_persisted(theme, prefs, configs, snapshots, audit_events);
+    let mut model = Model::from_persisted(theme, prefs, configs, snapshots, Vec::new());
     model.profile_isolated = env::var_os("AI_QUOTA_PROFILE_DIR").is_some();
     model.updates = updates::Updates::load(profile.dir());
     let saved_display = storage.display_config()?.unwrap_or_default();
@@ -449,6 +452,7 @@ pub fn run() -> Result<(), String> {
         .map_err(|error| format!("IPC startup: {error}"))?;
 
     let mut app = App {
+        grants: grants::Sync::load(profile.dir(), &mut model),
         profile_dir: profile.dir().to_path_buf(),
         storage,
         scheduler: None,
@@ -672,6 +676,11 @@ impl App {
             } else if self.web.is_none() {
                 self.model.usage_history = None;
             }
+            if view == View::Accounts {
+                self.model.audit_events = self.storage.audit_events().unwrap_or_default();
+            } else {
+                self.model.audit_events.clear();
+            }
             self.model.system_reduced_motion = quota_win::window::reduce_motion();
             self.model.studio_preview = studio(view).then(|| Preview {
                 start: Instant::now(),
@@ -777,6 +786,13 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn has_visible_window(&self) -> bool {
+        let native_visible = self.active.as_ref().is_some_and(|active| {
+            !active.occluded && active.renderer.window.is_minimized() != Some(true)
+        });
+        native_visible || self.web.is_some()
+    }
+
     fn widget_pos(&self) -> Option<(i32, i32)> {
         self.model.prefs.widget_x.zip(self.model.prefs.widget_y)
     }
@@ -876,8 +892,8 @@ impl App {
             renderer.update_widget_effects(self.model.click_through, base);
             return;
         }
-        let (inside, near) = if !visible {
-            (false, false)
+        let (inside, near, within_mid, cursor) = if !visible {
+            (false, false, false, None)
         } else if WidgetInput::needs_cursor(mode, key_wake) {
             cursor_position()
                 .zip(quota_win::snap::widget_rect(renderer.hwnd_raw()))
@@ -891,11 +907,13 @@ impl App {
                     (
                         contains(0),
                         contains((48.0 * renderer.window.scale_factor()).round() as i32),
+                        contains(WidgetInput::MID_DISTANCE_PX),
+                        Some((x, y)),
                     )
                 })
                 .unwrap_or_default()
         } else {
-            (active.pointer.is_some(), false)
+            (active.pointer.is_some(), false, false, None)
         };
         let pointer = Pointer {
             inside,
@@ -906,7 +924,15 @@ impl App {
                 && widget_wake_chord(),
             busy: self.widget_drag.is_some() || renderer.pointer_down(),
         };
-        let state = self.widget_input.update(mode, key_wake, base, pointer, now);
+        let state = self.widget_input.update_with_cursor(
+            mode,
+            key_wake,
+            base,
+            pointer,
+            within_mid,
+            cursor,
+            now,
+        );
         if !visible {
             self.widget_input.next = None;
         }
@@ -953,6 +979,7 @@ impl App {
         self.widget_input = WidgetInput::default();
         self.widget_drag = None;
         self.active = None;
+        self.model.audit_events.clear();
         if self.web.is_none() {
             self.model.usage_history = None;
         }
@@ -972,6 +999,9 @@ impl App {
         let now = Utc::now();
         if self.model.is_demo() {
             self.model.mock_batch.refresh_demo(now);
+            self.model.refresh_demo_credit_pools(now);
+        } else {
+            self.refresh_credit_pools();
         }
         if let Some(scheduler) = &self.scheduler {
             scheduler.refresh_all(true);
@@ -1517,6 +1547,11 @@ impl App {
             return;
         }
         self.model.demo_open = enabled;
+        if enabled {
+            self.model.refresh_demo_credit_pools(Utc::now());
+        } else {
+            self.refresh_credit_pools();
+        }
         self.model.preview_burn = enabled.then(|| Preview {
             start: Instant::now(),
             playback: Playback::Automatic,
@@ -1659,10 +1694,10 @@ impl App {
             .model
             .widget_columns
             .saved_width(next.widget.unscaled(size.width));
-        next.widget.height = next
-            .widget
-            .unscaled(size.height)
-            .clamp(WIDGET_MIN.1, WIDGET_MAX.1);
+        next.widget.height = self
+            .model
+            .widget_columns
+            .saved_height(next.widget.unscaled(size.height), next.widget.height);
         if next != self.model.appearance {
             match next.save(&self.profile_dir) {
                 Ok(()) => self.model.appearance = next,
@@ -1678,7 +1713,7 @@ impl App {
 
     fn sync_widget_size(&mut self, layout_changed: bool) {
         let columns = self.model.next_widget_columns();
-        let resize = layout_changed || self.model.widget_columns.min_width() != columns.min_width();
+        let resize = layout_changed || self.model.widget_columns != columns;
         self.model.widget_columns = columns;
         if resize {
             self.widget_resize_at = None;
@@ -1931,7 +1966,7 @@ impl App {
             if let Some(dock_frame) = dock_frame {
                 ui::draw_widget_motion(ctx, &self.model, dock_frame);
             } else if let Some(edge) = dock {
-                ui::draw_docked(ctx, edge, &theme, &mut actions);
+                ui::draw_docked_model(ctx, edge, &self.model, &mut actions);
             } else {
                 ui::draw(ctx, view, &mut self.model, &mut actions);
                 burn_visible = ui::burn::was_visible(ctx);
@@ -1946,6 +1981,16 @@ impl App {
                 let now = Instant::now();
                 let visible = !active.occluded && active.renderer.window.is_minimized() != Some(true);
                 active.burn_visible = burn_visible && visible;
+                let logical_width = active
+                    .renderer
+                    .window
+                    .inner_size()
+                    .to_logical::<f32>(
+                        active.renderer.window.scale_factor()
+                            * f64::from(self.model.appearance.widget.scale)
+                            / 100.0,
+                    )
+                    .width;
                 if !visible && dock_frame.is_none() {
                     self.repaint_at = None;
                 } else if dock_frame.is_some() {
@@ -1957,7 +2002,20 @@ impl App {
                     self.repaint_at = None;
                     self.redraw();
                 } else {
-                    self.repaint_at = Some(now + delay.min(Duration::from_secs(30)));
+                    let idle = idle_repaint_delay_for(
+                        view,
+                        &self.model,
+                        logical_width,
+                        Utc::now(),
+                    );
+                    let next_delay = [
+                        (delay != Duration::MAX).then_some(delay),
+                        idle,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min();
+                    self.repaint_at = next_delay.map(|d| now + d);
                 }
                 if pending.is_some() {
                     if let Err(error) = captured {
@@ -2330,6 +2388,10 @@ impl App {
                 ui::Action::SetDemo(enabled) => self.set_demo(enabled),
                 ui::Action::ConnectLocal => {
                     self.model.account_notice = Some(match self.connect_local_accounts() {
+                        Ok(0) if self.antigravity_probe.is_some() => Notice {
+                            kind: NoticeKind::Info,
+                            text: i18n::text("正在验证本机 Antigravity 额度…", "Checking local Antigravity usage…").into(),
+                        },
                         Ok(0) => Notice {
                             kind: NoticeKind::Info,
                             text: crate::i18n::tr(
@@ -2443,7 +2505,29 @@ impl App {
             self.reload_accounts()?;
         }
         self.model.provider_filter = None;
-        if !self
+        // Installation is not proof of a usable login. Probe before adding,
+        // and leave disabled accounts, already-healthy accounts, and explicit CLI profiles alone.
+        let agy = configs.iter().find(|c| c.account.provider == antigravity::PROVIDER && c.harness.is_none());
+        let agy_already_healthy = agy.is_some_and(|c| {
+            c.enabled
+                && self
+                    .model
+                    .configured_snapshots
+                    .get(&c.account.id)
+                    .is_some_and(|snap| snap.status == Status::Healthy)
+        });
+        if self.antigravity_probe.is_none()
+            && !agy_already_healthy
+            && agy.is_none_or(|c| c.enabled && c.account.id == antigravity::LOCAL_ACCOUNT_ID)
+            && antigravity::locate_binary(agy.and_then(|c| c.cli_path.as_deref())).is_some()
+        {
+            self.start_antigravity_probe(false)?;
+            self.model.account_notice = Some(Notice {
+                kind: NoticeKind::Info,
+                text: i18n::text("正在验证本机 Antigravity 额度…", "Checking local Antigravity usage…").into(),
+            });
+        }
+        if self.antigravity_probe.is_none() && !self
             .model
             .configured_configs
             .iter()
@@ -2587,16 +2671,12 @@ impl App {
                     Err(code) => {
                         if pending.from_form {
                             self.model.account_form.antigravity_error = Some(code.into());
-                        } else {
-                            self.model.account_notice = Some(Notice {
-                                kind: NoticeKind::Error,
-                                text: if code == "antigravity_account_conflict" {
-                                    "Antigravity 账号配置在验证期间已变化，请重新连接。".into()
-                                } else {
-                                    "已验证登录，但保存 Antigravity 账号失败。请重试。".into()
-                                },
-                            });
                         }
+                        self.account_error(if code == "antigravity_account_conflict" {
+                            i18n::text("验证期间账号已更改，请重试。", "Account changed during verification. Try again.").into()
+                        } else {
+                            i18n::text("已读到额度，但未能保存账号。请重试。", "Usage verified, but saving failed. Try again.").into()
+                        });
                     }
                 }
             }
@@ -2604,14 +2684,8 @@ impl App {
                 let code = fetch_failure_code(&other);
                 if pending.from_form {
                     self.model.account_form.antigravity_error = Some(code.into());
-                } else {
-                    self.model.account_notice = Some(Notice {
-                        kind: NoticeKind::Error,
-                        text: format!(
-                            "Antigravity 验证失败（{code}）。请检查官方 CLI 安装与登录后重试。"
-                        ),
-                    });
                 }
+                self.account_error(connection_problem(code));
             }
         }
         self.redraw();
@@ -2691,7 +2765,7 @@ impl App {
         let executable = antigravity::locate_binary(path).ok_or_else(|| {
             i18n::tr("请先安装或选择 Antigravity CLI。").to_owned()
         })?;
-        start_local_login(std::process::Command::new(executable).args(["acp", "--login"]))
+        start_local_login(std::process::Command::new(executable).arg("login"))
     }
 
     fn open_codex_login(&self) -> Result<(), String> {
@@ -2870,18 +2944,8 @@ impl App {
         }
         if config.account.provider == antigravity::PROVIDER
             && config.harness.is_none()
-            && self
-                .model
-                .account_form
-                .editing_id
-                .as_deref()
-                .is_some_and(|id| {
-                    self.model
-                        .configured_configs
-                        .iter()
-                        .find(|old| old.account.id.as_str() == id)
-                        .is_some_and(|old| old.cli_path != config.cli_path)
-                })
+            && config.enabled
+            && self.should_probe_antigravity_form()
         {
             if let Err(err) = self.start_antigravity_probe(true) {
                 self.model.account_notice = Some(Notice {
@@ -3162,6 +3226,14 @@ impl App {
         }
     }
 
+    pub(super) fn should_probe_antigravity_form(&self) -> bool {
+        needs_antigravity_probe(
+            &self.model.account_form,
+            &self.model.configured_configs,
+            &self.model.configured_snapshots,
+        )
+    }
+
     fn enqueue(&mut self, event_loop: &ActiveEventLoop, command: Command) {
         self.requests.push_back(Request::new(vec![command], None));
         self.process_requests(event_loop);
@@ -3217,6 +3289,11 @@ impl ApplicationHandler<Event> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Event) {
         match event {
+            Event::Credits(pool_id, id, outcome) => {
+                if self.grants.matches_generation(&pool_id, id) {
+                    self.finish_pool_sync(&pool_id, outcome);
+                }
+            }
             Event::WebRequest(generation, message) => {
                 let Some(dashboard) = self.web.as_mut().filter(|web| web.generation == generation) else {
                     return;
@@ -3297,9 +3374,24 @@ impl ApplicationHandler<Event> for App {
                 if let Some(history) = self.model.usage_history.as_mut() {
                     history.record(&snapshot);
                 }
+                let meters_changed = self
+                    .model
+                    .configured_snapshots
+                    .get(&account_id)
+                    .is_none_or(|old| !same_display_meters(old, &snapshot));
                 self.model.configured_snapshots.insert(account_id, snapshot);
-                self.sync_display();
-                self.model.audit_events = self.storage.audit_events().unwrap_or_default();
+                if meters_changed {
+                    self.sync_display();
+                } else {
+                    self.sync_widget_size(false);
+                }
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.view == View::Accounts)
+                {
+                    self.model.audit_events = self.storage.audit_events().unwrap_or_default();
+                }
                 self.redraw();
             }
             Event::SnapshotUpdated(_, _) => {}
@@ -3435,6 +3527,7 @@ impl ApplicationHandler<Event> for App {
                 }
             }
         }
+        let is_redraw = matches!(event, WindowEvent::RedrawRequested);
         match event {
             WindowEvent::CloseRequested | WindowEvent::Destroyed => {
                 self.close(event_loop);
@@ -3485,11 +3578,21 @@ impl ApplicationHandler<Event> for App {
         if context_menu {
             self.widget_menu(event_loop);
         }
-        self.update_widget_input(Instant::now());
+        if !is_redraw {
+            self.update_widget_input(Instant::now());
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.check_grants();
+        let grants_next = self.grants.next_deadline(
+            self.has_visible_window(),
+            self.model.is_demo(),
+            Utc::now(),
+            Instant::now(),
+        );
         let next = [
+            grants_next,
             self.repaint_at,
             self.widget_resize_at,
             self.widget_input.next,
@@ -3499,6 +3602,82 @@ impl ApplicationHandler<Event> for App {
         .flatten()
         .min();
         event_loop.set_control_flow(next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+}
+
+fn same_display_meters(old: &QuotaSnapshot, new: &QuotaSnapshot) -> bool {
+    old.account.id == new.account.id
+        && old.account.provider == new.account.provider
+        && old.account.alias == new.account.alias
+        && old.source == new.source
+        && old.meters.len() == new.meters.len()
+        && old
+            .meters
+            .iter()
+            .zip(&new.meters)
+            .all(|(a, b)| a.id == b.id && a.kind == b.kind && a.label == b.label)
+}
+
+fn needs_antigravity_probe(
+    form: &crate::model::AccountForm,
+    configured: &[AccountConfig],
+    snapshots: &HashMap<String, QuotaSnapshot>,
+) -> bool {
+    if form.provider != antigravity::PROVIDER
+        || form.harness_kind != crate::model::HarnessKind::None
+        || !form.enabled
+        || !form.agent_source.trim().is_empty()
+    {
+        return false;
+    }
+    let Some(editing_id) = form.editing_id.as_deref() else {
+        return true;
+    };
+    let Some(old) = configured.iter().find(|c| c.account.id == editing_id) else {
+        return true;
+    };
+    let new_cli_path = form.tool_path().map(Path::to_path_buf);
+    let cli_path_changed = old.cli_path != new_cli_path;
+    let reenabling = !old.enabled && form.enabled;
+    let not_healthy = snapshots
+        .get(editing_id)
+        .is_none_or(|snap| snap.status != Status::Healthy);
+    old.harness.is_some() || cli_path_changed || reenabling || not_healthy
+}
+
+fn duration_to_next_minute(now: chrono::DateTime<Utc>) -> Duration {
+    let secs_into_min = now.timestamp().rem_euclid(60) as u64;
+    let subsec_nanos = u64::from(now.timestamp_subsec_nanos().min(999_999_999));
+    let remaining_ns = (60 - secs_into_min) * 1_000_000_000 - subsec_nanos;
+    Duration::from_nanos(remaining_ns).max(Duration::from_secs(1)) + Duration::from_millis(50)
+}
+
+fn widget_shows_expanded_status_line(model: &Model, logical_width: f32) -> bool {
+    if model.appearance.widget.compact_ball || model.is_demo() || model.widget_toolbar {
+        return false;
+    }
+    let cols = model.widget_columns.iter().count().max(1) as f32;
+    let cell = (logical_width - 24.0 - 72.0 - (cols - 1.0) * 8.0) / cols;
+    cell >= 104.0
+}
+
+fn idle_repaint_delay_for(
+    view: View,
+    model: &Model,
+    logical_width: f32,
+    now: chrono::DateTime<Utc>,
+) -> Option<Duration> {
+    match view {
+        View::Widget => {
+            if model.appearance.widget.compact_ball {
+                return None;
+            }
+            let shows_clock = model.appearance.widget.show_reset
+                || widget_shows_expanded_status_line(model, logical_width);
+            shows_clock.then(|| duration_to_next_minute(now))
+        }
+        View::Dashboard => Some(duration_to_next_minute(now)),
+        View::Accounts | View::Theme | View::WidgetSettings => None,
     }
 }
 
@@ -3552,5 +3731,115 @@ mod tests {
             let heat = before_reset.heat("5h", 100, interval, received, None).unwrap();
             assert!(heat.motion(received + before_reset.window_left).is_none());
         }
+    }
+
+    #[test]
+    fn idle_repaint_skips_clock_wakeup_when_no_time_text_is_visible() {
+        let now: chrono::DateTime<Utc> = "2026-12-29T12:00:15.500Z".parse().unwrap();
+        let next = duration_to_next_minute(now);
+        assert_eq!(next, Duration::from_millis(44_550));
+
+        let mut model = Model::for_test();
+        model.demo_open = false;
+        model.appearance.widget.compact_ball = true;
+        model.appearance.widget.show_reset = true;
+        assert_eq!(idle_repaint_delay_for(View::Widget, &model, 56.0, now), None);
+
+        model.appearance.widget.compact_ball = false;
+        model.appearance.widget.show_reset = false;
+        // Narrow 2-column widget without reset countdown needs no idle wakeup.
+        assert_eq!(idle_repaint_delay_for(View::Widget, &model, 252.0, now), None);
+        // Expanded widget displays status_line ("60s · X ago") so it wakes at the minute boundary.
+        assert_eq!(
+            idle_repaint_delay_for(View::Widget, &model, 344.0, now),
+            Some(next)
+        );
+        // Narrow widget with show_reset enabled wakes at the minute boundary.
+        model.appearance.widget.show_reset = true;
+        assert_eq!(
+            idle_repaint_delay_for(View::Widget, &model, 252.0, now),
+            Some(next)
+        );
+        assert_eq!(idle_repaint_delay_for(View::Accounts, &model, 900.0, now), None);
+    }
+
+    #[test]
+    fn antigravity_alias_only_edit_skips_probe_when_healthy() {
+        let config = crate::model::antigravity_account();
+        let mut snap = quota_core::Batch::demo_at(Utc::now()).accounts.remove(0);
+        snap.account = config.account.clone();
+        snap.status = Status::Healthy;
+        let mut snapshots = HashMap::new();
+        snapshots.insert(config.account.id.clone(), snap.clone());
+
+        // New AGY account always probes.
+        let add_form = crate::model::AccountForm::for_add(antigravity::PROVIDER, &[]);
+        assert!(needs_antigravity_probe(&add_form, &[], &snapshots));
+
+        // Alias-only rename on an already-healthy AGY account does NOT probe.
+        let mut edit_form = crate::model::AccountForm::from_config(&config);
+        edit_form.alias = "Work AGY".into();
+        assert!(!needs_antigravity_probe(
+            &edit_form,
+            std::slice::from_ref(&config),
+            &snapshots
+        ));
+
+        // Changing cli_path forces re-probe.
+        let mut path_form = edit_form.clone();
+        path_form.cli_path = r"C:\Tools\agy.exe".into();
+        assert!(needs_antigravity_probe(
+            &path_form,
+            std::slice::from_ref(&config),
+            &snapshots
+        ));
+
+        // Unhealthy AGY account re-probes to recover.
+        let mut broken = snap;
+        broken.status = Status::AuthExpired;
+        snapshots.insert(config.account.id.clone(), broken);
+        assert!(needs_antigravity_probe(
+            &edit_form,
+            std::slice::from_ref(&config),
+            &snapshots
+        ));
+
+        // Disabling never probes.
+        let mut disable_form = edit_form.clone();
+        disable_form.enabled = false;
+        assert!(!needs_antigravity_probe(
+            &disable_form,
+            std::slice::from_ref(&config),
+            &snapshots
+        ));
+
+        // Re-enabling a disabled account probes even if snapshot was Healthy.
+        let mut disabled_cfg = config.clone();
+        disabled_cfg.enabled = false;
+        let mut healthy_snapshots = HashMap::new();
+        let mut ok_snap = quota_core::Batch::demo_at(Utc::now()).accounts.remove(0);
+        ok_snap.account = config.account.clone();
+        ok_snap.status = Status::Healthy;
+        healthy_snapshots.insert(config.account.id.clone(), ok_snap);
+        assert!(needs_antigravity_probe(
+            &edit_form,
+            std::slice::from_ref(&disabled_cfg),
+            &healthy_snapshots
+        ));
+    }
+
+    #[test]
+    fn same_display_meters_detects_schema_changes_but_ignores_value_changes() {
+        let now = Utc::now();
+        let a = quota_core::Batch::demo_at(now).accounts.remove(0);
+        let mut b = a.clone();
+        b.observed_at = Some(now + chrono::TimeDelta::seconds(60));
+        if let quota_core::Limit::Ratio { remaining_percent } = &mut b.meters[0].limit {
+            *remaining_percent = 42.0;
+        }
+        assert!(same_display_meters(&a, &b));
+
+        b.meters[0].id = "1m".into();
+        assert!(!same_display_meters(&a, &b));
     }
 }

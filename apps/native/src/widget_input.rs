@@ -5,6 +5,11 @@ use quota_core::config::WidgetInputMode;
 const SHOW_TOOLBAR: Duration = Duration::from_millis(150);
 const HIDE_TOOLBAR: Duration = Duration::from_millis(300);
 const FADE: Duration = Duration::from_millis(150);
+const POLL_NEAR: Duration = Duration::from_millis(30);
+const POLL_MID: Duration = Duration::from_millis(120);
+const POLL_IDLE: Duration = Duration::from_millis(260);
+/// Stationary grace ticks near the widget (~120 ms at 30 ms cadence) before backing off to idle.
+const NEAR_STATIONARY_TICKS: u8 = 4;
 
 #[derive(Default)]
 pub struct WidgetInput {
@@ -17,6 +22,9 @@ pub struct WidgetInput {
     confirm_until: Option<Instant>,
     wait_for_wake_release: bool,
     opacity: Option<Fade>,
+    last_cursor: Option<(i32, i32)>,
+    last_near: bool,
+    stationary_ticks: u8,
     pub next: Option<Instant>,
 }
 
@@ -49,6 +57,9 @@ pub struct WidgetVisual {
 }
 
 impl WidgetInput {
+    /// Physical-pixel margin around the widget that keeps medium (120 ms) polling when moving.
+    pub const MID_DISTANCE_PX: i32 = 200;
+
     pub fn confirm_passthrough(&mut self, now: Instant, chord_down: bool) {
         self.confirm_until = Some(now + Duration::from_millis(650));
         self.wait_for_wake_release = chord_down;
@@ -61,12 +72,27 @@ impl WidgetInput {
         ) || (mode == WidgetInputMode::PassThrough && key_wake)
     }
 
+    #[cfg(test)]
     pub fn update(
         &mut self,
         mode: WidgetInputMode,
         key_wake: bool,
         base: u8,
         pointer: Pointer,
+        now: Instant,
+    ) -> WidgetVisual {
+        self.update_with_cursor(mode, key_wake, base, pointer, false, None, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_cursor(
+        &mut self,
+        mode: WidgetInputMode,
+        key_wake: bool,
+        base: u8,
+        pointer: Pointer,
+        within_mid: bool,
+        cursor: Option<(i32, i32)>,
         now: Instant,
     ) -> WidgetVisual {
         let interactive = mode == WidgetInputMode::Interactive;
@@ -141,8 +167,46 @@ impl WidgetInput {
                 target
             }
         };
-        let cursor_at = Self::needs_cursor(mode, key_wake).then(|| {
-            now + Duration::from_millis(if pointer.near || self.awake { 30 } else { 120 })
+        let needs_cursor = Self::needs_cursor(mode, key_wake);
+        let stationary = if !needs_cursor {
+            self.last_cursor = None;
+            self.last_near = false;
+            self.stationary_ticks = 0;
+            false
+        } else if pointer.near != self.last_near {
+            self.last_near = pointer.near;
+            self.last_cursor = cursor;
+            self.stationary_ticks = 0;
+            false
+        } else if let Some(pos) = cursor {
+            if self.last_cursor == Some(pos) {
+                self.stationary_ticks = self.stationary_ticks.saturating_add(1);
+                true
+            } else {
+                self.last_cursor = Some(pos);
+                self.stationary_ticks = 0;
+                false
+            }
+        } else {
+            self.last_cursor = None;
+            self.stationary_ticks = 0;
+            false
+        };
+        let cursor_at = needs_cursor.then(|| {
+            let interval = if self.awake || (pointer.inside && pointer.chord) {
+                POLL_NEAR
+            } else if pointer.near {
+                if stationary && self.stationary_ticks >= NEAR_STATIONARY_TICKS {
+                    POLL_IDLE
+                } else {
+                    POLL_NEAR
+                }
+            } else if within_mid && !stationary {
+                POLL_MID
+            } else {
+                POLL_IDLE
+            };
+            now + interval
         });
         let fade_at = (opacity != target).then(|| now + Duration::from_millis(16));
         self.confirm_until = self.confirm_until.filter(|&until| now < until);
@@ -294,5 +358,107 @@ mod tests {
         assert_eq!(state(600, false), 100);
         assert_eq!(state(900, false), 100);
         assert_eq!(state(1050, false), 10);
+    }
+
+    #[test]
+    fn auto_dodge_poll_interval_scales_by_distance_and_stationarity() {
+        assert_eq!(WidgetInput::MID_DISTANCE_PX, 200);
+        let mut input = WidgetInput::default();
+        let auto = WidgetInputMode::AutoDodge;
+        let t0 = Instant::now();
+        let poll_after = |input: &mut WidgetInput, now, near, mid, pos| {
+            input.update_with_cursor(
+                auto,
+                true,
+                90,
+                Pointer {
+                    inside: false,
+                    near,
+                    chord: false,
+                    busy: false,
+                },
+                mid,
+                pos,
+                now,
+            );
+            input.next.unwrap().duration_since(now)
+        };
+
+        // Near (<= 48dp) while moving stays snappy at 30 ms.
+        assert_eq!(poll_after(&mut input, t0, true, true, Some((100, 100))), POLL_NEAR);
+        assert_eq!(
+            poll_after(&mut input, t0 + Duration::from_millis(30), true, true, Some((102, 100))),
+            POLL_NEAR
+        );
+
+        // Moving inside the 200 px mid band polls at 120 ms.
+        let t1 = t0 + Duration::from_millis(60);
+        assert_eq!(poll_after(&mut input, t1, false, true, Some((220, 100))), POLL_MID);
+        assert_eq!(
+            poll_after(&mut input, t1 + Duration::from_millis(120), false, true, Some((225, 100))),
+            POLL_MID
+        );
+
+        // Stationary across ticks inside the mid band backs off to 260 ms.
+        let t2 = t1 + Duration::from_millis(240);
+        assert_eq!(poll_after(&mut input, t2, false, true, Some((225, 100))), POLL_IDLE);
+        // Moving 1 px restores 120 ms immediately.
+        let t3 = t2 + POLL_IDLE;
+        assert_eq!(poll_after(&mut input, t3, false, true, Some((226, 100))), POLL_MID);
+
+        // Far (> 200 px) always polls at 260 ms whether moving or stationary.
+        let t4 = t3 + POLL_MID;
+        assert_eq!(poll_after(&mut input, t4, false, false, Some((800, 600))), POLL_IDLE);
+        assert_eq!(
+            poll_after(&mut input, t4 + POLL_IDLE, false, false, Some((820, 600))),
+            POLL_IDLE
+        );
+
+        // Near (<= 48dp) parked completely motionless backs off after grace ticks,
+        // then snaps straight back to 30 ms on the first pixel of movement.
+        let mut now = t4 + POLL_IDLE * 2;
+        for _ in 0..NEAR_STATIONARY_TICKS {
+            assert_eq!(poll_after(&mut input, now, true, true, Some((110, 110))), POLL_NEAR);
+            now += POLL_NEAR;
+        }
+        assert_eq!(poll_after(&mut input, now, true, true, Some((110, 110))), POLL_IDLE);
+        now += POLL_IDLE;
+        assert_eq!(poll_after(&mut input, now, true, true, Some((111, 110))), POLL_NEAR);
+
+        // Awake widget stays snappy at 30 ms even if cursor is stationary.
+        now += POLL_NEAR;
+        let wake = input.update_with_cursor(
+            auto,
+            true,
+            90,
+            Pointer {
+                inside: true,
+                near: true,
+                chord: true,
+                busy: false,
+            },
+            true,
+            Some((111, 110)),
+            now,
+        );
+        assert!(wake.awake);
+        for _ in 0..6 {
+            now += POLL_NEAR;
+            input.update_with_cursor(
+                auto,
+                true,
+                90,
+                Pointer {
+                    inside: true,
+                    near: true,
+                    chord: false,
+                    busy: false,
+                },
+                true,
+                Some((111, 110)),
+                now,
+            );
+            assert_eq!(input.next.unwrap().duration_since(now), POLL_NEAR);
+        }
     }
 }

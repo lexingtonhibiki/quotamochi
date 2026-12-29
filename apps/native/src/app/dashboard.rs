@@ -183,7 +183,40 @@ fn state(model: &Model, web_editing: bool) -> api::State {
         }),
     };
 
+    let credit_pools = model.active_credit_pools().to_vec();
+    let openai_pool = credit_pools
+        .iter()
+        .find(|pool| pool.pool_id == quota_core::credits::OPENAI_CREDITS_POOL_ID);
+    let openai_grant = if model.is_demo() {
+        None
+    } else {
+        openai_pool
+            .and_then(|pool| quota_core::credits::to_legacy_openai_grant(&pool.evaluated))
+            .or(model.openai_grant)
+    };
+    let openai_sync = openai_pool.map_or_else(
+        || api::OpenaiSync {
+            enabled: false,
+            pending: false,
+            widget: true,
+            error: None,
+        },
+        |pool| api::OpenaiSync {
+            enabled: !model.is_demo() && pool.enabled,
+            pending: !model.is_demo() && pool.pending,
+            widget: pool.widget,
+            error: if model.is_demo() {
+                None
+            } else {
+                pool.error.clone()
+            },
+        },
+    );
+
     api::State {
+        openai_grant,
+        openai_sync,
+        credit_pools,
         api_version: api::API_VERSION,
         now,
         synthetic: model.is_demo(),
@@ -314,6 +347,11 @@ fn account_status(
 fn provider_help(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "opencode-go" => "https://opencode.ai/console",
+        "openai-credits" => "https://platform.openai.com/settings/organization/billing/credit-grants",
+        "workbuddy" | "workbuddy-ai" => "https://www.workbuddy.ai/profile/plans-usage",
+        "workbuddy-cn" => "https://www.workbuddy.cn/profile/plans-usage",
+        "trae" | "trae-ai" | "trae-ai-credits" => "https://www.trae.ai/account-setting#usage",
+        "trae-cn" | "trae-cn-credits" => "https://www.trae.cn/dashboard",
         "codex" => "https://developers.openai.com/codex/auth",
         "opendesign" => "https://open-design.ai/cloud/dashboard",
         "deepseek" => "https://platform.deepseek.com/api_keys",
@@ -680,7 +718,10 @@ impl App {
                 if self.model.usage_history.is_none() && !self.model.is_demo() {
                     self.load_usage_history();
                 }
-                return response(state(&self.model, self.web_account_editor));
+                self.refresh_credit_pools();
+                let mut snapshot = state(&self.model, self.web_account_editor);
+                snapshot.account_operation.pending |= self.antigravity_probe.is_some();
+                return response(snapshot);
             }
             Action::Refresh {
                 account_id: Some(id),
@@ -786,12 +827,7 @@ impl App {
             }
             Action::SaveAccount { draft } => {
                 self.set_web_editor(*draft)?;
-                if self.model.account_form.provider == antigravity::PROVIDER
-                    && self.model.account_form.editing_id.is_none()
-                    && self.model.account_form.harness_kind == api::HarnessKind::None
-                    && self.model.account_form.enabled
-                    && self.model.account_form.agent_source.trim().is_empty()
-                {
+                if self.should_probe_antigravity_form() {
                     self.start_antigravity_probe(true)?;
                 } else {
                     self.save_account_form();
@@ -843,7 +879,8 @@ impl App {
             Action::OpenApproval => return Err("No pending approval".into()),
             Action::CancelAccount => self.end_web_account_editor(),
             Action::ConnectLocal => {
-                return Ok(json!({ "connected": self.connect_local_accounts()? }))
+                let count = self.connect_local_accounts()?;
+                return Ok(json!({ "connected": count, "checkingAntigravity": self.antigravity_probe.is_some() }))
             }
             Action::SetAccountEnabled {
                 account_id,
@@ -854,6 +891,39 @@ impl App {
                 self.delete_account(&account_id);
                 self.account_result()?;
             }
+            Action::SyncOpenaiGrant { interactive } => {
+                self.start_pool_sync(quota_core::credits::OPENAI_CREDITS_POOL_ID, interactive)?;
+            }
+            Action::ConfigureOpenaiGrant { enabled, widget } => {
+                self.configure_pool(quota_core::credits::OPENAI_CREDITS_POOL_ID, enabled, widget)?;
+            }
+            Action::SaveOpenaiGrant {
+                total_cents,
+                remaining_cents,
+            } => {
+                self.save_legacy_openai_grant(total_cents, remaining_cents)?;
+            }
+            Action::SyncCreditPool {
+                pool_id,
+                interactive,
+            } => self.start_pool_sync(&pool_id, interactive)?,
+            Action::CancelCreditPoolSync { pool_id } => self.cancel_pool_sync(&pool_id)?,
+            Action::ConfigureCreditPool {
+                pool_id,
+                enabled,
+                widget,
+            } => self.configure_pool(&pool_id, enabled, widget)?,
+            Action::SaveManualCreditPool {
+                pool_id,
+                total_minor,
+                remaining_minor,
+                lots,
+                clear,
+            } => self.save_manual_pool(&pool_id, total_minor, remaining_minor, lots, clear)?,
+            Action::DisconnectCreditPool {
+                pool_id,
+                clear_record,
+            } => self.disconnect_pool(&pool_id, clear_record)?,
             Action::OpenProviderHelp { provider } => {
                 let url =
                     provider_help(&provider).ok_or_else(|| "No provider help page".to_owned())?;
@@ -983,5 +1053,51 @@ mod tests {
         let value = serde_json::to_string(&state(&model, false)).unwrap();
         assert!(value.contains("projection-fixture"));
         assert!(!value.contains("private-"));
+        assert!(!value.contains("openaiKeyPresent"));
+    }
+
+    #[test]
+    fn state_projects_credit_pools_and_provider_help_urls() {
+        let model = Model::for_test();
+        let projected = state(&model, false);
+        assert_eq!(projected.credit_pools.len(), 3);
+        assert!(projected.openai_grant.is_none());
+        assert!(!projected.openai_sync.enabled);
+        assert_eq!(
+            provider_help("openai-credits"),
+            Some("https://platform.openai.com/settings/organization/billing/credit-grants")
+        );
+        assert_eq!(
+            provider_help("workbuddy"),
+            Some("https://www.workbuddy.ai/profile/plans-usage")
+        );
+        assert_eq!(
+            provider_help("workbuddy-ai"),
+            Some("https://www.workbuddy.ai/profile/plans-usage")
+        );
+        assert_eq!(
+            provider_help("workbuddy-cn"),
+            Some("https://www.workbuddy.cn/profile/plans-usage")
+        );
+        assert_eq!(
+            provider_help("trae"),
+            Some("https://www.trae.ai/account-setting#usage")
+        );
+        assert_eq!(
+            provider_help("trae-ai"),
+            Some("https://www.trae.ai/account-setting#usage")
+        );
+        assert_eq!(
+            provider_help("trae-ai-credits"),
+            Some("https://www.trae.ai/account-setting#usage")
+        );
+        assert_eq!(
+            provider_help("trae-cn"),
+            Some("https://www.trae.cn/dashboard")
+        );
+        assert_eq!(
+            provider_help("trae-cn-credits"),
+            Some("https://www.trae.cn/dashboard")
+        );
     }
 }

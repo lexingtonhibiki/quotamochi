@@ -7,7 +7,13 @@
   gap: var(--s-5);
   align-items: start;
 }
-.overview-col { display: grid; gap: var(--s-4); min-width: 0; }
+.overview-col,
+.overview-right {
+  display: grid;
+  gap: var(--s-4);
+  min-width: 0;
+  align-content: start;
+}
 .ledger-tools { display: flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
 .balance-block { margin-top: var(--s-3); border-top: 1px solid var(--hairline); padding-top: var(--s-2); }
 .balance-row {
@@ -27,13 +33,36 @@
 }
 
 /* ---------- 账号 ---------- */
+#page-accounts:not([hidden]) {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  overflow: hidden;
+  padding-bottom: var(--s-4);
+}
 .accounts {
   display: grid;
+  grid-template-rows: minmax(0, 1fr);
   grid-template-columns: 280px minmax(0, 1fr);
   gap: var(--s-5);
   align-items: start;
+  min-height: 0;
 }
-.accounts-side { position: sticky; top: 0; display: grid; gap: var(--s-3); }
+.accounts-side { display: grid; gap: var(--s-3); padding: 1px 4px 4px 1px; }
+.accounts-side, #account-panel {
+  min-width: 0;
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.accounts-side .sub,
+#account-panel .sub,
+#account-panel .note,
+#account-panel .editor-message,
+#account-panel code {
+  overflow-wrap: anywhere;
+}
+.accounts-side .list-row { gap: var(--s-2); }
 .editor-form { display: grid; gap: var(--s-3); }
 .editor-grid {
   display: grid;
@@ -47,6 +76,7 @@
 .editor-message { font-size: var(--t-meta); color: var(--ink-2); }
 .editor-message[data-kind="error"] { color: var(--critical); }
 .editor-message[data-kind="success"] { color: var(--ok); }
+.editor-message[data-kind="warn"] { color: var(--low); }
 .subtabs { display: inline-flex; gap: 2px; padding: 2px; background: var(--sunken); border-radius: var(--r-control); }
 .subtabs button {
   height: 22px;
@@ -56,7 +86,11 @@
   font-weight: 600;
   color: var(--ink-2);
 }
-.subtabs button[aria-pressed="true"] { background: var(--raised); color: var(--ink); }
+.subtabs button[aria-pressed="true"] {
+  background: var(--elevated);
+  color: var(--ink);
+  box-shadow: var(--shadow-1);
+}
 .wait-state {
   display: grid;
   gap: var(--s-2);
@@ -147,9 +181,17 @@
   border: 1px solid var(--hairline-strong);
   border-radius: var(--r-card);
   background: var(--raised);
+  box-shadow: var(--shadow-1);
   text-align: left;
+  transition: border-color var(--d-fast) var(--ease-press),
+    background var(--d-fast) var(--ease-press);
 }
-.preset[aria-pressed="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.preset:hover { background: var(--elevated); }
+.preset[aria-pressed="true"] {
+  background: var(--elevated);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
 .preset-thumb {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -215,8 +257,8 @@
 }
 @media (max-width: 879px) {
   .page { padding: var(--s-4) var(--s-4) var(--s-6); }
-  .accounts { grid-template-columns: minmax(0, 1fr); }
-  .accounts-side { position: static; }
+  .accounts { grid-template-columns: 235px minmax(0, 1fr); gap: var(--s-3); }
+  .accounts-side .tag-row { display: none; }
   .settings { grid-template-columns: minmax(0, 1fr); }
   .anchor-nav {
     position: sticky;
@@ -275,37 +317,36 @@
 }
 
 #page-theme { overflow-anchor: none; scrollbar-gutter: stable; }
-.preview-choices, .preview-choices .seg {display:flex;flex-wrap:wrap;gap:4px;justify-content:center}
-.theme-preview .card {display:grid;gap:12px;min-width:0}
-.theme-preview .card-head {margin:0;justify-content:space-between}
-.theme-preview .audition-bar {justify-content:center}
-.theme-preview [data-audition][aria-pressed=true] {color:var(--accent);border-color:var(--accent)}
-#replica-stage {min-height:158px;max-height:364px;padding:12px;overflow-anchor:none}
-#replica-stage .replica-grid {gap:0}
-#replica-stage .replica-row[data-shape=narrow] {height:22px}
-#replica-stage .replica-narrow-cell {row-gap:1px}
-#replica-stage .meter {height:4px;border-radius:2px}
-#replica-stage .replica[data-shape=expanded] {width:344px}
-#replica-stage .replica-row + .replica-row {border-top:1px solid var(--hairline)}
-#replica-stage .replica-exp-top {font-size:15px}
-#replica-stage .replica-exp-top .t {white-space:nowrap}
-#replica-stage .replica-balance {display:flex;justify-content:space-between;align-items:center;min-height:22px}
-@media (min-width: 964px) and (max-width:1119px) {
- .theme {grid-template-columns:minmax(0, 1fr) 500px}
- .theme-preview {position:sticky;order:0}
+.preview-choices,
+.preview-choices .seg {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: center;
+}
+.theme-preview .card { display: grid; gap: 12px; min-width: 0; }
+.theme-preview .card-head { margin: 0; justify-content: space-between; }
+.theme-preview .audition-bar { justify-content: center; }
+.theme-preview [data-audition][aria-pressed="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+}
+@media (min-width: 964px) and (max-width: 1119px) {
+  .theme { grid-template-columns: minmax(0, 1fr) 500px; }
+  .theme-preview { position: sticky; order: 0; }
+}
+@media (max-height: 680px) {
+  #replica-stage { max-height: 224px; }
+  .theme-preview .card { gap: 8px; }
 }
 
-#replica-stage .meter-track::after {display:none}
-#replica-stage .replica-captions[data-shape=narrow],
-#replica-stage .replica-row[data-shape=narrow] {column-gap:8px}
-#replica-stage .replica-time {font-size:10px;line-height:12px}
-#replica-stage .replica-narrow-value {font-size:11px;line-height:12px}
-#replica-stage .replica-narrow-top {align-items:center;gap:2px}
-#replica-stage .replica-narrow-cell {grid-template-rows:13px 3px;row-gap:2px}
-#replica-stage .replica-narrow-cell .meter {height:3px}
-#replica-stage [data-empty=true]::before {content:"—";color:var(--ink-3);text-align:center}
-#replica-stage .replica[data-shape=ball] {width:56px;height:56px}
-@media (max-height:680px) {
- #replica-stage {max-height:215px}
- .theme-preview .card {gap:8px}
+@media (max-width: 619px) {
+  .accounts {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 2fr);
+  }
+  .accounts-side .btn-block { width: auto; }
+  .accounts-side { gap: var(--s-1); }
+  .accounts-side .card { padding: var(--s-2); }
+  .editor-grid { grid-template-columns: minmax(0, 1fr); }
 }

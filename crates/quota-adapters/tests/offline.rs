@@ -535,6 +535,10 @@ fn antigravity_usage_process(dir: &Path) -> PathBuf {
     assert_eq!(args.as_slice(), ["usage", "--json"]);
     assert!(std::env::var_os("PATH").is_none());
     assert!(std::env::var_os("OPENAI_API_KEY").is_none());
+    if std::env::current_exe().unwrap().with_extension("signed-out").exists() {
+        eprintln!("Not logged in");
+        std::process::exit(1);
+    }
     print!(r#"{{"status":"SUCCESS","num_turns":0,"usage":{{"total_tokens":0}},
     "command":{{"name":"usage","data":{{"groups":[
         {{"buckets":[{{"id":"gemini-5h","window":"5h","remaining_fraction":0.75,
@@ -588,6 +592,35 @@ async fn antigravity_uses_structured_read_only_usage_command() {
         .meters
         .iter()
         .all(|meter| matches!(meter.reset, Reset::At { .. })));
+}
+
+#[tokio::test]
+async fn agy_reconnects_after_external_login_and_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = antigravity_usage_process(dir.path());
+    let marker = exe.with_extension("signed-out");
+    let mut cfg = quota_adapters::local::antigravity_account();
+    cfg.cli_path = Some(exe);
+    let id = antigravity::LOCAL_ACCOUNT_ID;
+    let make = || Scheduler::new(Storage::open(dir.path()).unwrap(), vec![cfg.clone()], None, |_| {}).unwrap();
+    let scheduler = make();
+    fs::write(&marker, "").unwrap();
+    assert_eq!(scheduler.refresh_now(id, false).await.unwrap().unwrap().status, Status::AuthExpired);
+    fs::remove_file(&marker).unwrap();
+    assert_eq!(scheduler.refresh_now(id, false).await.unwrap().unwrap().status, Status::Healthy);
+    fs::write(&marker, "").unwrap();
+    assert_eq!(scheduler.refresh_now(id, false).await.unwrap().unwrap().status, Status::AuthExpired);
+    drop(scheduler);
+    fs::remove_file(marker).unwrap();
+    let restored = make();
+    let runner = restored.start();
+    timeout(Duration::from_secs(8), async {
+        let db = Storage::open(dir.path()).unwrap();
+        while db.snapshot(id).unwrap().unwrap().status != Status::Healthy {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    runner.abort();
 }
 
 fn with_profile(id: &str, path: &Path, payload: &str) -> AccountConfig {
@@ -1026,4 +1059,223 @@ async fn scheduler_caps_concurrency_and_disallows_duplicate_requests() {
     while let Some(job) = jobs.join_next().await {
         assert_eq!(job.unwrap().status, Status::Healthy);
     }
+}
+
+#[tokio::test]
+async fn scheduler_wakes_on_controls_refresh_now_and_shared_interval() {
+    let profile = tempfile::tempdir().unwrap();
+    let key = Some(format!("Bearer {}", env::var(test_env()).unwrap()));
+    let (url, server) = serve(
+        "/user/balance",
+        key,
+        vec![
+            HttpReply::new(200, DEEPSEEK_RESPONSE),
+            HttpReply::new(200, DEEPSEEK_RESPONSE),
+            HttpReply::new(200, DEEPSEEK_RESPONSE),
+        ],
+    )
+    .await;
+    let mut acc = config("wake-acc", "deepseek");
+    acc.enabled = false;
+    acc.poll_seconds = 3600;
+    acc.ttl_seconds = 3600;
+    set_http(&mut acc, url);
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let scheduler = Scheduler::new(
+        Storage::open(profile.path()).unwrap(),
+        vec![acc],
+        None,
+        move |snapshot| {
+            let _ = tx.send((snapshot.account.id.clone(), snapshot.status, snapshot.revision));
+        },
+    )
+    .unwrap();
+    scheduler.set_shared_interval(60);
+
+    let runner = scheduler.start();
+    // With all accounts disabled and no healthy cache, the event-driven loop sleeps indefinitely.
+    assert!(timeout(Duration::from_millis(120), rx.recv()).await.is_err());
+
+    // Enabling the account wakes the scheduler immediately.
+    scheduler.set_enabled("wake-acc", true).await.unwrap();
+    let first = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .expect("set_enabled should wake scheduler immediately")
+        .unwrap();
+    assert_eq!(first, ("wake-acc".into(), Status::Healthy, 1));
+
+    // Manual refresh_now executes immediately without waiting for the 60s/3600s deadline.
+    // Wait out the tiny handoff between `on_update` firing and the automatic task releasing `in_flight`.
+    let manual = timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(snapshot) = scheduler.refresh_now("wake-acc", true).await.unwrap() {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("refresh_now should run immediately without waiting for the slow deadline");
+    assert_eq!(manual.status, Status::Healthy);
+    assert_eq!(manual.revision, 2);
+    let second = timeout(Duration::from_secs(3), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second, ("wake-acc".into(), Status::Healthy, 2));
+
+    // Shortening shared_interval from 60s to 10s wakes and polls on the 10s cadence
+    // instead of waiting for the previously scheduled 60s/3600s deadline.
+    let started = std::time::Instant::now();
+    scheduler.set_shared_interval(10);
+    let third = timeout(Duration::from_secs(14), rx.recv())
+        .await
+        .expect("shortening shared_interval should fire automatic poll at ~10s, not 60s")
+        .unwrap();
+    assert_eq!(third, ("wake-acc".into(), Status::Healthy, 3));
+    assert!(started.elapsed() >= Duration::from_secs(8));
+    assert!(started.elapsed() < Duration::from_secs(14));
+
+    // Dropping Scheduler without abort() wakes the loop and terminates it cleanly.
+    drop(scheduler);
+    timeout(Duration::from_secs(2), runner)
+        .await
+        .expect("dropping scheduler should stop background loop immediately")
+        .unwrap();
+    finalize(server).await;
+}
+
+#[tokio::test]
+async fn scheduler_fires_ttl_staleness_accurately_when_due() {
+    let profile = tempfile::tempdir().unwrap();
+    let key = Some(format!("Bearer {}", env::var(test_env()).unwrap()));
+    let (url, server) = serve(
+        "/user/balance",
+        key,
+        vec![HttpReply::new(200, DEEPSEEK_RESPONSE)],
+    )
+    .await;
+
+    let mut disabled_cached = config("ttl-disabled", "deepseek");
+    disabled_cached.enabled = false;
+    disabled_cached.poll_seconds = 3600;
+    disabled_cached.ttl_seconds = 30;
+
+    let mut enabled_slow = config("ttl-enabled", "deepseek");
+    enabled_slow.enabled = true;
+    enabled_slow.poll_seconds = 3600;
+    enabled_slow.ttl_seconds = 2;
+    set_http(&mut enabled_slow, url);
+
+    let storage = Storage::open(profile.path()).unwrap();
+    let mut seeded = observation(&disabled_cached);
+    seeded.observed_at = Some(Utc::now() - TimeDelta::seconds(28));
+    storage.save_snapshot(&seeded).unwrap();
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let scheduler = Scheduler::new(
+        storage,
+        vec![disabled_cached, enabled_slow],
+        None,
+        move |snapshot| {
+            let _ = tx.send((snapshot.account.id.clone(), snapshot.status));
+        },
+    )
+    .unwrap();
+
+    let started = std::time::Instant::now();
+    let runner = scheduler.start();
+
+    // Enabled account polls immediately at startup and stays Healthy until its 2s TTL expires.
+    let initial = timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial, ("ttl-enabled".into(), Status::Healthy));
+
+    // Neither account should go stale prematurely before ~1.5s, and both should transition promptly.
+    let mut stale_ids = std::collections::HashSet::new();
+    timeout(Duration::from_secs(6), async {
+        while stale_ids.len() < 2 {
+            let (id, status) = rx.recv().await.unwrap();
+            assert_eq!(status, Status::StaleCache);
+            assert!(
+                started.elapsed() >= Duration::from_millis(1200),
+                "{id} went stale prematurely after {:?}",
+                started.elapsed()
+            );
+            stale_ids.insert(id);
+        }
+    })
+    .await
+    .expect("both disabled and slow-poll accounts should fire TTL staleness promptly");
+
+    assert!(stale_ids.contains("ttl-disabled"));
+    assert!(stale_ids.contains("ttl-enabled"));
+
+    runner.abort();
+    let _ = runner.await;
+    drop(scheduler);
+    finalize(server).await;
+
+    let db = Storage::open(profile.path()).unwrap();
+    assert_eq!(db.snapshot("ttl-disabled").unwrap().unwrap().status, Status::StaleCache);
+    assert_eq!(db.snapshot("ttl-enabled").unwrap().unwrap().status, Status::StaleCache);
+    let events = db.audit_events().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e.account_id == "ttl-disabled" && e.code == "cache_stale"));
+    assert!(events
+        .iter()
+        .any(|e| e.account_id == "ttl-enabled" && e.code == "cache_stale"));
+}
+
+#[tokio::test]
+async fn scheduler_preserves_agy_external_login_backoff_with_shared_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = antigravity_usage_process(dir.path());
+    let marker = exe.with_extension("signed-out");
+    fs::write(&marker, "").unwrap();
+
+    let mut cfg = quota_adapters::local::antigravity_account();
+    cfg.cli_path = Some(exe);
+    let id = antigravity::LOCAL_ACCOUNT_ID;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let scheduler = Scheduler::new(
+        Storage::open(dir.path()).unwrap(),
+        vec![cfg],
+        None,
+        move |snapshot| {
+            let _ = tx.send(snapshot.status);
+        },
+    )
+    .unwrap();
+    scheduler.set_shared_interval(10);
+
+    let runner = scheduler.start();
+    // Startup checks once and records AuthExpired, then backs off (60s) instead of spinning.
+    let first = timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, Status::AuthExpired);
+    assert!(
+        timeout(Duration::from_millis(400), rx.recv()).await.is_err(),
+        "external_login AuthExpired must back off instead of tight-looping"
+    );
+
+    // Interactive refresh_now remains available after signing back in externally.
+    fs::remove_file(&marker).unwrap();
+    let recovered = timeout(Duration::from_secs(5), scheduler.refresh_now(id, false))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.status, Status::Healthy);
+    assert_eq!(rx.recv().await.unwrap(), Status::Healthy);
+
+    runner.abort();
+    let _ = runner.await;
 }

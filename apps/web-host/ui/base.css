@@ -111,14 +111,22 @@ time,
   height: 28px;
   padding: 0 var(--s-3);
   border-radius: var(--r-control);
+  border: 1px solid transparent;
   color: var(--ink-2);
   font-weight: 600;
   white-space: nowrap;
   transition: background var(--d-fast) var(--ease-press),
-    color var(--d-fast) var(--ease-press);
+    color var(--d-fast) var(--ease-press),
+    border-color var(--d-fast) var(--ease-press),
+    box-shadow var(--d-fast) var(--ease-press);
 }
 .tab:hover { background: var(--hover); color: var(--ink); }
-.tab[aria-selected="true"] { color: var(--ink); background: var(--sunken); }
+.tab[aria-selected="true"] {
+  color: var(--ink);
+  background: var(--elevated);
+  border-color: var(--hairline);
+  box-shadow: var(--shadow-1);
+}
 .tab .badge-dot {
   position: absolute;
   top: 4px;
@@ -156,6 +164,7 @@ time,
   padding: 0 10px;
   border-radius: var(--r-pill);
   background: var(--sunken);
+  border: 1px solid var(--hairline);
   color: var(--ink-2);
   font-size: var(--t-meta);
   white-space: nowrap;
@@ -184,21 +193,29 @@ time,
 .mode-switch {
   display: inline-flex;
   padding: 2px;
+  gap: 2px;
   border-radius: var(--r-control);
   background: var(--sunken);
   border: 1px solid var(--hairline);
 }
 .mode-switch button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 22px;
-  min-width: 28px;
-  padding: 0 8px;
+  min-width: 30px;
+  padding: 0 9px;
   border-radius: calc(var(--r-control) - 2px);
   color: var(--ink-2);
   font-size: var(--t-meta);
   font-weight: 600;
+  transition: background var(--d-fast) var(--ease-press),
+    color var(--d-fast) var(--ease-press),
+    box-shadow var(--d-fast) var(--ease-press);
 }
+.mode-switch button:hover { color: var(--ink); }
 .mode-switch button[aria-pressed="true"] {
-  background: var(--raised);
+  background: var(--elevated);
   color: var(--ink);
   box-shadow: var(--shadow-1);
 }
@@ -260,7 +277,7 @@ time,
   max-width: min(420px, calc(100vw - 40px));
   padding: 10px 14px;
   border-radius: var(--r-card);
-  background: var(--raised);
+  background: var(--elevated);
   border: 1px solid var(--hairline-strong);
   box-shadow: var(--shadow-2);
   z-index: 60;
@@ -294,7 +311,7 @@ time,
 dialog.panel {
   border: 1px solid var(--hairline-strong);
   border-radius: var(--r-panel);
-  background: var(--raised);
+  background: var(--elevated);
   color: var(--ink);
   padding: var(--s-5);
   max-width: min(460px, calc(100vw - 32px));
@@ -318,7 +335,7 @@ dialog.panel p { color: var(--ink-2); margin-bottom: var(--s-3); }
   max-width: min(420px, calc(100vw - 40px));
   padding: 10px 14px;
   border-radius: var(--r-card);
-  background: var(--raised);
+  background: var(--elevated);
   border: 1px solid var(--critical);
   color: var(--critical);
   font-size: var(--t-meta);
@@ -332,7 +349,7 @@ dialog.panel p { color: var(--ink-2); margin-bottom: var(--s-3); }
   max-width: 260px;
   padding: 6px 8px;
   border-radius: var(--r-control);
-  background: var(--raised);
+  background: var(--elevated);
   border: 1px solid var(--hairline-strong);
   box-shadow: var(--shadow-2);
   font-size: var(--t-meta);

@@ -27,6 +27,12 @@ pub const HOLD: Duration = Duration::from_millis(3600);
 /// Each stage of the automatic pass, and the breath between two stages.
 const STAGE: Duration = Duration::from_millis(2400);
 const GAP: Duration = Duration::from_millis(700);
+/// Active spark/particle burst window on drop ignition before settling into a serene glow.
+const ACTIVE_BURST: Duration = Duration::from_millis(4500);
+/// Smooth fade-out tail at the end of the active burst so particles extinguish without popping.
+const BURST_FADE_SECS: f32 = 0.80;
+const BURST_REPAINT: Duration = Duration::from_millis(50);
+const SPILL_REPAINT: Duration = Duration::from_millis(33);
 const VISIBLE_BURN: &str = "visible-quota-burn";
 const VISIBLE_BURN_ROWS: &str = "visible-quota-burn-rows";
 const DISCHARGE: &str = "widget-quota-discharge";
@@ -93,6 +99,7 @@ pub struct Motion {
     level: Level,
     alpha: f32,
     elapsed: f32,
+    burst_elapsed: f32,
     clock: f32,
     remaining: Duration,
 }
@@ -184,7 +191,13 @@ impl Preview {
             Playback::Automatic => STAGE,
             Playback::Once(_) => HOLD,
         };
-        Heat::new(None, start, level, hold, f64::from(rate)).motion(now)
+        let mut motion = Heat::new(None, start, level, hold, f64::from(rate)).motion(now)?;
+        if let Playback::Manual { updated_at, .. } = self.playback {
+            // Keep manual scrubbing lively for the full HOLD after the latest input even
+            // when continuous scrubbing lasts longer than ACTIVE_BURST.
+            motion.burst_elapsed = now.saturating_duration_since(updated_at).as_secs_f32();
+        }
+        Some(motion)
     }
 }
 
@@ -230,6 +243,7 @@ impl Heat {
             level: self.level,
             alpha: ignition * cool,
             elapsed,
+            burst_elapsed: elapsed,
             clock: now.saturating_duration_since(self.first_ignition).as_secs_f32(),
             remaining,
         })
@@ -381,6 +395,31 @@ impl Motion {
         self.level
     }
 
+    fn is_bursting(self) -> bool {
+        self.burst_elapsed < ACTIVE_BURST.as_secs_f32()
+    }
+
+    fn burst_fade(self) -> f32 {
+        let left = ACTIVE_BURST.as_secs_f32() - self.burst_elapsed;
+        if left <= 0.0 {
+            0.0
+        } else {
+            (left / BURST_FADE_SECS).min(1.0)
+        }
+    }
+
+    fn repaint_delay(self, spill: bool) -> Duration {
+        if !self.is_bursting() {
+            return self.remaining;
+        }
+        let frame = if spill || self.elapsed < 0.35 {
+            SPILL_REPAINT
+        } else {
+            BURST_REPAINT
+        };
+        frame.min(self.remaining)
+    }
+
     fn palette(preset: &EffectPreset, light: bool) -> [[u8; 3]; 3] {
         if light && preset.colors == EffectPreset::WARM_COLORS {
             [[217, 130, 26], [224, 96, 36], [214, 63, 68]]
@@ -493,15 +532,16 @@ fn paint_head(
     let spill = preset.intensity == EffectPreset::MAX_INTENSITY;
     // Transient light: full on ignition, spent inside a third of a second.
     let flash = (1.0 - (motion.elapsed / 0.32).clamp(0.0, 1.0)).powi(2) * envelope;
-    let cooling = motion.remaining <= Duration::from_millis(600);
-    let repaint = if spill || motion.elapsed < 0.5 || cooling { 33 } else { 50 };
+    let bursting = motion.is_bursting();
+    let burst_fade = motion.burst_fade();
     ui.ctx()
-        .request_repaint_after(Duration::from_millis(repaint).min(motion.remaining));
+        .request_repaint_after(motion.repaint_delay(spill));
 
     // Afterglow: the fill behind the head cools from the tier colour back to warm.
     let warm = Motion::warm_color(preset, light);
     let tail = ([9.0_f32, 14.0, 20.0][motion.level.index()] * gain)
         .min((origin.x - track.left()).max(0.0));
+    let tail_strength = 0.42 + 0.13 * burst_fade;
     if tail > 0.5 {
         let steps = 5usize;
         let seg = tail / steps as f32;
@@ -515,8 +555,9 @@ fn paint_head(
                     pos2(right, track.bottom()),
                 ),
                 0.0,
-                lerp_color(tier, warm, frac)
-                    .gamma_multiply(((1.0 - frac).powf(1.8) * 0.55 * envelope).clamp(0.0, 0.75)),
+                lerp_color(tier, warm, frac).gamma_multiply(
+                    ((1.0 - frac).powf(1.8) * tail_strength * envelope).clamp(0.0, 0.75),
+                ),
             );
         }
     }
@@ -524,9 +565,26 @@ fn paint_head(
         .with_clip_rect(track.intersect(clip))
         .rect_filled(Rect::from_center_size(origin, vec2(2.0, track.height())), 1.0, tier);
 
+    // Cross-fade into a serene resting ember halo as the 4.5 s spark burst settles.
+    let serene = 1.0 - burst_fade;
+    if serene > 0.01 {
+        let calm = (envelope * serene).clamp(0.0, 1.0);
+        let core = lerp_color(tier, hot, 0.72);
+        let halo_painter = ui
+            .painter()
+            .with_clip_rect(track.expand2(vec2(0.0, 3.0)).intersect(clip));
+        halo_painter.circle_filled(origin, 3.2, tier.gamma_multiply(calm * 0.14));
+        halo_painter.circle_filled(origin, 1.9, tier.gamma_multiply(calm * 0.34));
+        halo_painter.circle_filled(origin, 1.1, core.gamma_multiply(calm * 0.85));
+    }
+
     // The burn only reaches a reading through a track.
     if let Some(anchor) = anchor {
         paint_reading(ui, anchor, origin, tier, hot, flash, envelope);
+    }
+
+    if !bursting || burst_fade <= 0.0 {
+        return;
     }
 
     // Debris leans away from the reading so the digits stay easy to scan.
@@ -535,8 +593,12 @@ fn paint_head(
         _ => 1.0,
     };
     let boost = if anchor.is_some_and(|anchor| anchor.primary) { 1.0 } else { 0.82 };
+    let spark_motion = Motion {
+        alpha: motion.alpha * burst_fade,
+        ..motion
+    };
     let mut shapes = Vec::new();
-    sparks::emit(&mut shapes, origin, motion, preset, light, away, boost);
+    sparks::emit(&mut shapes, origin, spark_motion, preset, light, away, boost);
     let row_cap = if spill { ROW_PARTICLES_DISCHARGE } else { ROW_PARTICLES };
     let grant = claim_shapes(ui.ctx(), shapes.len().min(row_cap));
     shapes.truncate(grant);
@@ -731,5 +793,138 @@ mod tests {
         assert!(blaze.motion(WindowKey::FiveHours, moved + HOLD, 100).is_none());
         let restarted = Preview::scrub(Some(blaze), moved + HOLD, 0.6);
         assert_eq!(restarted.start, moved + HOLD);
+    }
+
+    #[test]
+    fn live_burn_bursts_for_four_and_a_half_seconds_then_settles_to_static_glow() {
+        let start = Instant::now();
+        let hold = Duration::from_secs(30);
+        let heat = Heat::new(None, start, Level::Hot, hold, 2.5);
+
+        let ignition = heat.motion(start + Duration::from_millis(100)).unwrap();
+        assert!(ignition.is_bursting());
+        assert_eq!(ignition.burst_fade(), 1.0);
+        assert_eq!(ignition.repaint_delay(false), SPILL_REPAINT);
+
+        let active = heat.motion(start + Duration::from_secs(2)).unwrap();
+        assert!(active.is_bursting());
+        assert_eq!(active.burst_fade(), 1.0);
+        assert_eq!(active.repaint_delay(false), BURST_REPAINT);
+        assert_eq!(active.repaint_delay(true), SPILL_REPAINT);
+
+        let fading = heat.motion(start + Duration::from_millis(4100)).unwrap();
+        assert!(fading.is_bursting());
+        assert!(fading.burst_fade() > 0.0 && fading.burst_fade() < 1.0);
+        assert_eq!(fading.repaint_delay(false), BURST_REPAINT);
+
+        // Once the 4.5 s burst completes, the indicator stays alive until `hold` expires
+        // without polling intermediate frames (even when spill intensity is enabled).
+        let settled = heat.motion(start + ACTIVE_BURST).unwrap();
+        assert!(!settled.is_bursting());
+        assert_eq!(settled.burst_fade(), 0.0);
+        assert_eq!(settled.repaint_delay(false), settled.remaining);
+        assert_eq!(settled.repaint_delay(true), settled.remaining);
+
+        let late = heat.motion(start + Duration::from_secs(20)).unwrap();
+        assert!(!late.is_bursting());
+        assert_eq!(late.repaint_delay(false), Duration::from_secs(10));
+
+        // A new quota drop renews the 4.5 s burst while keeping continuous `clock`.
+        let renew_at = start + Duration::from_secs(15);
+        let renewed = Heat::new(Some(heat), renew_at, Level::Hot, hold, 1.8);
+        let renewed_motion = renewed.motion(renew_at + Duration::from_millis(500)).unwrap();
+        assert!(renewed_motion.is_bursting());
+        assert_eq!(renewed_motion.burst_fade(), 1.0);
+        assert_eq!(
+            heat.motion(renew_at).unwrap().clock,
+            renewed.motion(renew_at).unwrap().clock
+        );
+    }
+
+    #[test]
+    fn previews_stay_bursting_while_active_including_long_manual_scrub() {
+        let start = Instant::now();
+        let auto = Preview { start, playback: Playback::Automatic };
+        let auto_motion = auto.motion(WindowKey::FiveHours, start + Duration::from_secs(2), 100).unwrap();
+        assert!(auto_motion.is_bursting());
+        assert_eq!(auto_motion.burst_fade(), 1.0);
+
+        let once = Preview { start, playback: Playback::Once(Level::Blaze) };
+        let once_motion = once.motion(WindowKey::FiveHours, start + Duration::from_secs(3), 100).unwrap();
+        assert!(once_motion.is_bursting());
+        assert_eq!(once_motion.burst_fade(), 1.0);
+
+        // Scrubbing continuously past 4.5 s still keeps the preview bursting until HOLD after the last drag.
+        let mut manual = Preview::scrub(None, start, 0.8);
+        let step1 = start + Duration::from_secs(3);
+        manual = Preview::scrub(Some(manual), step1, 1.5);
+        let step2 = start + Duration::from_secs(6);
+        manual = Preview::scrub(Some(manual), step2, 2.2);
+        let motion = manual.motion(WindowKey::FiveHours, step2 + Duration::from_secs(1), 100).unwrap();
+        assert!(motion.is_bursting());
+        assert_eq!(motion.burst_fade(), 1.0);
+        assert!(manual.motion(WindowKey::FiveHours, step2 + HOLD, 100).is_none());
+    }
+
+    #[test]
+    fn paint_quota_stops_sparks_and_spill_after_burst_and_honors_reduced_motion() {
+        let start = Instant::now();
+        let hold = Duration::from_secs(30);
+        let heat = Heat::new(None, start, Level::Blaze, hold, 4.0);
+        let preset = EffectPreset {
+            intensity: EffectPreset::MAX_INTENSITY,
+            ..Default::default()
+        };
+        let track = Rect::from_min_max(pos2(10.0, 20.0), pos2(180.0, 24.0));
+        let anchor = Some(QuotaAnchor {
+            number: Rect::from_min_max(pos2(10.0, 4.0), pos2(60.0, 18.0)),
+            primary: true,
+        });
+
+        let run = |motion: Motion, reduced: bool| {
+            let ctx = Context::default();
+            let mut visible = false;
+            let mut discharge = Vec::new();
+            let mut delay = Duration::ZERO;
+            // Let egui's initial layout pass settle before reading the steady repaint delay.
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(220.0, 60.0))),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    begin_frame(ctx, true);
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        paint_quota(
+                            ui, track, 65.0, anchor, "acc-1", motion, &preset, false, reduced,
+                        );
+                    });
+                    visible = was_visible(ctx);
+                    discharge = take_discharge(ctx);
+                });
+                delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            }
+            (visible, delay, discharge.len())
+        };
+
+        let burst_motion = heat.motion(start + Duration::from_secs(1)).unwrap();
+        let (vis_burst, delay_burst, spill_burst) = run(burst_motion, false);
+        assert!(vis_burst);
+        assert!(delay_burst <= BURST_REPAINT);
+        assert!(spill_burst > 0, "MAX_INTENSITY burst should emit jet spill shapes");
+
+        let settled_motion = heat.motion(start + Duration::from_secs(6)).unwrap();
+        let (vis_settled, delay_settled, spill_settled) = run(settled_motion, false);
+        assert!(vis_settled);
+        assert!(
+            delay_settled >= Duration::from_secs(20),
+            "settled glow must not repaint rapidly; got {delay_settled:?}"
+        );
+        assert_eq!(spill_settled, 0, "settled glow must not keep spill overlay active");
+
+        let (vis_reduced, delay_reduced, spill_reduced) = run(burst_motion, true);
+        assert!(!vis_reduced);
+        assert!(delay_reduced >= Duration::from_secs(25));
+        assert_eq!(spill_reduced, 0);
     }
 }

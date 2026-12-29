@@ -13,6 +13,20 @@
   function minutes(n) { return n * 60000; }
   function hours(n) { return n * 3600000; }
   function days(n) { return n * 86400000; }
+  function isEnglish() {
+    if (typeof state === 'object' && state && state.prefs && state.prefs.language) {
+      return state.prefs.language === 'en';
+    }
+    return !!(window.QM && window.QM.S && window.QM.S.lang === 'en');
+  }
+  function tr(zh, en) {
+    return isEnglish() ? en : zh;
+  }
+  function localizedCustomName(en) {
+    var lang = en == null ? (isEnglish() ? 'en' : 'zh') : (en ? 'en' : 'zh');
+    var table = window.QM && window.QM.i18n && window.QM.i18n[lang];
+    return (table && table['acc.customSource']) || (lang === 'en' ? 'Custom source' : '自定义来源');
+  }
 
   /* ---------- 合成读数 ---------- */
 
@@ -123,8 +137,46 @@
     { id: 'antigravity', name: 'Antigravity', code: 'AG', method: 'local', help: true },
     { id: 'deepseek', name: 'DeepSeek', code: 'DS', method: 'key', help: true },
     { id: 'command-code', name: 'Command Code', code: 'CC', method: 'key', help: true },
-    { id: 'harness', name: '自定义来源', code: 'HM', method: 'custom', help: false }
+    { id: 'harness', name: localizedCustomName(), code: 'HM', method: 'custom', help: false }
   ];
+
+  var CREDIT_PROVIDER_DISPLAY = {
+    'openai-credits': { id: 'openai-credits', code: 'OA', zh: 'OpenAI API 赠金', en: 'OpenAI API Credits' },
+    workbuddy: { id: 'workbuddy', code: 'WB', zh: 'WorkBuddy', en: 'WorkBuddy' },
+    trae: { id: 'trae', code: 'TR', zh: 'Trae / Trae CN', en: 'Trae / Trae CN' },
+    'trae-ai': { id: 'trae-ai', code: 'TR', zh: 'Trae 国际版', en: 'Trae' },
+    'trae-cn': { id: 'trae-cn', code: 'TC', zh: 'Trae CN', en: 'Trae CN' }
+  };
+
+  function creditProviderLabel(id) {
+    var entry = CREDIT_PROVIDER_DISPLAY[id];
+    if (!entry) return id === 'harness' ? localizedCustomName() : id;
+    return tr(entry.zh, entry.en);
+  }
+
+  function initialCreditPools() {
+    if (window.QM && window.QM.fixtures && Array.isArray(window.QM.fixtures.creditPools)) {
+      var list = JSON.parse(JSON.stringify(window.QM.fixtures.creditPools));
+      /* 与 crates/quota-core/src/credits.rs 对齐：openai-credits / trae-ai-credits unit = 'USD'，trae-cn-credits 整数积分 scale = 0。 */
+      list.forEach(function (pool) {
+        if (pool.poolId === 'openai-credits' || pool.poolId === 'trae-ai-credits') pool.unit = 'USD';
+        if (pool.poolId === 'trae-cn-credits' && pool.scale === 2) {
+          pool.scale = 0;
+          if (pool.totalMinor != null) pool.totalMinor = Math.round(pool.totalMinor / 100);
+          if (pool.remainingMinor != null) pool.remainingMinor = Math.round(pool.remainingMinor / 100);
+          if (pool.nearestExpiry && pool.nearestExpiry.expiringMinor != null) {
+            pool.nearestExpiry.expiringMinor = Math.round(pool.nearestExpiry.expiringMinor / 100);
+          }
+          (pool.lots || []).forEach(function (lot) {
+            if (lot.totalMinor != null) lot.totalMinor = Math.round(lot.totalMinor / 100);
+            if (lot.remainingMinor != null) lot.remainingMinor = Math.round(lot.remainingMinor / 100);
+          });
+        }
+      });
+      return list;
+    }
+    return [];
+  }
 
   var PRESET_COLORS = {
     paper: { background: '#F6F4EF', surface: '#FFFFFF', accent: '#0F7B6C' },
@@ -140,6 +192,9 @@
     synthetic: true,
     displayRevision: 1,
     items: items,
+    creditPools: initialCreditPools(),
+    openaiGrant: null,
+    openaiSync: { enabled: false, pending: false, widget: true, error: null },
     accounts: accounts.map(function (account, index) {
       var item = items[index] || null;
       return {
@@ -285,7 +340,7 @@
       case 'rotatePresets': pf.themeRotation.included = value; return;
       case 'dashboardFooter': ap.dashboardFooter = !!value; return;
       case 'backgroundOpacity': ap.backgroundOpacity = value == null ? null : Number(value); return;
-      default: throw new Error('未知的宿主偏好：' + key);
+      default: throw new Error(tr('未知的宿主偏好：', 'Unknown host preference: ') + key);
     }
   }
 
@@ -316,10 +371,32 @@
   }
 
   function handle(action) {
-    if (!action || typeof action.type !== 'string') return reject('无法识别的动作');
+    if (!action || typeof action.type !== 'string') return reject(tr('无法识别的动作', 'Unrecognized action'));
     switch (action.type) {
-      case 'state':
-        return Promise.resolve(JSON.parse(JSON.stringify(state)));
+      case 'state': {
+        var copy = JSON.parse(JSON.stringify(state));
+        var en = !!(copy.prefs && copy.prefs.language === 'en');
+        copy.providers = (copy.providers || []).map(function (p) {
+          if (p.id === 'harness') p.name = localizedCustomName(en);
+          return p;
+        });
+        copy.accounts = (copy.accounts || []).map(function (entry) {
+          if (entry.account && entry.account.id === 'codex-local') {
+            entry.account.alias = en ? 'Local Codex' : '本机 Codex';
+          }
+          return entry;
+        });
+        copy.items = (copy.items || []).map(function (item) {
+          if (item.id === 'display:codex-local:main') {
+            item.label = en ? 'Local Codex · CX' : '本机 Codex · CX';
+          } else if (item.id === 'display:deepseek-key:balance') {
+            item.label = en ? 'DeepSeek · Balance' : 'DeepSeek · 余额';
+            if (item.scalar) item.scalar.label = en ? 'Balance' : '余额';
+          }
+          return item;
+        });
+        return Promise.resolve(copy);
+      }
       case 'refresh':
         tick();
         return Promise.resolve(null);
@@ -332,14 +409,18 @@
         var next = JSON.parse(JSON.stringify(state.theme));
         ['accent', 'background', 'surface', 'density', 'valueMode', 'showCountdown', 'lowThreshold']
           .forEach(function (key) { if (patch[key] != null) next[key] = patch[key]; });
-        if (!themeValid(next)) return reject('主题校验未通过：底色与面板须同亮暗，强调色对比须 ≥ 3:1');
+        if (!themeValid(next)) {
+          return reject(tr(
+            '主题校验未通过：底色与面板须同亮暗，强调色对比须 ≥ 3:1',
+            'Theme validation failed: background and surface must share polarity, and accent contrast must be at least 3:1'));
+        }
         state.theme = next;
         state.prefs.themeRotation.active = null;
         return Promise.resolve(null);
       }
       case 'applyTheme': {
         var colors = PRESET_COLORS[action.preset];
-        if (!colors) return reject('未知的外观预设：' + action.preset);
+        if (!colors) return reject(tr('未知的外观预设：', 'Unknown appearance preset: ') + action.preset);
         state.theme.background = colors.background;
         state.theme.surface = colors.surface;
         state.theme.accent = colors.accent;
@@ -348,7 +429,7 @@
       }
       case 'rotateTheme': {
         var included = state.prefs.themeRotation.included || [];
-        if (!included.length) return reject('轮换列表为空');
+        if (!included.length) return reject(tr('轮换列表为空', 'Rotation list is empty'));
         var at = included.indexOf(state.prefs.themeRotation.active);
         var pick = included[(at + 1) % included.length];
         var next2 = PRESET_COLORS[pick];
@@ -370,8 +451,10 @@
       }
       case 'setDisplay': {
         var target = state.items.filter(function (item) { return item.id === action.id; })[0];
-        if (!target) return reject('未知的显示项：' + action.id);
-        if (action.revision !== state.displayRevision) return reject('显示顺序已变化，请重试');
+        if (!target) return reject(tr('未知的显示项：', 'Unknown display item: ') + action.id);
+        if (action.revision !== state.displayRevision) {
+          return reject(tr('显示顺序已变化，请重试', 'Display order changed; please retry'));
+        }
         if (action.scope === 'widget') target.widget = !!action.enabled;
         else target.enabled = !!action.enabled;
         state.displayRevision += 1;
@@ -380,8 +463,10 @@
       case 'moveDisplay': {
         var from = state.items.filter(function (item) { return item.id === action.id; })[0];
         var anchor = state.items.filter(function (item) { return item.id === action.anchor; })[0];
-        if (!from || !anchor) return reject('未知的显示项');
-        if (action.revision !== state.displayRevision) return reject('显示顺序已变化，请重试');
+        if (!from || !anchor) return reject(tr('未知的显示项', 'Unknown display item'));
+        if (action.revision !== state.displayRevision) {
+          return reject(tr('显示顺序已变化，请重试', 'Display order changed; please retry'));
+        }
         state.items = state.items.filter(function (item) { return item !== from; });
         var index = state.items.indexOf(anchor);
         state.items.splice(action.before ? index : index + 1, 0, from);
@@ -403,6 +488,22 @@
       case 'cancelAccount':
         state.accountOperation = { pending: false, approvalCode: null, notice: null };
         return Promise.resolve(null);
+      case 'configureCreditPool': {
+        var pool = (state.creditPools || []).filter(function (p) { return p.poolId === action.poolId; })[0];
+        if (!pool) return reject(tr('未知的积分池：', 'Unknown credit pool: ') + action.poolId);
+        pool.widget = !!action.widget;
+        return Promise.resolve(null);
+      }
+      case 'syncCreditPool':
+      case 'cancelCreditPoolSync':
+      case 'saveManualCreditPool':
+      case 'disconnectCreditPool':
+      case 'syncOpenaiGrant':
+      case 'configureOpenaiGrant':
+      case 'saveOpenaiGrant':
+        return reject(tr(
+          '合成数据模式不会发起网页同步或修改本机积分池记录。',
+          'Synthetic demo mode does not run live web sync or modify local credit pool records.'));
       case 'background':
         return Promise.resolve(null);
       case 'clearBackground':
@@ -416,19 +517,27 @@
       case 'connectLocal':
       case 'openProviderHelp':
       case 'setDemo':
-        return reject('合成数据模式不会发起连接、打开文件或保存凭据。');
+        return reject(tr(
+          '合成数据模式不会发起连接、打开文件或保存凭据。',
+          'Synthetic demo mode does not initiate connections, open files, or save credentials.'));
       case 'showWidget':
       case 'checkRelease':
       case 'openRelease':
       case 'openProject':
       case 'themeFile':
-        return reject('合成数据模式没有宿主窗口、发布页或文件对话框。');
+        return reject(tr(
+          '合成数据模式没有宿主窗口、发布页或文件对话框。',
+          'Synthetic demo mode has no host window, release page, or file dialog.'));
       default:
-        return reject('合成数据模式不支持动作：' + action.type);
+        return reject(tr('合成数据模式不支持动作：', 'Action unsupported in synthetic mode: ') + action.type);
     }
   }
 
   window.QM = window.QM || {};
+  window.QM.fixtureProviders = {
+    CREDIT_PROVIDER_DISPLAY: CREDIT_PROVIDER_DISPLAY,
+    label: creditProviderLabel
+  };
   window.QM.fixtureTransport = {
     startup: Object.freeze({
       apiVersion: 1,

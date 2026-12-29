@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use quota_core::{format::percentage, Meter, QuotaSnapshot, Reset, Status};
 
 /// U+2212 MINUS SIGN: the only minus the product draws.
+#[cfg(test)]
 pub const MINUS: char = '\u{2212}';
 /// The forecast mark. An estimate is never written as a measurement.
 pub const APPROX: &str = "\u{2248}";
@@ -98,6 +99,7 @@ pub fn percent_text(pct: f64) -> String {
 }
 
 /// The drop that just happened, as `−2%` (U+2212).
+#[cfg(test)]
 pub fn delta_text(delta: f64) -> String {
     let value = (delta.abs() * 10.0).round() / 10.0;
     let text = if (value - value.round()).abs() < 1e-6 {
@@ -109,6 +111,7 @@ pub fn delta_text(delta: f64) -> String {
 }
 
 /// A rate in percentage points per minute, as `3.2%/m`.
+#[cfg(test)]
 pub fn rate_text(rate: f32) -> String {
     if !rate.is_finite() {
         return DASH.to_owned();

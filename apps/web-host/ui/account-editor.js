@@ -1,7 +1,7 @@
-/* QuotaMochi · 账号编辑器（连接向导 + 编辑）
+/* QuotaMochi · 账号编辑器（分组接入目录 + 连接向导 + 编辑 + 积分池详情）
  * 全部经由 Dashboard API v1：accountEditor / saveAccount / browseAccount / startConnection /
  * openApproval / cancelAccount / connectLocal / setAccountEnabled / removeAccount /
- * openProviderHelp / setDemo / setAccountColor。
+ * openProviderHelp / setDemo / setAccountColor + CreditPool 动作。
  * 密钥只写不读：宿主永不回传密钥，保存后立即清空输入。
  * 宿主 AccountEditor 是 deny_unknown_fields，所以不发送宿主没有的字段（例如短名）。
  */
@@ -20,6 +20,7 @@
     sequence: 0,
     advanced: false,
     createdId: null,
+    selectedColor: null,
     knownIds: [],       /* 这次保存之前就存在的账号 ID */
     ambiguous: false
   };
@@ -33,6 +34,23 @@
     antigravity: ['Antigravity 安装与登录指南', 'Antigravity installation and sign-in guide']
   };
 
+  var SUBSCRIPTION_IDS = ['codex', 'antigravity', 'opencode-go', 'opendesign', 'command-code'];
+  var BALANCE_CUSTOM_IDS = ['deepseek', 'harness'];
+
+  var CATALOG_BADGE = {
+    codex: { key: 'acc.catalog.badge.local', tone: 'ok' },
+    antigravity: { key: 'acc.catalog.badge.cli', tone: 'ok' },
+    'opencode-go': { key: 'acc.catalog.badge.localKey', tone: '' },
+    opendesign: { key: 'acc.catalog.badge.auth', tone: 'accent' },
+    'command-code': { key: 'acc.catalog.badge.key', tone: '' },
+    'openai-credits': { key: 'acc.catalog.badge.webSync', tone: 'accent' },
+    workbuddy: { key: 'acc.catalog.badge.guidedLots', tone: '' },
+    trae: { key: 'acc.catalog.badge.guidedLots', tone: '' },
+    'trae-cn': { key: 'acc.catalog.badge.guidedLots', tone: '' },
+    deepseek: { key: 'acc.catalog.badge.key', tone: '' },
+    harness: { key: 'acc.catalog.badge.custom', tone: '' }
+  };
+
   var TEMPLATE = JSON.stringify({
     type: 'quotamochi.source',
     schemaVersion: 1,
@@ -42,6 +60,7 @@
 
   var STEPS = ['acc.wiz.step1', 'acc.wiz.step2', 'acc.wiz.step3', 'acc.wiz.step4'];
 
+  function C() { return QM.credits; }
   function t(key) { return QM.t(key); }
   function tr(zh, en) { return QM.tr(zh, en); }
 
@@ -71,9 +90,8 @@
   }
 
   function providerName(id) {
-    var provider = (QM.S.providers || []).filter(function (p) { return p.id === id; })[0];
-    if (id === 'harness') return tr('自定义来源', 'Custom source');
-    return provider ? provider.name : id;
+    if (id === 'harness') return t('acc.customSource');
+    return C().providerDisplay(id).name;
   }
 
   function helpLink(id) {
@@ -83,11 +101,66 @@
   }
 
   function notice(op) {
+    if (editor.busy || editor.awaiting) op = null;
     var message = editor.error || editor.hint || (op && op.notice && op.notice.text);
     if (!message) return '';
     var kind = editor.error ? 'error' : (op && op.notice && op.notice.kind === 'error') ? 'error'
       : (op && op.notice && op.notice.kind === 'success') ? 'success' : '';
     return '<p class="editor-message" role="status" data-kind="' + kind + '">' + U.esc(message) + '</p>';
+  }
+
+  /* ---------- Step 1 分组接入目录 ---------- */
+
+  function catalogCardHtml(id, name, actionAttr, actionVal) {
+    var badge = CATALOG_BADGE[id];
+    var hintKey = 'acc.catalog.hint.' + id;
+    var hint = QM.i18nHas && QM.i18nHas(hintKey) ? t(hintKey) : '';
+    return '<button type="button" class="catalog-card" ' + actionAttr + '="' + U.esc(actionVal) + '">' +
+      '<div class="catalog-card-head"><b>' + U.esc(name) + '</b>' +
+      (badge ? '<span class="catalog-badge"' + (badge.tone ? ' data-tone="' + U.esc(badge.tone) + '"' : '') + '>' +
+        U.esc(t(badge.key)) + '</span>' : '') +
+      '</div>' +
+      (hint ? '<span class="catalog-hint">' + U.esc(hint) + '</span>' : '') +
+      '</button>';
+  }
+
+  function catalogHtml(op) {
+    var providers = QM.S.providers || [];
+    var byId = Object.create(null);
+    providers.forEach(function (p) { byId[p.id] = p; });
+
+    var subCards = SUBSCRIPTION_IDS.filter(function (id) { return !!byId[id]; }).map(function (id) {
+      return catalogCardHtml(id, providerName(id), 'data-account-action="add" data-value', id);
+    }).join('');
+
+    var creditCards = [
+      catalogCardHtml('openai-credits', C().providerDisplay('openai-credits').name, 'data-catalog-pool', 'openai-credits'),
+      catalogCardHtml('workbuddy', C().providerDisplay('workbuddy').name, 'data-catalog-pool', C().defaultWorkbuddyPoolId()),
+      catalogCardHtml('trae', C().providerDisplay('trae').name, 'data-catalog-pool', C().defaultTraePoolId())
+    ].join('');
+
+    var known = Object.create(null);
+    SUBSCRIPTION_IDS.concat(BALANCE_CUSTOM_IDS).forEach(function (id) { known[id] = true; });
+    var balIds = BALANCE_CUSTOM_IDS.filter(function (id) { return !!byId[id]; });
+    providers.forEach(function (p) { if (!known[p.id]) balIds.push(p.id); });
+    var balCards = balIds.map(function (id) {
+      return catalogCardHtml(id, providerName(id), 'data-account-action="add" data-value', id);
+    }).join('');
+
+    return '<h2>' + U.esc(t('acc.wiz.title')) + '</h2>' +
+      '<p class="note">' + U.esc(tr('选择来源开始连接，或点左侧「接入本机」自动发现已有登录。',
+        'Choose a source to get started, or use Connect from this computer to discover existing sign-ins.')) + '</p>' +
+      (subCards
+        ? '<div class="catalog-group"><div class="catalog-group-title">' + U.esc(t('acc.catalog.sub')) + '</div>' +
+          '<div class="catalog-grid">' + subCards + '</div></div>'
+        : '') +
+      '<div class="catalog-group"><div class="catalog-group-title">' + U.esc(t('acc.catalog.credits')) + '</div>' +
+      '<div class="catalog-grid">' + creditCards + '</div></div>' +
+      (balCards
+        ? '<div class="catalog-group"><div class="catalog-group-title">' + U.esc(t('acc.catalog.balance')) + '</div>' +
+          '<div class="catalog-grid">' + balCards + '</div></div>'
+        : '') +
+      notice(op);
   }
 
   /* ---------- 表单片段 ---------- */
@@ -122,9 +195,9 @@
 
   function credentialForm(f) {
     if (f.provider === 'antigravity' && f.harness === 'none') {
-      return '<p class="note">' + U.esc(tr('复用已登录的 Antigravity。先测试本机连接；需要登录时再启动官方 CLI。',
-        'Try the existing Antigravity session first. Start the official CLI login if needed.')) + '</p>' +
-        '<div class="editor-actions">' + button(tr('打开 Antigravity 登录', 'Open Antigravity sign-in'), 'connect', 'antigravity') +
+      return '<p class="note">' + U.esc(tr('先点「保存并测试」，通过本机 agy CLI 读取额度。如果提示登录失效，再打开 CLI 登录，在浏览器完成授权后回来重试。',
+        'Choose Save and test to check usage through the local agy CLI. If required, open CLI sign-in, authorize in the browser and retry.')) + '</p>' +
+        '<div class="editor-actions">' + button(tr('打开 CLI 登录', 'Open CLI sign-in'), 'connect', 'antigravity') +
         helpLink(f.provider) + '</div>';
     }
     if (f.provider === 'harness' || f.harness !== 'none') return '';
@@ -183,6 +256,8 @@
     var f = editor.draft.fields;
     var source = !Object.prototype.hasOwnProperty.call(HELP, f.provider);
     var busy = editor.busy || editor.awaiting;
+    var localAg = f.provider === 'antigravity' && f.harness === 'none';
+    var testAg = localAg && f.enabled !== false && !f.editingId;
     var isTool = f.provider === 'codex' || f.provider === 'antigravity';
     var approval = op && op.approvalCode && editor.awaiting
       ? '<p role="status">' + U.esc(t('acc.wiz.auth.code')) + ' <code>' + U.esc(op.approvalCode) + '</code> ' +
@@ -206,15 +281,15 @@
       field(t('acc.alias'), 'alias', f.alias) +
       (source ? '' : field(t('acc.shortName'), '__short', shortOf(f), { readonly: true })) +
       '</div>' +
-      '<p class="note">' + U.esc(t('acc.secretNote')) + '</p>' +
+      (localAg ? '' : '<p class="note">' + U.esc(t('acc.secretNote')) + '</p>') +
       (source ? sourceForm(f, true) : credentialForm(f)) + advanced +
       '<div class="editor-actions">' +
       '<button class="btn btn-primary" type="submit">' +
-      U.esc(f.editingId ? t('acc.save') : t('acc.test')) + '</button>' +
+      U.esc(testAg ? tr('保存并测试', 'Save and test') : f.editingId ? t('acc.save') : t('acc.test')) + '</button>' +
       button(t('common.cancel'), 'cancel') +
       '</div></fieldset>' +
       (busy ? '<div class="wait-state"><span class="spin" aria-hidden="true"></span>' +
-        U.esc(editor.awaiting ? t('acc.wiz.auth.waiting') : t('acc.testing')) + '</div>' : '') +
+        U.esc(editor.awaiting && !testAg ? t('acc.wiz.auth.waiting') : t('acc.testing')) + '</div>' : '') +
       approval + notice(op) + '</form>';
   }
 
@@ -226,11 +301,6 @@
     return row && row.short ? row.short : t('common.unknown');
   }
 
-  /**
-   * 保存后定位新账号：优先用草稿里的显式 ID（用户输入或模板字段），
-   * 其次用「这次保存唯一新增的账号」。默认 / 导入模板 / 浏览器授权的 ID 由 Rust 决定，
-   * 草稿为空时两者都说不清，就不做猜测。
-   */
   function resolveCreated() {
     var accounts = QM.S.accounts || [];
     var draftId = editor.draft && editor.draft.fields ? editor.draft.fields.id : '';
@@ -239,7 +309,6 @@
     return added.length === 1 ? added[0].account.id : null;
   }
 
-  /** 认不出新账号时：给出明确的「已连接」状态和后续编辑入口，不静默结束。 */
   function connectedHtml(op) {
     var ok = op && op.notice && op.notice.kind === 'success';
     return '<div class="wait-state"><b>' + U.esc(ok ? t('acc.wiz.test.ok') : t('acc.wiz.test.fail')) + '</b>' +
@@ -273,14 +342,26 @@
       '<div class="editor-actions">' + button(t('common.next'), 'step4', '', true) + '</div>';
   }
 
+  function currentColorFor(accountId) {
+    if (editor.selectedColor) return editor.selectedColor.toLowerCase();
+    var row = (QM.view || []).filter(function (r) { return r.accountId === accountId && r.color; })[0];
+    return row && row.color ? String(row.color).toLowerCase() : '';
+  }
+
   function nameStepHtml(op) {
     var id = editor.createdId;
     var entry = (QM.S.accounts || []).filter(function (a) { return a.account.id === id; })[0];
     var alias = entry ? entry.account.alias : '';
+    var activeHex = currentColorFor(id);
+    var en = QM.S.lang === 'en';
     var swatches = QM.PALETTE.map(function (item) {
       var hex = QM.S.mode === 'dark' ? item.dark : item.light;
-      return '<button type="button" class="swatch" role="radio" aria-checked="false" data-acct-color="' +
-        U.esc(hex) + '" title="' + U.esc(item.zh) + '" style="background:' + U.esc(hex) + '"></button>';
+      var checked = activeHex && (activeHex === hex.toLowerCase() ||
+        activeHex === item.light.toLowerCase() || activeHex === item.dark.toLowerCase());
+      var label = en ? (item.en || item.id) : (item.zh || item.id);
+      return '<button type="button" class="swatch" role="radio" aria-checked="' + (checked ? 'true' : 'false') +
+        '" data-acct-color="' + U.esc(hex) + '" title="' + U.esc(label) +
+        '" aria-label="' + U.esc(label) + '" style="background:' + U.esc(hex) + '"></button>';
     }).join('');
     return '<form id="account-name" class="editor-form">' +
       '<h2>' + U.esc(t('acc.wiz.step4')) + '</h2>' +
@@ -292,7 +373,8 @@
       '<p class="note">' + U.esc(tr('宿主只保存一个颜色：这里保存的是当前外观下的那个。',
         'The host stores a single colour: the one for the current appearance is saved.')) + '</p>' +
       '<div class="editor-actions">' +
-      '<button class="btn btn-primary" type="submit">' + U.esc(t('acc.wiz.finish')) + '</button>' +
+      '<button class="btn btn-primary" type="submit"' + (editor.busy ? ' disabled' : '') + '>' +
+      U.esc(t('acc.wiz.finish')) + '</button>' +
       button(t('common.back'), 'step3') + '</div>' + notice(op) + '</form>';
   }
 
@@ -306,7 +388,9 @@
       return;
     }
     if (editor.draft) {
-      panel.innerHTML = stepsHtml() + formHtml(op);
+      /* 编辑已有账号不是 4 步连接向导：隐藏 .steps-dots！ */
+      var isEditing = !!(editor.draft.fields && editor.draft.fields.editingId);
+      panel.innerHTML = (isEditing ? '' : stepsHtml()) + formHtml(op);
       var password = panel.querySelector('[data-draft=secret]');
       if (password) password.value = editor.draft.secret;
       return;
@@ -320,29 +404,34 @@
       return;
     }
 
+    if (S.poolId && !S.accountId) {
+      var pool = C().poolById(S.poolId);
+      if (pool && QM.creditPoolsUi) {
+        panel.innerHTML = QM.creditPoolsUi.renderDetail(pool);
+        return;
+      }
+    }
+
     var selected = (S.accounts || []).filter(function (a) { return a.account.id === S.accountId; })[0];
     if (!selected) {
-      panel.innerHTML = '<h2>' + U.esc(t('acc.wiz.title')) + '</h2>' +
-        '<p class="note">' + U.esc(tr('选择平台开始，或发现这台电脑上已有的登录。',
-          'Choose a provider, or discover existing sign-ins on this computer.')) + '</p>' +
-        '<div class="source-grid">' +
-        (S.providers || []).map(function (provider) {
-          return '<button type="button" class="source-card" data-account-action="add" data-value="' +
-            U.esc(provider.id) + '"><b>' + U.esc(providerName(provider.id)) + '</b><span>' +
-            U.esc(provider.code || provider.id) + '</span></button>';
-        }).join('') + '</div>' + notice(op);
+      panel.innerHTML = catalogHtml(op);
       return;
     }
     var account = selected.account;
     var statusText = !selected.enabled ? t('acc.disabled')
       : selected.status ? QM.format.accountReason(selected.status, S.lang) || t('acc.connected')
       : t('acc.never');
+    var agWarning = account.provider === 'antigravity' && selected.enabled &&
+      (selected.status === 'auth_expired' || selected.status === 'stale_cache');
     panel.innerHTML = '<h2>' + U.esc(account.alias) + '</h2>' +
       '<p class="note">' + U.esc(providerName(account.provider)) + ' · ' + U.esc(statusText) + '</p>' +
+      (agWarning ? '<p class="editor-message" data-kind="warn">' + U.esc(tr(
+        '当前读数未更新。已登录？点刷新重试。如果仍需授权，请点编辑，打开 CLI 登录。',
+        'Usage is out of date. Already signed in? Refresh to retry. If required, choose Edit and open CLI sign-in.')) + '</p>' : '') +
       '<div class="editor-actions">' +
       button(t('common.edit'), 'edit', account.id) +
       button(t('chrome.refresh'), 'refresh', account.id) +
-      button(selected.enabled ? t('acc.disabled') : t('common.show'), selected.enabled ? 'disable' : 'enable', account.id) +
+      button(selected.enabled ? t('acc.disable') : t('acc.enable'), selected.enabled ? 'disable' : 'enable', account.id) +
       button(t('common.remove'), 'remove', account.id) + '</div>' + notice(op);
   }
 
@@ -354,6 +443,7 @@
       if (editor.step === 2 && editor.draft && !editor.draft.fields.editingId) {
         editor.createdId = resolveCreated();
         editor.ambiguous = !editor.createdId;
+        editor.selectedColor = null;
         editor.draft = null;
         editor.step = 3;
       } else {
@@ -370,6 +460,8 @@
   /* ---------- 事件 ---------- */
 
   function wire(root) {
+    if (QM.creditPoolsUi) QM.creditPoolsUi.wire(root);
+
     function redraw() { QM.render(); }
 
     function fail(error) {
@@ -383,7 +475,6 @@
       editor.busy = true;
       editor.error = '';
       editor.hint = '';
-      /* 记下保存前已有的账号：保存后唯一新增的那个就是这次建的账号。 */
       editor.knownIds = (QM.S.accounts || []).map(function (a) { return a.account.id; });
       redraw();
       QM.api.send(action, false).then(function () {
@@ -391,7 +482,9 @@
         if (action.type === 'saveAccount' || action.method === 'openDesign') {
           editor.draft.secret = '';
           editor.awaiting = true;
-          if (action.method === 'openDesign') editor.hint = tr('请在浏览器同意，然后返回这里。', 'Approve in your browser and return here.');
+          if (action.method === 'openDesign') {
+            editor.hint = tr('请在浏览器同意，然后返回这里。', 'Approve in your browser and return here.');
+          }
           QM.api.fetchState();
         } else {
           editor.hint = tr('完成登录后，点击「测试」。', 'Complete sign-in, then choose Test.');
@@ -406,19 +499,36 @@
         submit({ type: 'saveAccount', draft: editor.draft });
       } else if (event.target.id === 'account-name') {
         event.preventDefault();
-        var alias = root.querySelector('[data-name=alias]');
+        if (editor.busy) return;
+        var aliasInput = root.querySelector('[data-name=alias]');
+        var nextAlias = aliasInput ? aliasInput.value.trim() : '';
         var id = editor.createdId;
         if (!id) { editor.step = 0; redraw(); return; }
+        var existing = (QM.S.accounts || []).filter(function (a) { return a.account.id === id; })[0];
+        if (existing && (!nextAlias || nextAlias === existing.account.alias)) {
+          editor.step = 0;
+          editor.createdId = null;
+          editor.selectedColor = null;
+          QM.S.accountId = id;
+          redraw();
+          return;
+        }
+        /* AGY / 普通账号 Step 4 同步改名：等待后端同步落盘后再结束向导，避免竞态丢改名。 */
         editor.busy = true;
+        editor.error = '';
+        redraw();
         QM.api.send({ type: 'accountEditor', provider: null, accountId: id }, false).then(function (fields) {
-          fields.alias = alias ? alias.value : fields.alias;
+          fields.alias = nextAlias || fields.alias;
           return QM.api.send({ type: 'saveAccount', draft: { fields: fields, secret: '', agentSource: '' } }, false);
         }).then(function () {
           editor.busy = false;
           editor.step = 0;
           editor.createdId = null;
+          editor.selectedColor = null;
           QM.S.accountId = id;
-          QM.api.fetchState();
+          return QM.api.fetchState();
+        }).then(function () {
+          redraw();
         }, fail);
       }
     });
@@ -443,10 +553,24 @@
     }, true);
 
     root.addEventListener('click', function (event) {
+      var poolCard = event.target.closest('[data-catalog-pool]');
+      if (poolCard) {
+        var pid = poolCard.getAttribute('data-catalog-pool');
+        QM.S.accountId = null;
+        QM.S.poolId = pid;
+        editor.step = 0;
+        editor.draft = null;
+        editor.error = '';
+        editor.hint = '';
+        redraw();
+        return;
+      }
+
       var swatch = event.target.closest('[data-acct-color]');
       if (swatch) {
         var hex = swatch.getAttribute('data-acct-color');
         var rgb = U.toRgb(hex);
+        editor.selectedColor = hex;
         var rows = root.querySelectorAll('[data-acct-color]');
         for (var i = 0; i < rows.length; i++) rows[i].setAttribute('aria-checked', rows[i] === swatch ? 'true' : 'false');
         if (editor.createdId && rgb) {
@@ -456,6 +580,7 @@
         }
         return;
       }
+
       var el = event.target.closest('[data-account-action]');
       if (!el) return;
       event.preventDefault();
@@ -472,6 +597,7 @@
         editor.step = 0;
         editor.advanced = false;
         editor.createdId = null;
+        editor.selectedColor = null;
         QM.api.command({ type: 'cancelAccount' });
         redraw();
         return;
@@ -480,9 +606,9 @@
       if (command === 'step3') { editor.step = 3; redraw(); return; }
       if (command === 'step4') { editor.step = 4; redraw(); return; }
       if (command === 'finish') {
-        /* 认不出新账号：回到账号列表，由用户选中后编辑。 */
         editor.step = 0;
         editor.createdId = null;
+        editor.selectedColor = null;
         editor.ambiguous = false;
         editor.draft = null;
         redraw();
@@ -492,6 +618,7 @@
 
       if (command === 'add' || command === 'edit') {
         var token = ++editor.sequence;
+        QM.S.poolId = null;
         if (command === 'edit') QM.S.accountId = value;
         QM.api.send({
           type: 'accountEditor',
@@ -535,7 +662,6 @@
       } else if (command === 'enable' || command === 'disable') {
         QM.api.command({ type: 'setAccountEnabled', accountId: value, enabled: command === 'enable' });
       } else if (command === 'remove') {
-        /* 删除会连本机凭据一起删，必须先确认；取消时什么都不做。 */
         QM.confirm({
           title: tr('移除账号', 'Remove account'),
           text: t('acc.removeConfirm'),
@@ -572,6 +698,7 @@
       editor.error = '';
       editor.hint = '';
       editor.createdId = null;
+      editor.selectedColor = null;
       editor.knownIds = [];
       editor.ambiguous = false;
     }

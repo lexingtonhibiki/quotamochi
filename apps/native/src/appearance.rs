@@ -15,8 +15,12 @@ use serde::{Deserialize, Serialize};
 use crate::effects::{EffectPreset, QuotaColors};
 
 pub const FILE: &str = "native-layout.json";
-pub const WIDGET_MIN: (u32, u32) = (140, 66);
+pub const WIDGET_MIN: (u32, u32) = (140, 44);
 pub const WIDGET_MAX: (u32, u32) = (720, 360);
+pub const WIDGET_CREDIT_ROW_HEIGHT: u32 = 22;
+pub const WIDGET_CREDIT_OVERFLOW_HEIGHT: u32 = 14;
+pub const MAX_WIDGET_CREDIT_POOLS: usize = 4;
+const WIDGET_CREDIT_ONLY_CHROME: u32 = 22;
 const WIDGET_TWO_COLUMNS: u32 = 224;
 const WIDGET_BALANCE_MIN_WIDTH: u32 = 188;
 const COLUMN_WIDTH: i32 = 84;
@@ -112,6 +116,9 @@ pub struct WidgetColumns {
     pub month: bool,
     pub has_month: bool,
     monetary_balance: bool,
+    pub has_rows: bool,
+    pub grant: bool,
+    pub credit_pools: u8,
 }
 
 impl Default for WidgetColumns {
@@ -122,12 +129,16 @@ impl Default for WidgetColumns {
             month: false,
             has_month: false,
             monetary_balance: false,
+            has_rows: true,
+            grant: false,
+            credit_pools: 0,
         }
     }
 }
 
 impl WidgetColumns {
     pub fn from_rows(rows: &[ResolvedDisplayItem<'_>], show_monthly: bool) -> Self {
+        let has_rows = rows.iter().any(ResolvedDisplayItem::visible_in_widget);
         let present = |index: usize| {
             rows.iter()
                 .any(|row| row.visible_in_widget() && row.windows[index].is_some())
@@ -151,7 +162,36 @@ impl WidgetColumns {
             month,
             has_month,
             monetary_balance,
+            has_rows,
+            grant: false,
+            credit_pools: 0,
         }
+    }
+
+    pub fn set_credit_pools(&mut self, count: usize) {
+        self.credit_pools = count.min(u8::MAX as usize) as u8;
+        self.grant = count > 0;
+        if self.grant && !self.has_rows {
+            self.week = false;
+        }
+    }
+
+    pub fn visible_credit_pool_count(self) -> u8 {
+        if self.credit_pools > 0 {
+            self.credit_pools.min(MAX_WIDGET_CREDIT_POOLS as u8)
+        } else if self.grant {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn credit_pool_overflow(self) -> u8 {
+        self.credit_pools.saturating_sub(MAX_WIDGET_CREDIT_POOLS as u8)
+    }
+
+    pub fn credit_only(self) -> bool {
+        !self.has_rows && self.visible_credit_pool_count() > 0
     }
 
     pub fn iter(self) -> impl Iterator<Item = (usize, WindowKey)> {
@@ -164,7 +204,7 @@ impl WidgetColumns {
 
     fn width_adjustment(self) -> i32 {
         let adjustment = (self.iter().count() as i32 - 2) * COLUMN_WIDTH;
-        let minimum_width = if self.monetary_balance {
+        let minimum_width = if self.monetary_balance || self.visible_credit_pool_count() > 0 {
             WIDGET_BALANCE_MIN_WIDTH
         } else {
             WIDGET_MIN.0
@@ -191,14 +231,44 @@ impl WidgetColumns {
                 .saturating_add_signed(self.width_adjustment())
                 .min(WIDGET_MAX.0),
         );
-        options.height = settings.scaled(settings.height);
+        let height = if self.credit_only() {
+            (WIDGET_CREDIT_ONLY_CHROME + self.grant_height()).min(WIDGET_MAX.1)
+        } else {
+            (settings.height + self.grant_height()).min(WIDGET_MAX.1)
+        };
+        options.height = settings.scaled(height);
         options
+    }
+
+    // The optional credit footer is added at presentation time, never persisted
+    // into the user's chosen ledger height on every resize.
+    pub fn grant_height(self) -> u32 {
+        let visible = u32::from(self.visible_credit_pool_count());
+        if visible == 0 {
+            return 0;
+        }
+        let overflow = if self.credit_pool_overflow() > 0 {
+            WIDGET_CREDIT_OVERFLOW_HEIGHT
+        } else {
+            0
+        };
+        visible * WIDGET_CREDIT_ROW_HEIGHT + overflow
     }
 
     pub fn saved_width(self, actual: u32) -> u32 {
         actual
             .saturating_add_signed(-self.width_adjustment())
             .clamp(WIDGET_TWO_COLUMNS, WIDGET_MAX.0)
+    }
+
+    pub fn saved_height(self, actual: u32, current: u32) -> u32 {
+        if self.credit_only() {
+            current.clamp(WIDGET_MIN.1, WIDGET_MAX.1)
+        } else {
+            actual
+                .saturating_sub(self.grant_height())
+                .clamp(WIDGET_MIN.1, WIDGET_MAX.1)
+        }
     }
 }
 
@@ -406,6 +476,50 @@ mod tests {
         assert!(ball.show_monthly);
         settings.compact_ball = false;
         assert_eq!(columns.sized(&settings), expanded);
+    }
+
+    #[test]
+    fn grant_footer_only_grows_the_ledger_and_respects_maximum() {
+        let mut widget = WidgetOptions::default();
+        let mut columns = WidgetColumns::default();
+        let base = columns.sized(&widget);
+        columns.grant = true;
+        assert_eq!(columns.sized(&widget).height, base.height + 22);
+        columns.set_credit_pools(3);
+        assert_eq!(columns.grant_height(), 66);
+        assert_eq!(columns.sized(&widget).height, base.height + 66);
+        columns.set_credit_pools(6);
+        assert_eq!(columns.visible_credit_pool_count(), 4);
+        assert_eq!(columns.credit_pool_overflow(), 2);
+        assert_eq!(
+            columns.grant_height(),
+            4 * WIDGET_CREDIT_ROW_HEIGHT + WIDGET_CREDIT_OVERFLOW_HEIGHT
+        );
+        widget.height = WIDGET_MAX.1;
+        assert_eq!(columns.sized(&widget).height, WIDGET_MAX.1);
+        widget.compact_ball = true;
+        assert_eq!(columns.sized(&widget).height, widget.scaled(56));
+    }
+
+    #[test]
+    fn zero_row_credit_only_clamps_height_tightly_and_preserves_saved_ledger_height() {
+        let widget = WidgetOptions::default();
+        let mut columns = WidgetColumns::from_rows(&[], false);
+        assert!(!columns.has_rows);
+        columns.set_credit_pools(1);
+        assert!(columns.credit_only());
+        assert!(!columns.week);
+        assert_eq!(columns.sized(&widget).height, 44);
+        assert_eq!(columns.saved_height(44, widget.height), widget.height);
+
+        columns.set_credit_pools(2);
+        assert_eq!(columns.sized(&widget).height, 66);
+
+        columns.set_credit_pools(3);
+        assert_eq!(columns.sized(&widget).height, 88);
+
+        columns.set_credit_pools(5);
+        assert_eq!(columns.sized(&widget).height, 22 + 4 * 22 + 14);
     }
 
     #[test]

@@ -4,11 +4,17 @@ use std::{
     time::Instant,
 };
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 pub use quota_adapters::local::{antigravity_account, discover_local_accounts};
 use quota_adapters::{antigravity, codex, credentials, local::BUILTIN_PROVIDERS};
 use quota_core::{
     config::{AccountConfig, CredentialRef, HarnessConfig, StudioPreset, WindowPrefs, DEFAULT_POLL_SECONDS},
+    credits::{
+        self, CreditLot, CreditPoolSnapshot, LotExpiry, PoolSyncConfig, PoolSyncState,
+        PoolSyncStatus, CREDIT_POOL_SCHEMA_VERSION, OPENAI_CREDITS_POOL_ID, TRAE_CN_POOL_ID,
+        WORKBUDDY_AI_POOL_ID,
+    },
+    dashboard::CreditPoolView,
     display::{DisplayCatalog, DisplayConfig},
     format::provider_meta,
     valid_id, Account, Batch, Density, QuotaSnapshot, Theme, ValueMode,
@@ -625,6 +631,11 @@ fn available_name(base: &str, used: impl Fn(&str) -> bool, separator: &str) -> S
 }
 
 pub struct Model {
+    pub credit_pools: Vec<CreditPoolView>,
+    pub demo_credit_pools: Vec<CreditPoolView>,
+    pub openai_grant: Option<quota_core::dashboard::OpenaiGrant>,
+    pub grant_widget: bool,
+    pub grant_offline: bool,
     pub demo_open: bool,
     pub profile_isolated: bool,
     pub mock_batch: Batch,
@@ -698,6 +709,7 @@ impl Model {
         audit_events: Vec<AuditEvent>,
     ) -> Self {
         let now = Utc::now();
+        let local_today = Local::now().date_naive();
         let configured_snapshots = snapshots
             .into_iter()
             .map(|snap| (snap.account.id.clone(), snap))
@@ -705,12 +717,18 @@ impl Model {
         let theme_draft = ThemeDraft::from_state(&theme, &prefs);
         let pinned = prefs.pinned;
         let mock_batch = Batch::demo_at(now);
+        let demo_credit_pools = demo_credit_pools_at(now, local_today);
         let mut demo_display = DisplayConfig::default();
         demo_display.reconcile(&quota_adapters::display::catalog(
             &mock_batch.accounts,
             &demo_display,
         ));
         Self {
+            credit_pools: Vec::new(),
+            demo_credit_pools,
+            openai_grant: None,
+            grant_widget: true,
+            grant_offline: false,
             demo_open: false,
             profile_isolated: false,
             mock_batch,
@@ -771,6 +789,79 @@ impl Model {
         model
     }
 
+    pub fn set_credit_pools(&mut self, pools: Vec<CreditPoolView>) {
+        if let Some(openai) = pools
+            .iter()
+            .find(|pool| pool.pool_id == OPENAI_CREDITS_POOL_ID)
+        {
+            self.openai_grant = credits::to_legacy_openai_grant(&openai.evaluated);
+            self.grant_widget = openai.widget;
+            self.grant_offline = matches!(
+                openai.sync_status,
+                PoolSyncStatus::Offline
+                    | PoolSyncStatus::AuthRequired
+                    | PoolSyncStatus::ParseError
+            );
+        } else {
+            self.openai_grant = None;
+            self.grant_widget = true;
+            self.grant_offline = false;
+        }
+        self.credit_pools = pools;
+    }
+
+    pub fn active_credit_pools(&self) -> &[CreditPoolView] {
+        if self.is_demo() {
+            &self.demo_credit_pools
+        } else {
+            &self.credit_pools
+        }
+    }
+
+    pub fn refresh_demo_credit_pools(&mut self, now: DateTime<Utc>) {
+        self.demo_credit_pools = demo_credit_pools_at(now, Local::now().date_naive());
+    }
+
+    pub fn widget_credit_pools(&self) -> Vec<&CreditPoolView> {
+        if self.is_demo() || !self.appearance.widget.show_balances {
+            return Vec::new();
+        }
+        self.credit_pools
+            .iter()
+            .filter(|pool| {
+                pool.widget
+                    && (pool.remaining_minor.is_some()
+                        || pool.recorded_at.is_some()
+                        || pool.sync_status == PoolSyncStatus::AuthRequired
+                        || pool.error.is_some())
+            })
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    pub fn has_widget_credit_pools(&self) -> bool {
+        !self.widget_credit_pools().is_empty() || self.visible_openai_grant().is_some()
+    }
+
+    pub fn visible_openai_grant(&self) -> Option<&quota_core::dashboard::OpenaiGrant> {
+        self.openai_grant.as_ref().filter(|g| !self.is_demo() && self.grant_widget
+            && self.appearance.widget.show_balances && g.remaining_cents.is_some())
+    }
+
+    #[allow(dead_code)]
+    pub fn openai_grant_stale(&self) -> bool {
+        if let Some(pool) = self
+            .credit_pools
+            .iter()
+            .find(|pool| pool.pool_id == OPENAI_CREDITS_POOL_ID)
+        {
+            return pool.stale || !pool.automatic;
+        }
+        self.openai_grant.is_some_and(|g| !g.automatic || self.grant_offline ||
+            chrono::Utc::now() - g.recorded_at >= chrono::Duration::minutes(30)
+            || g.expires_on.is_some_and(|d| d < chrono::Local::now().date_naive()))
+    }
+
     pub fn is_demo(&self) -> bool {
         self.demo_open
     }
@@ -820,7 +911,16 @@ impl Model {
             &catalog,
             self.active_display_config(),
         );
-        crate::appearance::WidgetColumns::from_rows(&rows, self.appearance.widget.show_monthly)
+        let mut columns =
+            crate::appearance::WidgetColumns::from_rows(&rows, self.appearance.widget.show_monthly);
+        let pool_count = self.widget_credit_pools().len();
+        let effective_count = if pool_count > 0 {
+            pool_count
+        } else {
+            usize::from(self.visible_openai_grant().is_some())
+        };
+        columns.set_credit_pools(effective_count);
+        columns
     }
 
     pub fn recent_snapshots(&self) -> Option<&HashMap<String, QuotaSnapshot>> {
@@ -872,6 +972,205 @@ impl Model {
             })
             .collect()
     }
+}
+
+pub fn demo_credit_pools_at(now: DateTime<Utc>, local_today: NaiveDate) -> Vec<CreditPoolView> {
+    let openai_desc = credits::pool_descriptor(OPENAI_CREDITS_POOL_ID).expect("openai-credits");
+    let openai_at = now - TimeDelta::minutes(3);
+    let openai_snap = CreditPoolSnapshot {
+        schema_version: CREDIT_POOL_SCHEMA_VERSION,
+        pool_id: openai_desc.pool_id.into(),
+        provider: openai_desc.provider.into(),
+        label: openai_desc.label.into(),
+        short_label: openai_desc.short_label.into(),
+        organization: Some("Demo Workspace".into()),
+        unit: openai_desc.unit,
+        scale: openai_desc.scale,
+        automatic: true,
+        total_minor: Some(10_000),
+        remaining_minor: Some(7_500),
+        lots: vec![
+            CreditLot {
+                lot_id: Some("demo-oa-1".into()),
+                source: Some("grant".into()),
+                scope: None,
+                total_minor: Some(2_500),
+                remaining_minor: 1_500,
+                received_on: Some(local_today - TimeDelta::days(20)),
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: local_today + TimeDelta::days(5),
+                    tz_offset_minutes: None,
+                },
+            },
+            CreditLot {
+                lot_id: Some("demo-oa-2".into()),
+                source: Some("grant".into()),
+                scope: None,
+                total_minor: Some(7_500),
+                remaining_minor: 6_000,
+                received_on: Some(local_today - TimeDelta::days(10)),
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: local_today + TimeDelta::days(45),
+                    tz_offset_minutes: None,
+                },
+            },
+        ],
+        deduction_order: openai_desc.deduction_order.map(str::to_owned),
+        recorded_at: openai_at,
+    };
+    let openai_cfg = PoolSyncConfig {
+        enabled: true,
+        widget: true,
+        region: None,
+    };
+    let openai_state = PoolSyncState {
+        status: PoolSyncStatus::Synced,
+        pending: false,
+        consecutive_failures: 0,
+        error: None,
+        last_attempt_at: Some(openai_at),
+    };
+    let openai_view = CreditPoolView::from_parts(
+        credits::evaluate_pool(
+            OPENAI_CREDITS_POOL_ID,
+            Some(&openai_snap),
+            Some(&openai_state),
+            now,
+            local_today,
+        ),
+        &openai_cfg,
+        &openai_state,
+    );
+
+    let wb_desc = credits::pool_descriptor(WORKBUDDY_AI_POOL_ID).expect("workbuddy-ai");
+    let wb_at = now - TimeDelta::minutes(12);
+    let wb_snap = CreditPoolSnapshot {
+        schema_version: CREDIT_POOL_SCHEMA_VERSION,
+        pool_id: wb_desc.pool_id.into(),
+        provider: wb_desc.provider.into(),
+        label: wb_desc.label.into(),
+        short_label: wb_desc.short_label.into(),
+        organization: None,
+        unit: wb_desc.unit,
+        scale: wb_desc.scale,
+        automatic: false,
+        total_minor: Some(300_000),
+        remaining_minor: Some(240_000),
+        lots: vec![
+            CreditLot {
+                lot_id: Some("demo-wb-checkin".into()),
+                source: Some("checkin".into()),
+                scope: None,
+                total_minor: Some(50_000),
+                remaining_minor: 40_000,
+                received_on: Some(local_today - TimeDelta::days(10)),
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: local_today + TimeDelta::days(6),
+                    tz_offset_minutes: Some(480),
+                },
+            },
+            CreditLot {
+                lot_id: Some("demo-wb-plan".into()),
+                source: Some("plan_base".into()),
+                scope: None,
+                total_minor: Some(250_000),
+                remaining_minor: 200_000,
+                received_on: Some(local_today - TimeDelta::days(6)),
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: local_today + TimeDelta::days(24),
+                    tz_offset_minutes: Some(480),
+                },
+            },
+        ],
+        deduction_order: wb_desc.deduction_order.map(str::to_owned),
+        recorded_at: wb_at,
+    };
+    let wb_cfg = PoolSyncConfig {
+        enabled: false,
+        widget: true,
+        region: Some("intl".into()),
+    };
+    let wb_state = PoolSyncState::default();
+    let wb_view = CreditPoolView::from_parts(
+        credits::evaluate_pool(
+            WORKBUDDY_AI_POOL_ID,
+            Some(&wb_snap),
+            Some(&wb_state),
+            now,
+            local_today,
+        ),
+        &wb_cfg,
+        &wb_state,
+    );
+
+    let trae_desc = credits::pool_descriptor(TRAE_CN_POOL_ID).expect("trae-cn-credits");
+    let trae_at = now - TimeDelta::minutes(18);
+    let trae_snap = CreditPoolSnapshot {
+        schema_version: CREDIT_POOL_SCHEMA_VERSION,
+        pool_id: trae_desc.pool_id.into(),
+        provider: trae_desc.provider.into(),
+        label: trae_desc.label.into(),
+        short_label: trae_desc.short_label.into(),
+        organization: None,
+        unit: trae_desc.unit,
+        scale: trae_desc.scale,
+        automatic: false,
+        total_minor: Some(4_000),
+        remaining_minor: Some(3_200),
+        lots: vec![
+            CreditLot {
+                lot_id: Some("demo-tc-reward".into()),
+                source: Some("reward".into()),
+                scope: None,
+                total_minor: Some(1_000),
+                remaining_minor: 600,
+                received_on: Some(local_today - TimeDelta::days(12)),
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: local_today + TimeDelta::days(9),
+                    tz_offset_minutes: Some(480),
+                },
+            },
+            CreditLot {
+                lot_id: Some("demo-tc-member".into()),
+                source: Some("membership".into()),
+                scope: None,
+                total_minor: Some(3_000),
+                remaining_minor: 2_600,
+                received_on: Some(local_today - TimeDelta::days(4)),
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: local_today + TimeDelta::days(26),
+                    tz_offset_minutes: Some(480),
+                },
+            },
+        ],
+        deduction_order: trae_desc.deduction_order.map(str::to_owned),
+        recorded_at: trae_at,
+    };
+    let trae_cfg = PoolSyncConfig {
+        enabled: false,
+        widget: true,
+        region: Some("cn".into()),
+    };
+    let trae_state = PoolSyncState::default();
+    let trae_view = CreditPoolView::from_parts(
+        credits::evaluate_pool(
+            TRAE_CN_POOL_ID,
+            Some(&trae_snap),
+            Some(&trae_state),
+            now,
+            local_today,
+        ),
+        &trae_cfg,
+        &trae_state,
+    );
+
+    vec![openai_view, wb_view, trae_view]
 }
 
 #[cfg(test)]
@@ -1036,5 +1335,42 @@ mod tests {
         let legacy = model.visible_accounts();
         assert_eq!(legacy.len(), 1);
         assert_eq!(legacy[0].source, Source::Live);
+    }
+
+    #[test]
+    fn demo_and_widget_credit_pools_follow_single_source_of_truth() {
+        let mut model = Model::for_test();
+        assert_eq!(model.active_credit_pools().len(), 3);
+        assert_eq!(
+            model.active_credit_pools()[0].remaining_text_en.as_deref(),
+            Some("$75.00")
+        );
+        assert_eq!(
+            model.active_credit_pools()[1].remaining_text_en.as_deref(),
+            Some("2,400 credits")
+        );
+        assert_eq!(
+            model.active_credit_pools()[2].remaining_text_en.as_deref(),
+            Some("3,200 credits")
+        );
+        // Demo mode never leaks credit rows into the floating widget.
+        assert!(model.widget_credit_pools().is_empty());
+        assert!(!model.has_widget_credit_pools());
+
+        model.demo_open = false;
+        let pools = demo_credit_pools_at(Utc::now(), Local::now().date_naive());
+        model.set_credit_pools(pools);
+        assert!(!model.grant_offline);
+        assert!(!model.openai_grant_stale());
+        assert_eq!(model.openai_grant.and_then(|g| g.remaining_cents), Some(7500));
+        assert_eq!(model.widget_credit_pools().len(), 3);
+        assert!(model.has_widget_credit_pools());
+        let cols = model.next_widget_columns();
+        assert_eq!(cols.credit_pools, 3);
+        assert!(cols.grant);
+
+        model.appearance.widget.show_balances = false;
+        assert!(model.widget_credit_pools().is_empty());
+        assert!(!model.has_widget_credit_pools());
     }
 }

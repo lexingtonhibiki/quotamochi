@@ -117,11 +117,19 @@
       var current = row && row.color ? row.color : '';
       var pair = current ? QM.color.derivePair(current) : null;
       var near = current ? QM.color.nearStatus(current) : false;
+      var cur = (current || '').toLowerCase();
       var swatches = QM.PALETTE.map(function (item) {
         var hex = QM.S.mode === 'dark' ? item.dark : item.light;
-        return '<button type="button" class="swatch" role="radio" aria-checked="false" data-acct-pick="' +
-          U.esc(id) + '" data-hex="' + U.esc(hex) + '" title="' + U.esc(item.zh) + '" style="background:' +
-          U.esc(hex) + '"></button>';
+        var checked = !!cur && (
+          cur === hex.toLowerCase() ||
+          cur === item.light.toLowerCase() ||
+          cur === item.dark.toLowerCase() ||
+          (pair && (pair.light.toLowerCase() === item.light.toLowerCase() || pair.dark.toLowerCase() === item.dark.toLowerCase()))
+        );
+        var title = QM.S.lang === 'en' ? (item.en || item.id) : item.zh;
+        return '<button type="button" class="swatch" role="radio" aria-checked="' + (checked ? 'true' : 'false') +
+          '" data-acct-pick="' + U.esc(id) + '" data-hex="' + U.esc(hex) + '" title="' + U.esc(title) +
+          '" aria-label="' + U.esc(title) + '" style="background:' + U.esc(hex) + '"></button>';
       }).join('');
       var readout = pair
         ? '<span class="readout">' + U.esc(t('theme.readLight')) + ' <span style="color:' + U.esc(pair.light) + '">■</span> ' +

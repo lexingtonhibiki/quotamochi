@@ -146,6 +146,7 @@
     s.preset = PRESET_FROM[rotation.active] || null;
 
     S.lang = s.lang;
+    S.monthly = s.overviewMonthly;
     S.revision = Number(st.displayRevision) || 0;
     S.profile = st.profile || 'local';
     S.synthetic = !!st.synthetic;
@@ -153,6 +154,9 @@
     S.now = Date.parse(st.now);
     S.items = st.items;
     S.view = window.QuotaMochiApi.rows(st.items, S.now);
+    S.creditPools = Array.isArray(st.creditPools) ? st.creditPools : [];
+    S.openaiGrant = st.openaiGrant || null;
+    S.openaiSync = st.openaiSync || null;
     S.accounts = st.accounts || [];
     S.providers = st.providers || [];
     S.updates = st.updates || null;
@@ -192,7 +196,9 @@
     var S = QM.S;
     var op = S.operation;
     var updates = S.updates;
-    var active = (op && op.pending) || (updates && updates.status && updates.status.kind === 'checking');
+    var poolPending = (S.creditPools || []).some(function (p) { return !!(p && p.pending); });
+    var active = poolPending || (S.openaiSync && S.openaiSync.pending) ||
+      (op && op.pending) || (updates && updates.status && updates.status.kind === 'checking');
     timer = setTimeout(function () {
       if (document.visibilityState === 'visible') fetchState();
       else schedule();
@@ -291,6 +297,88 @@
     return client.request({ type: 'background' }).catch(function () { return null; });
   }
 
+  /* ---------- 积分池（Credit Pools） ---------- */
+
+  function syncCreditPool(poolId, interactive) {
+    return attempt({
+      type: 'syncCreditPool',
+      poolId: String(poolId),
+      interactive: !!interactive
+    });
+  }
+
+  function cancelCreditPoolSync(poolId) {
+    return attempt({
+      type: 'cancelCreditPoolSync',
+      poolId: String(poolId)
+    });
+  }
+
+  function configureCreditPool(poolId, enabled, widget) {
+    return attempt({
+      type: 'configureCreditPool',
+      poolId: String(poolId),
+      enabled: !!enabled,
+      widget: !!widget
+    });
+  }
+
+  function saveManualCreditPool(payload) {
+    var p = payload || {};
+    var action = {
+      type: 'saveManualCreditPool',
+      poolId: String(p.poolId || ''),
+      clear: !!p.clear
+    };
+    if (p.totalMinor != null) action.totalMinor = Math.round(Number(p.totalMinor));
+    if (p.remainingMinor != null) action.remainingMinor = Math.round(Number(p.remainingMinor));
+    if (Array.isArray(p.lots) && p.lots.length) {
+      action.lots = p.lots.map(function (lot) {
+        var item = { remainingMinor: Math.round(Number(lot.remainingMinor)) };
+        if (lot.lotId) item.lotId = String(lot.lotId);
+        if (lot.source) item.source = String(lot.source);
+        if (lot.scope) item.scope = String(lot.scope);
+        if (lot.totalMinor != null) item.totalMinor = Math.round(Number(lot.totalMinor));
+        if (lot.receivedOn) item.receivedOn = String(lot.receivedOn);
+        if (lot.expiresOn) item.expiresOn = String(lot.expiresOn);
+        if (lot.expiresAt) item.expiresAt = String(lot.expiresAt);
+        if (lot.perpetual) item.perpetual = true;
+        return item;
+      });
+    }
+    return attempt(action);
+  }
+
+  function disconnectCreditPool(poolId, clearRecord) {
+    return attempt({
+      type: 'disconnectCreditPool',
+      poolId: String(poolId),
+      clearRecord: clearRecord !== false
+    });
+  }
+
+  function openProviderHelp(provider) {
+    return send({ type: 'openProviderHelp', provider: String(provider) }, false)
+      .then(function () { return true; }, function () { return false; });
+  }
+
+  /* 兼容旧 OpenAI 赠金快捷别名 */
+  function syncOpenaiGrant(interactive) {
+    return syncCreditPool('openai-credits', interactive);
+  }
+
+  function configureOpenaiGrant(enabled, widget) {
+    return configureCreditPool('openai-credits', enabled, widget);
+  }
+
+  function saveOpenaiGrant(totalCents, remainingCents) {
+    return attempt({
+      type: 'saveOpenaiGrant',
+      totalCents: Math.round(Number(totalCents)),
+      remainingCents: remainingCents == null ? null : Math.round(Number(remainingCents))
+    });
+  }
+
   function onState(fn) { listeners.push(fn); }
 
   QM.api = {
@@ -317,6 +405,15 @@
     themeFile: themeFile,
     clearBackground: clearBackground,
     background: background,
+    syncCreditPool: syncCreditPool,
+    cancelCreditPoolSync: cancelCreditPoolSync,
+    configureCreditPool: configureCreditPool,
+    saveManualCreditPool: saveManualCreditPool,
+    disconnectCreditPool: disconnectCreditPool,
+    openProviderHelp: openProviderHelp,
+    syncOpenaiGrant: syncOpenaiGrant,
+    configureOpenaiGrant: configureOpenaiGrant,
+    saveOpenaiGrant: saveOpenaiGrant,
     onState: onState,
     status: function () { return { busy: busy, writing: writing, host: isHost() }; },
     PREF_KEYS: PREF_KEYS,

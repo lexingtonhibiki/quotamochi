@@ -63,25 +63,26 @@ impl SoftwarePainter {
         if width == 0 || height == 0 {
             return;
         }
-        let pixels: Vec<Rgba> = match &delta.image {
-            ImageData::Color(image) => image.pixels.iter().map(Color32::to_array).collect(),
-            ImageData::Font(image) => image
-                .srgba_pixels(None)
-                .map(|color| color.to_array())
-                .collect(),
+        let patch = match &delta.image {
+            ImageData::Color(image) => {
+                TextureData::Rgba(image.pixels.iter().map(Color32::to_array).collect())
+            }
+            ImageData::Font(image) => TextureData::Alpha(
+                image.srgba_pixels(None).map(|color| color.a()).collect(),
+            ),
         };
-        if width.checked_mul(height) != Some(pixels.len()) {
+        if width.checked_mul(height) != Some(patch.len()) {
             return;
         }
+        let patch_solid = patch.solid_opaque();
         let Some([x, y]) = delta.pos else {
-            let solid = solid_opaque(&pixels);
             self.textures.insert(
                 id,
                 Texture {
                     size,
-                    pixels,
+                    pixels: patch,
                     options: delta.options,
-                    solid,
+                    solid: patch_solid,
                 },
             );
             return;
@@ -93,14 +94,11 @@ impl SoftwarePainter {
         if x > stride || width > stride - x || y > rows || height > rows - y {
             return;
         }
-        for (row, patch) in pixels.chunks_exact(width).enumerate() {
-            let start = (y + row) * stride + x;
-            texture.pixels[start..start + width].copy_from_slice(patch);
-        }
+        texture.pixels.blit_patch(stride, [x, y], width, patch);
         texture.options = delta.options;
         if size == texture.size {
-            texture.solid = solid_opaque(&pixels);
-        } else if texture.solid.is_some() && solid_opaque(&pixels) != texture.solid {
+            texture.solid = patch_solid;
+        } else if texture.solid.is_some() && patch_solid != texture.solid {
             texture.solid = None;
         }
     }
@@ -123,6 +121,9 @@ fn paint_surface(
             .map_err(|error| format!("Framebuffer allocation: {error}"))?;
     }
     pixels.resize(len, clear);
+    if pixels.capacity() > len.saturating_mul(4) && pixels.capacity() > 262_144 {
+        pixels.shrink_to(len);
+    }
     pixels.fill(clear);
     let screen = Bounds {
         min: [0, 0],
@@ -149,14 +150,79 @@ fn paint_surface(
     Ok(())
 }
 
-fn solid_opaque(pixels: &[Rgba]) -> Option<Rgba> {
-    let &first = pixels.first()?;
-    (first[3] == 255 && pixels.iter().all(|&pixel| pixel == first)).then_some(first)
+enum TextureData {
+    Alpha(Vec<u8>),
+    Rgba(Vec<Rgba>),
+}
+
+impl TextureData {
+    fn len(&self) -> usize {
+        match self {
+            Self::Alpha(pixels) => pixels.len(),
+            Self::Rgba(pixels) => pixels.len(),
+        }
+    }
+
+    fn solid_opaque(&self) -> Option<Rgba> {
+        match self {
+            Self::Alpha(pixels) => {
+                let &first = pixels.first()?;
+                (first == 255 && pixels.iter().all(|&a| a == 255)).then_some([255; 4])
+            }
+            Self::Rgba(pixels) => {
+                let &first = pixels.first()?;
+                (first[3] == 255 && pixels.iter().all(|&pixel| pixel == first)).then_some(first)
+            }
+        }
+    }
+
+    fn first_is_white(&self) -> bool {
+        match self {
+            Self::Alpha(pixels) => pixels.first() == Some(&255),
+            Self::Rgba(pixels) => pixels.first() == Some(&[255; 4]),
+        }
+    }
+
+    fn blit_patch(&mut self, stride: usize, [x, y]: [usize; 2], width: usize, patch: Self) {
+        match (self, patch) {
+            (Self::Alpha(dst), Self::Alpha(src)) => {
+                for (row, line) in src.chunks_exact(width).enumerate() {
+                    let start = (y + row) * stride + x;
+                    dst[start..start + width].copy_from_slice(line);
+                }
+            }
+            (Self::Rgba(dst), Self::Rgba(src)) => {
+                for (row, line) in src.chunks_exact(width).enumerate() {
+                    let start = (y + row) * stride + x;
+                    dst[start..start + width].copy_from_slice(line);
+                }
+            }
+            (Self::Rgba(dst), Self::Alpha(src)) => {
+                for (row, line) in src.chunks_exact(width).enumerate() {
+                    let start = (y + row) * stride + x;
+                    for (pixel, &alpha) in dst[start..start + width].iter_mut().zip(line) {
+                        *pixel = [alpha; 4];
+                    }
+                }
+            }
+            (this @ Self::Alpha(_), Self::Rgba(src)) => {
+                let mut upgraded = match std::mem::replace(this, Self::Alpha(Vec::new())) {
+                    Self::Alpha(alpha) => alpha.into_iter().map(|a| [a; 4]).collect::<Vec<_>>(),
+                    Self::Rgba(_) => unreachable!(),
+                };
+                for (row, line) in src.chunks_exact(width).enumerate() {
+                    let start = (y + row) * stride + x;
+                    upgraded[start..start + width].copy_from_slice(line);
+                }
+                *this = Self::Rgba(upgraded);
+            }
+        }
+    }
 }
 
 struct Texture {
     size: [usize; 2],
-    pixels: Vec<Rgba>,
+    pixels: TextureData,
     options: TextureOptions,
     solid: Option<Rgba>,
 }
@@ -165,7 +231,7 @@ impl Texture {
     fn white_texel(&self, id: TextureId) -> bool {
         id == TextureId::Managed(0)
             && self.options.wrap_mode == TextureWrapMode::ClampToEdge
-            && self.pixels[0] == [255; 4]
+            && self.pixels.first_is_white()
     }
 
     fn filter(&self, duv_dx: Vec2, duv_dy: Vec2) -> TextureFilter {
@@ -179,33 +245,81 @@ impl Texture {
     }
 
     fn sample(&self, uv: Pos2, filter: TextureFilter) -> Rgba {
-        let [w, h] = self.size;
-        let wrap = self.options.wrap_mode;
-        let x = uv.x * w as f32;
-        let y = uv.y * h as f32;
-        match filter {
-            TextureFilter::Nearest => {
-                self.pixels[texel_index(y.floor() as i64, h, wrap) * w
-                    + texel_index(x.floor() as i64, w, wrap)]
+        match &self.pixels {
+            TextureData::Alpha(pixels) => {
+                let a = sample_alpha(pixels, self.size, self.options.wrap_mode, uv, filter);
+                [a, a, a, a]
             }
-            TextureFilter::Linear => {
-                let x = x - 0.5;
-                let y = y - 0.5;
-                let x0 = x.floor();
-                let y0 = y.floor();
-                let lx = x - x0;
-                let ly = y - y0;
-                let xa = texel_index(x0 as i64, w, wrap);
-                let xb = texel_index((x0 as i64).saturating_add(1), w, wrap);
-                let ya = texel_index(y0 as i64, h, wrap) * w;
-                let yb = texel_index((y0 as i64).saturating_add(1), h, wrap) * w;
-                let [tl, tr, bl, br] = [xa + ya, xb + ya, xa + yb, xb + yb].map(|i| self.pixels[i]);
-                std::array::from_fn(|c| {
-                    let top = lerp_u8(tl[c], tr[c], lx);
-                    let bottom = lerp_u8(bl[c], br[c], lx);
-                    (top + (bottom - top) * ly).round() as u8
-                })
+            TextureData::Rgba(pixels) => {
+                sample_rgba(pixels, self.size, self.options.wrap_mode, uv, filter)
             }
+        }
+    }
+}
+
+fn sample_alpha(
+    pixels: &[u8],
+    [w, h]: [usize; 2],
+    wrap: TextureWrapMode,
+    uv: Pos2,
+    filter: TextureFilter,
+) -> u8 {
+    let x = uv.x * w as f32;
+    let y = uv.y * h as f32;
+    match filter {
+        TextureFilter::Nearest => {
+            pixels[texel_index(y.floor() as i64, h, wrap) * w
+                + texel_index(x.floor() as i64, w, wrap)]
+        }
+        TextureFilter::Linear => {
+            let x = x - 0.5;
+            let y = y - 0.5;
+            let x0 = x.floor();
+            let y0 = y.floor();
+            let lx = x - x0;
+            let ly = y - y0;
+            let xa = texel_index(x0 as i64, w, wrap);
+            let xb = texel_index((x0 as i64).saturating_add(1), w, wrap);
+            let ya = texel_index(y0 as i64, h, wrap) * w;
+            let yb = texel_index((y0 as i64).saturating_add(1), h, wrap) * w;
+            let top = lerp_u8(pixels[xa + ya], pixels[xb + ya], lx);
+            let bottom = lerp_u8(pixels[xa + yb], pixels[xb + yb], lx);
+            (top + (bottom - top) * ly).round() as u8
+        }
+    }
+}
+
+fn sample_rgba(
+    pixels: &[Rgba],
+    [w, h]: [usize; 2],
+    wrap: TextureWrapMode,
+    uv: Pos2,
+    filter: TextureFilter,
+) -> Rgba {
+    let x = uv.x * w as f32;
+    let y = uv.y * h as f32;
+    match filter {
+        TextureFilter::Nearest => {
+            pixels[texel_index(y.floor() as i64, h, wrap) * w
+                + texel_index(x.floor() as i64, w, wrap)]
+        }
+        TextureFilter::Linear => {
+            let x = x - 0.5;
+            let y = y - 0.5;
+            let x0 = x.floor();
+            let y0 = y.floor();
+            let lx = x - x0;
+            let ly = y - y0;
+            let xa = texel_index(x0 as i64, w, wrap);
+            let xb = texel_index((x0 as i64).saturating_add(1), w, wrap);
+            let ya = texel_index(y0 as i64, h, wrap) * w;
+            let yb = texel_index((y0 as i64).saturating_add(1), h, wrap) * w;
+            let [tl, tr, bl, br] = [xa + ya, xb + ya, xa + yb, xb + yb].map(|i| pixels[i]);
+            std::array::from_fn(|c| {
+                let top = lerp_u8(tl[c], tr[c], lx);
+                let bottom = lerp_u8(bl[c], br[c], lx);
+                (top + (bottom - top) * ly).round() as u8
+            })
         }
     }
 }
@@ -226,24 +340,53 @@ fn lerp_u8(a: u8, b: u8, t: f32) -> f32 {
     f32::from(a) + (f32::from(b) - f32::from(a)) * t
 }
 
+#[inline(always)]
 fn opaque([r, g, b, _]: Rgba) -> u32 {
     u32::from_le_bytes([b, g, r, 255])
 }
 
-fn tint(color: Rgba, texel: Rgba) -> Rgba {
-    std::array::from_fn(|c| ((u16::from(color[c]) * u16::from(texel[c]) + 127) / 255) as u8)
+/// Exact integer `(a * b + 127) / 255` without hardware division.
+/// For every `x = a * b + 127` (`127 <= x <= 65152`), `(x + 1 + (x >> 8)) >> 8 == x / 255`.
+#[inline(always)]
+fn mul_div255(a: u8, b: u8) -> u8 {
+    let x = u32::from(a) * u32::from(b) + 127;
+    ((x + 1 + (x >> 8)) >> 8) as u8
 }
 
+#[inline(always)]
+fn tint(color: Rgba, texel: Rgba) -> Rgba {
+    [
+        mul_div255(color[0], texel[0]),
+        mul_div255(color[1], texel[1]),
+        mul_div255(color[2], texel[2]),
+        mul_div255(color[3], texel[3]),
+    ]
+}
+
+#[inline(always)]
+fn tint_alpha(color: Rgba, alpha: u8) -> Rgba {
+    [
+        mul_div255(color[0], alpha),
+        mul_div255(color[1], alpha),
+        mul_div255(color[2], alpha),
+        mul_div255(color[3], alpha),
+    ]
+}
+
+#[inline(always)]
 fn blend(dst: &mut u32, src: Rgba) {
     if src[3] == 255 {
         *dst = opaque(src);
     } else if src != [0; 4] {
         let [b, g, r, a] = dst.to_le_bytes();
-        let inverse_alpha = 255 - u16::from(src[3]);
-        let over = |src: u8, dst: u8| {
-            (u16::from(src) + (u16::from(dst) * inverse_alpha + 127) / 255).min(255) as u8
-        };
-        *dst = u32::from_le_bytes([over(src[2], b), over(src[1], g), over(src[0], r), over(src[3], a)]);
+        let inverse_alpha = 255 - src[3];
+        let over = |s: u8, d: u8| s.saturating_add(mul_div255(d, inverse_alpha));
+        *dst = u32::from_le_bytes([
+            over(src[2], b),
+            over(src[1], g),
+            over(src[0], r),
+            over(src[3], a),
+        ]);
     }
 }
 
@@ -316,6 +459,9 @@ impl Raster<'_> {
         let solid = flat_texel(texture, white, &quad.uv);
         if let Some(texel) = solid {
             let src = tint(quad.color, texel);
+            if src == [0; 4] {
+                return true;
+            }
             for y in y0..y1 {
                 let row = self.row(y, x0, x1);
                 if src[3] == 255 {
@@ -336,18 +482,133 @@ impl Raster<'_> {
         if !affine(tl.x, tr.x, bl.x, br.x) || !affine(tl.y, tr.y, bl.y, br.y) {
             return false;
         }
+        if quad.color == [0; 4] {
+            return true;
+        }
         let duv_dx = (tr - tl) / rect.width();
         let duv_dy = (bl - tl) / rect.height();
+        let [w, h] = texture.size;
+        let width_px = (x1 - x0) as usize;
+        let height_px = (y1 - y0) as usize;
+
+        // Integer 1:1 fast path for crisp axis-aligned quads (standard egui text glyphs & 1:1 sprites).
+        // Checking both endpoints guarantees every pixel center stays within ALIGN_EPS of its exact
+        // integer texel center, so bilinear and nearest sampling match the direct texel bit-for-bit.
+        if tl.y == tr.y && tl.x == bl.x && br.x == tr.x && br.y == bl.y {
+            let dtx = duv_dx.x * w as f32;
+            let dty = duv_dy.y * h as f32;
+            let tx_start = (tl.x + duv_dx.x * (x0 as f32 + 0.5 - rect.min.x)) * w as f32 - 0.5;
+            let ty_start = (tl.y + duv_dy.y * (y0 as f32 + 0.5 - rect.min.y)) * h as f32 - 0.5;
+            let tx_end = tx_start + dtx * (width_px - 1) as f32;
+            let ty_end = ty_start + dty * (height_px - 1) as f32;
+            let sx0 = tx_start.round() as i64;
+            let sy0 = ty_start.round() as i64;
+            const ALIGN_EPS: f32 = 5e-4;
+            let aligned = (tx_start - sx0 as f32).abs() <= ALIGN_EPS
+                && (ty_start - sy0 as f32).abs() <= ALIGN_EPS
+                && (tx_end - (sx0 + (width_px - 1) as i64) as f32).abs() <= ALIGN_EPS
+                && (ty_end - (sy0 + (height_px - 1) as i64) as f32).abs() <= ALIGN_EPS;
+            if aligned
+                && sx0 >= 0
+                && sy0 >= 0
+                && (sx0 as usize) <= w.saturating_sub(width_px)
+                && (sy0 as usize) <= h.saturating_sub(height_px)
+            {
+                self.blit_aligned_1to1(
+                    [x0, y0, x1],
+                    [sx0 as usize, sy0 as usize],
+                    [width_px, height_px],
+                    texture,
+                    quad.color,
+                );
+                return true;
+            }
+        }
+
         let filter = texture.filter(duv_dx, duv_dy);
         let first = tl + duv_dx * (x0 as f32 + 0.5 - rect.min.x);
-        for y in y0..y1 {
-            let start = first + duv_dy * (y as f32 + 0.5 - rect.min.y);
-            for (x, pixel) in self.row(y, x0, x1).iter_mut().enumerate() {
-                let texel = texture.sample(start + duv_dx * x as f32, filter);
-                blend(pixel, tint(quad.color, texel));
+        match &texture.pixels {
+            TextureData::Alpha(alpha) => {
+                let wrap = texture.options.wrap_mode;
+                for y in y0..y1 {
+                    let start = first + duv_dy * (y as f32 + 0.5 - rect.min.y);
+                    for (x, pixel) in self.row(y, x0, x1).iter_mut().enumerate() {
+                        let cov = sample_alpha(
+                            alpha,
+                            texture.size,
+                            wrap,
+                            start + duv_dx * x as f32,
+                            filter,
+                        );
+                        if cov != 0 {
+                            blend(pixel, tint_alpha(quad.color, cov));
+                        }
+                    }
+                }
+            }
+            TextureData::Rgba(_) => {
+                for y in y0..y1 {
+                    let start = first + duv_dy * (y as f32 + 0.5 - rect.min.y);
+                    for (x, pixel) in self.row(y, x0, x1).iter_mut().enumerate() {
+                        let texel = texture.sample(start + duv_dx * x as f32, filter);
+                        blend(pixel, tint(quad.color, texel));
+                    }
+                }
             }
         }
         true
+    }
+
+    fn blit_aligned_1to1(
+        &mut self,
+        [x0, y0, x1]: [i32; 3],
+        [sx0, sy0]: [usize; 2],
+        [width_px, height_px]: [usize; 2],
+        texture: &Texture,
+        color: Rgba,
+    ) {
+        let [w, _] = texture.size;
+        match &texture.pixels {
+            TextureData::Alpha(alpha) => {
+                let opaque_color = (color[3] == 255).then(|| opaque(color));
+                for row in 0..height_px {
+                    let src_start = (sy0 + row) * w + sx0;
+                    let src_row = &alpha[src_start..src_start + width_px];
+                    let dst_row = self.row(y0 + row as i32, x0, x1);
+                    for (dst, &cov) in dst_row.iter_mut().zip(src_row) {
+                        if cov == 0 {
+                            continue;
+                        }
+                        if cov == 255 {
+                            if let Some(solid) = opaque_color {
+                                *dst = solid;
+                            } else {
+                                blend(dst, color);
+                            }
+                        } else {
+                            blend(dst, tint_alpha(color, cov));
+                        }
+                    }
+                }
+            }
+            TextureData::Rgba(rgba) => {
+                let untinted = color == [255; 4];
+                for row in 0..height_px {
+                    let src_start = (sy0 + row) * w + sx0;
+                    let src_row = &rgba[src_start..src_start + width_px];
+                    let dst_row = self.row(y0 + row as i32, x0, x1);
+                    if untinted {
+                        for (dst, &texel) in dst_row.iter_mut().zip(src_row) {
+                            blend(dst, texel);
+                        }
+                    } else {
+                        for (dst, &texel) in dst_row.iter_mut().zip(src_row) {
+                            blend(dst, tint(color, texel));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn draw_triangle(&mut self, mut v: [Vertex; 3], texture: &Texture, white: bool, ppp: f32) {
@@ -745,5 +1006,210 @@ mod tests {
             )
             .unwrap();
         assert_eq!(painter.pixels(), &[0xff0000ff]);
+    }
+
+    #[test]
+    fn mul_div255_matches_rounded_division_for_all_byte_pairs() {
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                let expected = ((u32::from(a) * u32::from(b) + 127) / 255) as u8;
+                assert_eq!(mul_div255(a, b), expected, "pair ({a}, {b})");
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_font_texture_uses_single_byte_storage_and_matches_rgba_parity() {
+        let id = TextureId::Managed(2);
+        let mut font = FontImage::new([5, 4]);
+        let coverages = [
+            0.0, 0.08, 0.25, 0.5, 1.0,
+            0.15, 0.40, 0.75, 0.92, 0.0,
+            0.0, 0.60, 1.0, 0.33, 0.12,
+            0.85, 0.20, 0.0, 0.55, 0.99,
+        ];
+        font.pixels.copy_from_slice(&coverages);
+
+        let rgba = ColorImage {
+            size: font.size,
+            pixels: font.srgba_pixels(None).collect(),
+        };
+        for color in &rgba.pixels {
+            assert_eq!(color.to_array(), [color.a(); 4]);
+        }
+
+        let tint_color = Color32::from_rgba_premultiplied(180, 96, 40, 210);
+        let bg = Color32::from_rgb(24, 30, 42);
+        let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+
+        // Cover all three raster paths in one frame:
+        // 1) 1:1 axis-aligned crisp glyph quad (fast path)
+        // 2) Scaled subpixel-offset glyph quad (general affine bilinear path)
+        // 3) Skewed triangle (general barycentric triangle path)
+        let mut tri = Mesh::with_texture(id);
+        tri.vertices.extend([
+            Vertex { pos: pos2(12.2, 1.3), uv: pos2(0.0, 0.0), color: tint_color },
+            Vertex { pos: pos2(18.7, 3.1), uv: pos2(1.0, 0.2), color: tint_color },
+            Vertex { pos: pos2(13.4, 9.8), uv: pos2(0.1, 1.0), color: tint_color },
+        ]);
+        tri.indices.extend([0, 1, 2]);
+
+        let primitives = [
+            clipped(
+                quad(id, Rect::from_min_max(pos2(1.0, 1.0), pos2(6.0, 5.0)), full_uv, tint_color),
+                Rect::EVERYTHING,
+            ),
+            clipped(
+                quad(id, Rect::from_min_max(pos2(2.3, 6.2), pos2(10.8, 11.4)), full_uv, tint_color),
+                Rect::EVERYTHING,
+            ),
+            clipped(tri, Rect::EVERYTHING),
+        ];
+
+        let mut alpha_painter = SoftwarePainter::default();
+        alpha_painter
+            .paint(
+                [20, 12],
+                1.0,
+                bg,
+                &primitives,
+                &TexturesDelta {
+                    set: vec![(id, ImageDelta::full(font, TextureOptions::LINEAR))],
+                    free: vec![],
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            alpha_painter.textures.get(&id).map(|t| &t.pixels),
+            Some(TextureData::Alpha(bytes)) if bytes.len() == 20
+        ));
+
+        let mut rgba_painter = SoftwarePainter::default();
+        rgba_painter
+            .paint([20, 12], 1.0, bg, &primitives, &color_texture(id, rgba))
+            .unwrap();
+
+        assert_eq!(alpha_painter.pixels(), rgba_painter.pixels());
+    }
+
+    #[test]
+    fn framebuffer_shrinks_after_large_to_compact_resize() {
+        let mut painter = SoftwarePainter::default();
+        let bg = Color32::from_rgb(16, 20, 28);
+        painter
+            .paint([1000, 600], 1.0, bg, &[], &TexturesDelta::default())
+            .unwrap();
+        let peak_cap = painter.pixels.capacity();
+        assert!(peak_cap >= 600_000);
+
+        // Moderate shrink (capacity <= needed * 4) keeps buffer without churn.
+        painter
+            .paint([800, 500], 1.0, bg, &[], &TexturesDelta::default())
+            .unwrap();
+        assert_eq!(painter.pixels.capacity(), peak_cap);
+
+        // Returning to compact widget size (>4x headroom and >262_144) releases excess RAM.
+        painter
+            .paint([252, 144], 1.0, bg, &[], &TexturesDelta::default())
+            .unwrap();
+        assert_eq!(painter.pixels().len(), 252 * 144);
+        assert!(painter.pixels.capacity() < peak_cap);
+        assert!(painter.pixels.capacity() <= 262_144);
+        assert!(painter.pixels().iter().all(|&p| p == opaque(bg.to_array())));
+    }
+
+    #[test]
+    fn aligned_1to1_rgba_and_clipped_font_glyph_match_reference() {
+        let id_rgba = TextureId::Managed(3);
+        let id_font = TextureId::Managed(4);
+        let img = ColorImage {
+            size: [4, 3],
+            pixels: vec![
+                Color32::from_rgba_premultiplied(200, 40, 20, 255),
+                Color32::from_rgba_premultiplied(120, 60, 30, 180),
+                Color32::from_rgba_premultiplied(0, 0, 0, 0),
+                Color32::from_rgba_premultiplied(40, 180, 90, 255),
+                Color32::from_rgba_premultiplied(10, 20, 30, 64),
+                Color32::from_rgba_premultiplied(255, 255, 255, 255),
+                Color32::from_rgba_premultiplied(80, 120, 200, 200),
+                Color32::from_rgba_premultiplied(50, 50, 50, 128),
+                Color32::from_rgba_premultiplied(90, 10, 150, 220),
+                Color32::from_rgba_premultiplied(0, 90, 180, 255),
+                Color32::from_rgba_premultiplied(70, 70, 70, 70),
+                Color32::from_rgba_premultiplied(180, 180, 0, 255),
+            ],
+        };
+        let mut font = FontImage::new([4, 3]);
+        font.pixels.copy_from_slice(&[
+            0.0, 0.2, 0.6, 1.0,
+            0.4, 1.0, 0.8, 0.1,
+            0.9, 0.5, 0.0, 0.3,
+        ]);
+        let bg = Color32::from_rgb(30, 40, 50);
+        let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        let clip = Rect::from_min_max(pos2(2.0, 1.0), pos2(5.0, 4.0));
+        let prim_untinted = clipped(
+            quad(id_rgba, Rect::from_min_max(pos2(1.0, 1.0), pos2(5.0, 4.0)), full_uv, Color32::WHITE),
+            clip,
+        );
+        let prim_tinted = clipped(
+            quad(
+                id_rgba,
+                Rect::from_min_max(pos2(1.0, 1.0), pos2(5.0, 4.0)),
+                full_uv,
+                Color32::from_rgba_premultiplied(160, 120, 200, 210),
+            ),
+            clip,
+        );
+        let prim_font = clipped(
+            quad(
+                id_font,
+                Rect::from_min_max(pos2(1.0, 1.0), pos2(5.0, 4.0)),
+                full_uv,
+                Color32::from_rgb(240, 200, 120),
+            ),
+            clip,
+        );
+
+        // Render via painter (hits 1:1 aligned integer fast path).
+        let mut painter = SoftwarePainter::default();
+        painter
+            .paint(
+                [6, 5],
+                1.0,
+                bg,
+                &[prim_untinted.clone(), prim_tinted.clone(), prim_font.clone()],
+                &TexturesDelta {
+                    set: vec![
+                        (id_rgba, ImageDelta::full(img.clone(), TextureOptions::LINEAR)),
+                        (id_font, ImageDelta::full(font.clone(), TextureOptions::LINEAR)),
+                    ],
+                    free: vec![],
+                },
+            )
+            .unwrap();
+
+        // Compute exact reference directly using sample_rgba / sample_alpha + tint + blend.
+        let mut expected = vec![opaque(bg.to_array()); 30];
+        let font_rgba: Vec<Rgba> = font.srgba_pixels(None).map(|c| c.to_array()).collect();
+        for y in 1..4usize {
+            for x in 2..5usize {
+                let idx = (y - 1) * 4 + (x - 1);
+                let dst = &mut expected[y * 6 + x];
+                blend(dst, img.pixels[idx].to_array());
+                blend(
+                    dst,
+                    tint(
+                        Color32::from_rgba_premultiplied(160, 120, 200, 210).to_array(),
+                        img.pixels[idx].to_array(),
+                    ),
+                );
+                blend(
+                    dst,
+                    tint(Color32::from_rgb(240, 200, 120).to_array(), font_rgba[idx]),
+                );
+            }
+        }
+        assert_eq!(painter.pixels(), &expected);
     }
 }

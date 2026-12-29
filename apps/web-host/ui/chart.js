@@ -7,9 +7,22 @@
   var QM = (window.QM = window.QM || {});
   var F = QM.format, U = QM.util;
 
-  var PAD = { top: 12, right: 56, bottom: 22, left: 34 };
+  var PAD = { top: 24, right: 60, bottom: 24, left: 34 };
 
   function nice(n) { return Math.max(1, n); }
+
+  function shortTag(text) {
+    var s = String(text || '');
+    return s.length > 6 ? s.slice(0, 5) + '…' : s;
+  }
+
+  function tagWidth(text) {
+    var w = 0;
+    for (var i = 0; i < text.length; i++) {
+      w += text.charCodeAt(i) > 127 ? 10 : 6.2;
+    }
+    return Math.min(PAD.right - 8, Math.max(28, Math.ceil(w + 15)));
+  }
 
   function extent(series, now) {
     var lo = Infinity, hi = -Infinity;
@@ -80,13 +93,22 @@
       '" height="' + height + '" role="img" tabindex="0" aria-label="' +
       U.esc(QM.t('trend.title')) + '">';
 
+    /* 预测区淡色底（now 右侧） */
+    if (now >= dom[0] && now < dom[1]) {
+      var nowX = x(now);
+      if (x1 - nowX > 1) {
+        svg += '<rect class="future-zone" x="' + nowX.toFixed(1) + '" y="' + y1 +
+          '" width="' + (x1 - nowX).toFixed(1) + '" height="' + (y0 - y1).toFixed(1) + '"/>';
+      }
+    }
+
     /* 网格与纵轴 */
     for (var g = 0; g <= 4; g++) {
       var v = g * 25;
       svg += '<line class="grid" x1="' + x0 + '" x2="' + x1 + '" y1="' + y(v).toFixed(1) + '" y2="' + y(v).toFixed(1) + '"/>';
       svg += '<text class="ytick" x="' + (x0 - 6) + '" y="' + (y(v) + 3).toFixed(1) + '" text-anchor="end">' + v + '</text>';
     }
-    svg += '<text class="tlabel" x="' + x0 + '" y="' + (y1 - 2) + '">' + U.esc(QM.t('trend.remaining')) + '</text>';
+    svg += '<text class="tlabel" x="' + x0 + '" y="11">' + U.esc(QM.t('trend.remaining')) + '</text>';
 
     /* 预警阈值 */
     if (opts.threshold != null) {
@@ -131,13 +153,40 @@
       }
     });
 
-    /* 线尾直接标注；重叠时逐个下移。 */
+    /* 右侧独立留白区胶囊标签：双向防重叠，绝不压住预测虚线。 */
+    var pillH = 14;
+    var pillGap = 16;
     ends.sort(function (a, b) { return a.y - b.y; });
     for (var e = 0; e < ends.length; e++) {
-      var ly = ends[e].y;
-      if (e > 0 && ly - ends[e - 1].y < 11) ly = ends[e - 1].y + 11;
-      svg += '<text class="endlabel" x="' + Math.min(x1 + 6, ends[e].x + 6).toFixed(1) + '" y="' + (ly + 3).toFixed(1) +
-        '">' + U.esc(ends[e].label) + '</text>';
+      var ly = U.clamp(ends[e].y, y1 + pillH / 2, y0 - pillH / 2);
+      if (e > 0 && ly - ends[e - 1].ly < pillGap) ly = ends[e - 1].ly + pillGap;
+      ends[e].ly = ly;
+    }
+    if (ends.length && ends[ends.length - 1].ly > y0 - pillH / 2) {
+      ends[ends.length - 1].ly = y0 - pillH / 2;
+      for (var b = ends.length - 2; b >= 0; b--) {
+        if (ends[b + 1].ly - ends[b].ly < pillGap) {
+          ends[b].ly = Math.max(y1 + pillH / 2, ends[b + 1].ly - pillGap);
+        }
+      }
+    }
+    var lx = x1 + 6;
+    for (var j = 0; j < ends.length; j++) {
+      var item = ends[j];
+      var tag = shortTag(item.label);
+      var pw = tagWidth(tag);
+      var py = item.ly - pillH / 2;
+      if (x1 - item.x <= 14 && Math.abs(item.ly - item.y) > 2) {
+        svg += '<line class="leader" x1="' + (item.x + 3.5).toFixed(1) + '" y1="' + item.y.toFixed(1) +
+          '" x2="' + lx.toFixed(1) + '" y2="' + item.ly.toFixed(1) + '"/>';
+      }
+      svg += '<g class="endtag">' +
+        '<rect class="endpill" x="' + lx.toFixed(1) + '" y="' + py.toFixed(1) +
+        '" width="' + pw + '" height="' + pillH + '" rx="3"/>' +
+        '<circle cx="' + (lx + 6).toFixed(1) + '" cy="' + item.ly.toFixed(1) +
+        '" r="2.5" fill="' + U.esc(item.color) + '"/>' +
+        '<text class="endlabel" x="' + (lx + 11.5).toFixed(1) + '" y="' + (item.ly + 3.2).toFixed(1) +
+        '">' + U.esc(tag) + '</text></g>';
     }
 
     if (!anyLine) {

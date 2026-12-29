@@ -133,6 +133,13 @@ pub fn default_theme() -> Theme {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PillTone {
+    Normal,
+    Warning,
+    Critical,
+}
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub canvas: Color32,
@@ -287,6 +294,88 @@ impl Palette {
             light,
         }
     }
+
+    /// Subtle micro-pill foreground & background fill for credit-pool expiry / status tags.
+    pub fn pill_colors(self, tone: PillTone) -> (Color32, Color32) {
+        let tint_alpha = if self.light { 0.14 } else { 0.22 };
+        match tone {
+            PillTone::Normal => (self.secondary, self.sunken),
+            PillTone::Warning => (self.warning, self.warning.gamma_multiply(tint_alpha)),
+            PillTone::Critical => (self.critical, self.critical.gamma_multiply(tint_alpha)),
+        }
+    }
+
+    /// WCAG-safe provider accent adapted for Light vs Dark surfaces (zero heap allocation).
+    /// Bright brand greens such as Trae CN `#32F08C` (~1.46:1 on white) use rich readable
+    /// jewel tones on Light surfaces and luminous variants on Dark surfaces.
+    pub fn provider_accent(self, provider: &str) -> Color32 {
+        match provider {
+            "openai-credits" | "openai" => {
+                if self.light {
+                    rgb(0x0D8568)
+                } else {
+                    rgb(0x34D3A8)
+                }
+            }
+            "workbuddy" | "workbuddy-ai" | "workbuddy-cn" => {
+                if self.light {
+                    rgb(0x0B8A73)
+                } else {
+                    rgb(0x2BDAB8)
+                }
+            }
+            "trae" | "trae-ai" | "trae-ai-credits" | "trae-cn" | "trae-cn-credits" => {
+                if self.light {
+                    rgb(0x158A4E)
+                } else {
+                    rgb(0x3AE28B)
+                }
+            }
+            "opencode-go" => {
+                if self.light {
+                    rgb(0x455EC9)
+                } else {
+                    rgb(0x91A9FF)
+                }
+            }
+            "codex" => {
+                if self.light {
+                    rgb(0x157F64)
+                } else {
+                    rgb(0x7ED9BC)
+                }
+            }
+            "opendesign" => {
+                if self.light {
+                    rgb(0x7B4CC2)
+                } else {
+                    rgb(0xD1A4FF)
+                }
+            }
+            "antigravity" => {
+                if self.light {
+                    rgb(0x4D5EB8)
+                } else {
+                    rgb(0xA5B2EF)
+                }
+            }
+            "deepseek" => {
+                if self.light {
+                    rgb(0x166FA3)
+                } else {
+                    rgb(0x75C8F3)
+                }
+            }
+            "command-code" => {
+                if self.light {
+                    rgb(0xB36A1E)
+                } else {
+                    rgb(0xF1B371)
+                }
+            }
+            _ => self.accent,
+        }
+    }
 }
 
 pub fn font(size: f32) -> FontId {
@@ -353,4 +442,52 @@ pub fn style(theme: &Theme) -> egui::Style {
         },
     );
     style
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pill_colors_and_provider_accents_adapt_to_light_and_dark_themes() {
+        let light = Palette::new(&default_theme());
+        assert!(light.light);
+        assert_eq!(light.pill_colors(PillTone::Normal), (light.secondary, light.sunken));
+        assert_eq!(
+            light.pill_colors(PillTone::Warning),
+            (light.warning, light.warning.gamma_multiply(0.14))
+        );
+        assert_eq!(
+            light.pill_colors(PillTone::Critical),
+            (light.critical, light.critical.gamma_multiply(0.14))
+        );
+        assert_eq!(light.provider_accent("openai-credits"), rgb(0x0D8568));
+        assert_eq!(light.provider_accent("workbuddy"), rgb(0x0B8A73));
+        assert_eq!(light.provider_accent("trae-cn"), rgb(0x158A4E));
+        assert_eq!(light.provider_accent("trae-ai"), rgb(0x158A4E));
+        assert_eq!(light.provider_accent("trae"), rgb(0x158A4E));
+        assert_eq!(light.provider_accent("trae-ai-credits"), rgb(0x158A4E));
+
+        let dark_theme = preset_theme(
+            StudioPreset::Graphite,
+            &default_theme(),
+            &ThemeRotation::default(),
+        );
+        let dark = Palette::new(&dark_theme);
+        assert!(!dark.light);
+        assert_eq!(
+            dark.pill_colors(PillTone::Warning),
+            (dark.warning, dark.warning.gamma_multiply(0.22))
+        );
+        assert_eq!(
+            dark.pill_colors(PillTone::Critical),
+            (dark.critical, dark.critical.gamma_multiply(0.22))
+        );
+        assert_eq!(dark.provider_accent("openai-credits"), rgb(0x34D3A8));
+        assert_eq!(dark.provider_accent("workbuddy"), rgb(0x2BDAB8));
+        assert_eq!(dark.provider_accent("trae-cn"), rgb(0x3AE28B));
+        assert_eq!(dark.provider_accent("trae-ai"), rgb(0x3AE28B));
+        assert_eq!(dark.provider_accent("trae"), rgb(0x3AE28B));
+        assert_eq!(dark.provider_accent("trae-ai-credits"), rgb(0x3AE28B));
+    }
 }

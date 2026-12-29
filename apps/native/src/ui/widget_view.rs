@@ -1,12 +1,17 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use egui::{
     pos2, vec2, Align, Align2, CursorIcon, Frame, Id, Layout, Margin, Modal, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder,
 };
 use quota_core::config::WidgetInputMode;
+use quota_core::credits::{
+    format_minor, ExpiryUrgency, LotExpiry, PoolFreshness, PoolSyncStatus,
+};
+use quota_core::dashboard::CreditPoolView;
 use quota_core::display::{
     resolve_display_items, DisplayMetric, DisplayScope, ResolvedDisplayItem, WindowKey,
 };
@@ -15,7 +20,10 @@ use quota_win::{ipc::View, snap::Edge};
 use winit::window::ResizeDirection;
 
 use crate::{
-    appearance::{WidgetColumns, WidgetOptions},
+    appearance::{
+        WidgetColumns, WidgetOptions, MAX_WIDGET_CREDIT_POOLS, WIDGET_CREDIT_OVERFLOW_HEIGHT,
+        WIDGET_CREDIT_ROW_HEIGHT,
+    },
     model::Model,
     renderer::DockFrame,
 };
@@ -28,7 +36,7 @@ use super::{
     ledger::{row_label, status_label, value, CellForm, RowStyle},
     meter,
     ring,
-    tokens::{font, number, semibold, Palette},
+    tokens::{font, number, semibold, Palette, PillTone},
     Action,
 };
 
@@ -202,6 +210,7 @@ pub(crate) fn drag_area(width: f32) -> Rect {
 /// dots of design §6.4 live in [`draw_docked_model`], which `app.rs` has to call
 /// instead; until it does, the handle stays the plain affordance it has always
 /// been.
+#[cfg(test)]
 pub(crate) fn draw_docked(
     ctx: &egui::Context,
     edge: Edge,
@@ -229,7 +238,6 @@ pub(crate) fn draw_docked(
 /// it is normal, a warning ring when it is low, solid critical when it is
 /// critical, hollow with a slash when it is used up, and half transparent when
 /// the sample is stale. The dots never move and never animate at rest.
-#[allow(dead_code)]
 pub(crate) fn draw_docked_model(
     ctx: &egui::Context,
     edge: Edge,
@@ -459,6 +467,697 @@ pub(crate) fn draw_widget_motion(ctx: &egui::Context, model: &Model, motion: Doc
         });
 }
 
+/// Height needed to paint `pool_count` credit pools (capped at `MAX_WIDGET_CREDIT_POOLS`)
+/// plus the optional `+N` overflow strip. Mirrors `WidgetColumns::grant_height`.
+fn credit_strip_height(pool_count: usize) -> f32 {
+    if pool_count == 0 {
+        return 0.0;
+    }
+    let visible = pool_count.min(MAX_WIDGET_CREDIT_POOLS) as f32;
+    let overflow = if pool_count > MAX_WIDGET_CREDIT_POOLS {
+        WIDGET_CREDIT_OVERFLOW_HEIGHT as f32
+    } else {
+        0.0
+    };
+    visible * WIDGET_CREDIT_ROW_HEIGHT as f32 + overflow
+}
+
+/// Legacy compatibility bridge when a caller sets `model.openai_grant` without
+/// populating `model.credit_pools`. Zero allocations on the primary `credit_pools` path.
+fn legacy_openai_pool_view(model: &Model) -> Option<CreditPoolView> {
+    let grant = model.visible_openai_grant()?;
+    let mut store = quota_core::credits::CreditPoolStore::default();
+    let _ = quota_core::credits::hydrate_legacy_openai(
+        &mut store,
+        Some(*grant),
+        Some(grant.automatic),
+        Some(model.grant_widget),
+    );
+    let stored = store.pools.get(quota_core::credits::OPENAI_CREDITS_POOL_ID)?;
+    let mut sync_state = quota_core::credits::PoolSyncState::default();
+    if model.grant_offline {
+        sync_state.status = PoolSyncStatus::Offline;
+    } else if grant.automatic {
+        sync_state.status = PoolSyncStatus::Synced;
+    }
+    let evaluated = quota_core::credits::evaluate_pool(
+        quota_core::credits::OPENAI_CREDITS_POOL_ID,
+        stored.snapshot.as_ref(),
+        Some(&sync_state),
+        Utc::now(),
+        Local::now().date_naive(),
+    );
+    Some(CreditPoolView::from_parts(
+        evaluated,
+        &stored.config,
+        &sync_state,
+    ))
+}
+
+struct CreditBadge {
+    candidates: [Option<Cow<'static, str>>; 2],
+    tone: Option<PillTone>,
+    muted: bool,
+}
+
+impl CreditBadge {
+    fn static_one(text: &'static str, tone: Option<PillTone>, muted: bool) -> Self {
+        Self {
+            candidates: [Some(Cow::Borrowed(text)), None],
+            tone,
+            muted,
+        }
+    }
+
+    fn static_two(
+        primary: &'static str,
+        fallback: &'static str,
+        tone: Option<PillTone>,
+        muted: bool,
+    ) -> Self {
+        Self {
+            candidates: [Some(Cow::Borrowed(primary)), Some(Cow::Borrowed(fallback))],
+            tone,
+            muted,
+        }
+    }
+
+    fn dynamic_two(primary: String, fallback: String, tone: Option<PillTone>) -> Self {
+        Self {
+            candidates: [Some(Cow::Owned(primary)), Some(Cow::Owned(fallback))],
+            tone,
+            muted: false,
+        }
+    }
+}
+
+fn expiry_mm_dd(expiry: LotExpiry) -> Option<String> {
+    match expiry {
+        LotExpiry::Date { date, .. } => Some(date.format("%m-%d").to_string()),
+        LotExpiry::At { at } => Some(at.with_timezone(&Local).format("%m-%d").to_string()),
+        LotExpiry::Perpetual | LotExpiry::Unknown => None,
+    }
+}
+
+fn expiry_full_text(expiry: LotExpiry) -> Option<String> {
+    match expiry {
+        LotExpiry::Date { date, .. } => Some(date.format("%Y-%m-%d").to_string()),
+        LotExpiry::At { at } => Some(at.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string()),
+        LotExpiry::Perpetual | LotExpiry::Unknown => None,
+    }
+}
+
+/// Maps a pre-evaluated `CreditPoolView` to its compact semantic Expiry / Status badge.
+/// Strictly carries expiry/freshness semantics — never subscription reset `↻` markers.
+fn credit_pool_badge(pool: &CreditPoolView, english: bool) -> CreditBadge {
+    if pool.sync_status == PoolSyncStatus::AuthRequired {
+        return CreditBadge::static_one(
+            if english { "Auth" } else { "需登录" },
+            Some(PillTone::Warning),
+            false,
+        );
+    }
+    if pool.stale
+        || matches!(
+            pool.freshness,
+            PoolFreshness::StaleOffline
+                | PoolFreshness::StaleAge
+                | PoolFreshness::StalePastExpiry
+        )
+    {
+        return CreditBadge::static_one(
+            if english { "Last" } else { "上次" },
+            Some(PillTone::Warning),
+            false,
+        );
+    }
+    if pool.exhausted || pool.urgency == ExpiryUrgency::Exhausted {
+        return CreditBadge::static_one(
+            if english { "Empty" } else { "已用尽" },
+            Some(PillTone::Critical),
+            false,
+        );
+    }
+    match pool.urgency {
+        ExpiryUrgency::Expired => CreditBadge::static_one(
+            if english { "Expired" } else { "已到期" },
+            Some(PillTone::Critical),
+            false,
+        ),
+        ExpiryUrgency::Urgent => {
+            let days = pool.nearest_expiry.and_then(|n| n.days_left);
+            if days.is_some_and(|d| d <= 0) {
+                if english {
+                    CreditBadge::static_one("<=24h", Some(PillTone::Critical), false)
+                } else {
+                    CreditBadge::static_two("今到期", "<=24h", Some(PillTone::Critical), false)
+                }
+            } else if english {
+                CreditBadge::static_two("Due 1d", "<=24h", Some(PillTone::Critical), false)
+            } else {
+                CreditBadge::static_two("明到期", "<=24h", Some(PillTone::Critical), false)
+            }
+        }
+        ExpiryUrgency::Soon => {
+            let days = pool
+                .nearest_expiry
+                .and_then(|n| n.days_left)
+                .unwrap_or(7)
+                .clamp(1, 7);
+            if english {
+                CreditBadge::dynamic_two(
+                    format!("Exp {days}d"),
+                    format!("{days}d"),
+                    Some(PillTone::Warning),
+                )
+            } else {
+                CreditBadge::dynamic_two(
+                    format!("{days}天到期"),
+                    format!("{days}天"),
+                    Some(PillTone::Warning),
+                )
+            }
+        }
+        ExpiryUrgency::Normal => {
+            if let Some(nearest) = pool.nearest_expiry {
+                if let Some(mm_dd) = expiry_mm_dd(nearest.expiry) {
+                    let primary = if english {
+                        if nearest.partial {
+                            format!("1st {mm_dd}")
+                        } else {
+                            format!("Exp {mm_dd}")
+                        }
+                    } else if nearest.partial {
+                        format!("近 {mm_dd}")
+                    } else {
+                        format!("到期 {mm_dd}")
+                    };
+                    return CreditBadge::dynamic_two(primary, mm_dd, Some(PillTone::Normal));
+                }
+            }
+            CreditBadge::static_two(
+                if english { "No date" } else { "到期未知" },
+                if english { "n/a" } else { "未知" },
+                None,
+                true,
+            )
+        }
+        ExpiryUrgency::Perpetual => {
+            CreditBadge::static_one(if english { "No exp" } else { "永久" }, None, false)
+        }
+        ExpiryUrgency::Unknown | ExpiryUrgency::Exhausted => CreditBadge::static_two(
+            if english { "No date" } else { "到期未知" },
+            if english { "n/a" } else { "未知" },
+            None,
+            true,
+        ),
+    }
+}
+
+fn pick_pool_label<'a>(
+    ui: &Ui,
+    pool: &'a CreditPoolView,
+    max_width: f32,
+    font_id: egui::FontId,
+    color: egui::Color32,
+) -> &'a str {
+    let fits = |candidate: &str| {
+        ui.painter()
+            .layout_no_wrap(candidate.to_owned(), font_id.clone(), color)
+            .size()
+            .x
+            <= max_width + 0.5
+    };
+    if !pool.label.is_empty() && fits(&pool.label) {
+        return &pool.label;
+    }
+    let compact = match pool.provider.as_str() {
+        "openai-credits" if pool.label != "OpenAI" => Some("OpenAI"),
+        "workbuddy" if pool.label != "WorkBuddy" => Some("WorkBuddy"),
+        _ => None,
+    };
+    if let Some(candidate) = compact {
+        if fits(candidate) {
+            return candidate;
+        }
+    }
+    if !pool.short_label.is_empty() {
+        &pool.short_label
+    } else {
+        &pool.label
+    }
+}
+
+/// Splits trailing unit suffixes (" 积分", " credits", " 次", " req", " tokens") from
+/// the numeric prefix so Bahnschrift digits and YaHei/Segoe unit labels render in
+/// separate galleys without mixed-font baseline drop.
+fn split_amount_unit(amount: &str) -> (&str, Option<&str>) {
+    for suffix in [" 积分", " credits", " 次", " req", " tokens"] {
+        if let Some(num) = amount.strip_suffix(suffix) {
+            return (num, Some(suffix.trim_start()));
+        }
+    }
+    (amount, None)
+}
+
+/// Vertically centers glyph ink inside `row`, eliminating Bahnschrift's slight upward
+/// box-center drift relative to Segoe UI / YaHei labels on the same 22px HUD line.
+fn optical_center_y(row: Rect, galley: &egui::Galley) -> f32 {
+    if galley.mesh_bounds.is_positive() {
+        let centered = row.center().y - galley.mesh_bounds.center().y;
+        let min_y = row.top();
+        let max_y = (row.bottom() - galley.size().y).max(min_y);
+        centered.clamp(min_y, max_y)
+    } else {
+        row.center().y - galley.size().y * 0.5
+    }
+}
+
+fn paint_credit_pool_tooltip(ui: &mut Ui, pool: &CreditPoolView, p: Palette, english: bool) {
+    let title = match pool.organization.as_deref() {
+        Some(org) if !org.is_empty() => format!("{} · {org}", pool.label),
+        _ => pool.label.clone(),
+    };
+    ui.label(RichText::new(title).font(semibold(12.0)).color(p.ink));
+
+    let remaining = if english {
+        pool.remaining_text_en.as_deref()
+    } else {
+        pool.remaining_text_zh.as_deref()
+    }
+    .unwrap_or(format::DASH);
+    let total = if english {
+        pool.total_text_en.as_deref()
+    } else {
+        pool.total_text_zh.as_deref()
+    };
+    let balance_line = match total {
+        Some(total) => format!(
+            "{} {remaining} / {total}",
+            if english { "Remaining" } else { "剩余" }
+        ),
+        None => format!(
+            "{} {remaining}",
+            if english { "Remaining" } else { "剩余" }
+        ),
+    };
+    ui.label(RichText::new(balance_line).font(font(11.5)).color(p.ink));
+
+    if let Some(nearest) = pool.nearest_expiry {
+        if let Some(when) = expiry_full_text(nearest.expiry) {
+            let exp_amount = format_minor(nearest.expiring_minor, pool.scale, pool.unit, english);
+            let days_suffix = match nearest.days_left {
+                Some(d) if d <= 0 => {
+                    if english {
+                        " (due today)".to_owned()
+                    } else {
+                        "（今日到期）".to_owned()
+                    }
+                }
+                Some(d) => {
+                    if english {
+                        format!(" ({d}d left)")
+                    } else {
+                        format!("（剩 {d} 天）")
+                    }
+                }
+                None => String::new(),
+            };
+            let line = if english {
+                format!("Next expiry: {exp_amount} on {when}{days_suffix}")
+            } else {
+                format!("最近到期：{exp_amount} · {when}{days_suffix}")
+            };
+            let tone_color = match pool.urgency {
+                ExpiryUrgency::Urgent | ExpiryUrgency::Expired => p.critical,
+                ExpiryUrgency::Soon => p.warning,
+                _ => p.secondary,
+            };
+            ui.label(RichText::new(line).font(font(11.0)).color(tone_color));
+        }
+    } else if pool.exhausted {
+        ui.label(
+            RichText::new(if english {
+                "Exhausted"
+            } else {
+                "积分已用尽"
+            })
+            .font(font(11.0))
+            .color(p.critical),
+        );
+    }
+
+    let status_text = if pool.sync_status == PoolSyncStatus::AuthRequired {
+        if english {
+            "Sign-in required"
+        } else {
+            "需要重新登录"
+        }
+    } else {
+        match pool.freshness {
+            PoolFreshness::Fresh => {
+                if english {
+                    "Synced"
+                } else {
+                    "已同步"
+                }
+            }
+            PoolFreshness::Manual => {
+                if english {
+                    "Manual record"
+                } else {
+                    "手动记录"
+                }
+            }
+            PoolFreshness::StaleOffline => {
+                if english {
+                    "Last reading (offline)"
+                } else {
+                    "上次读数（离线）"
+                }
+            }
+            PoolFreshness::StaleAge => {
+                if english {
+                    "Last reading (stale)"
+                } else {
+                    "上次读数（已过时）"
+                }
+            }
+            PoolFreshness::StalePastExpiry => {
+                if english {
+                    "Last reading (past expiry)"
+                } else {
+                    "上次读数（已过到期日）"
+                }
+            }
+        }
+    };
+    let footer = match pool.recorded_at {
+        Some(at) => format!(
+            "{status_text} · {}",
+            at.with_timezone(&Local).format("%m-%d %H:%M")
+        ),
+        None => status_text.to_owned(),
+    };
+    ui.label(RichText::new(footer).font(font(10.5)).color(p.secondary));
+}
+
+/// One 22px 3-zone HUD row for a Credit Pool:
+/// - Left (`x = 6.0`, `name_w`): 2px brand accent spine + adaptive provider label (`semibold(11.5)`)
+/// - Center-left (`x = name_w + gap`, aligned to Column 1): exact remaining balance (`number(12.0)`)
+/// - Right: right-aligned semantic Expiry/Status micro-pill (`corner_radius: 3.0`, never `↻` reset icon)
+fn draw_credit_pool_row(
+    ui: &Ui,
+    row: Rect,
+    pool: &CreditPoolView,
+    form: CellForm,
+    click_through: bool,
+    p: Palette,
+    actions: &mut Vec<Action>,
+) {
+    let english = crate::i18n::english();
+    if !click_through {
+        let response = hit(
+            ui,
+            row,
+            ("credit-pool-row", pool.pool_id.as_str()),
+            &pool.label,
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
+        if response.hovered() {
+            ui.painter()
+                .rect_filled(row, 4.0, p.ink.gamma_multiply(0.04));
+        }
+        if response.clicked() {
+            actions.push(Action::Show(View::Dashboard));
+        }
+        response.on_hover_ui(|ui| {
+            ui.set_max_width(240.0);
+            paint_credit_pool_tooltip(ui, pool, p, english);
+        });
+    }
+
+    let text_x = 6.0;
+    let name_w = name_width(row.width(), form);
+    let gap = match form {
+        CellForm::Narrow => 4.0,
+        CellForm::Expanded => 8.0,
+    };
+
+    let stale_or_auth = pool.stale
+        || pool.sync_status == PoolSyncStatus::AuthRequired
+        || matches!(
+            pool.freshness,
+            PoolFreshness::StaleOffline
+                | PoolFreshness::StaleAge
+                | PoolFreshness::StalePastExpiry
+        );
+
+    // 2px brand accent spine centered vertically (10px tall on 22px row)
+    let accent = p.provider_accent(&pool.provider);
+    let spine_color = if stale_or_auth {
+        accent.gamma_multiply(0.55)
+    } else {
+        accent
+    };
+    let spine_h = 10.0_f32.min((row.height() - 4.0).max(4.0));
+    let spine_y = (row.height() - spine_h) * 0.5;
+    ui.painter()
+        .rect_filled(at(row, 0.0, spine_y, 2.0, spine_h), 1.0, spine_color);
+
+    // Zone 1: Left label aligned at x = 6.0
+    let label_max_w = (name_w - text_x).max(8.0);
+    let label_font = semibold(11.5);
+    let chosen_label = pick_pool_label(ui, pool, label_max_w, label_font.clone(), p.ink);
+    let label_galley = ui
+        .painter()
+        .layout_no_wrap(chosen_label.to_owned(), label_font, p.ink);
+    let label_rect = at(row, text_x, 0.0, label_max_w, row.height());
+    let label_y = row.center().y - label_galley.size().y * 0.5;
+    let label_right = row.left() + text_x + label_galley.size().x.min(label_max_w);
+    ui.painter()
+        .with_clip_rect(ui.clip_rect().intersect(label_rect))
+        .galley(pos2(label_rect.left(), label_y), label_galley, p.ink);
+
+    // Zone 2: Exact remaining balance aligned to Column 1 (name_w + gap).
+    // Split numeric prefix from unit suffix so Bahnschrift digits and YaHei/Segoe
+    // units share the exact same optical baseline (matching Web UI's `<small>` unit).
+    let amount_str = if english {
+        pool.remaining_text_en.as_deref()
+    } else {
+        pool.remaining_text_zh.as_deref()
+    }
+    .unwrap_or(format::DASH);
+    let is_exhausted = pool.exhausted || pool.urgency == ExpiryUrgency::Exhausted;
+    let amount_color = if stale_or_auth {
+        p.secondary
+    } else if is_exhausted {
+        p.critical
+    } else {
+        p.ink
+    };
+    let unit_color = if stale_or_auth {
+        p.secondary
+    } else if is_exhausted {
+        p.critical
+    } else {
+        p.secondary
+    };
+    let (num_str, unit_str) = split_amount_unit(amount_str);
+    let num_galley = ui
+        .painter()
+        .layout_no_wrap(num_str.to_owned(), number(12.0), amount_color);
+    let unit_gap = if unit_str.is_some() { 2.5 } else { 0.0 };
+    let unit_galley = unit_str.map(|unit| {
+        ui.painter()
+            .layout_no_wrap(unit.to_owned(), font(10.5), unit_color)
+    });
+    let num_w = num_galley.size().x;
+    let amount_w = num_w
+        + unit_galley
+            .as_ref()
+            .map_or(0.0, |g| unit_gap + g.size().x);
+    let mut value_x = row.left() + name_w + gap;
+
+    // Zone 3: Right-aligned semantic Expiry / Status micro-pill
+    let badge = credit_pool_badge(pool, english);
+    let (pill_fg, pill_bg) = match badge.tone {
+        Some(tone) => {
+            let (fg, bg) = p.pill_colors(tone);
+            (fg, Some(bg))
+        }
+        None => (if badge.muted { p.tertiary } else { p.secondary }, None),
+    };
+    let pill_font = match badge.tone {
+        Some(PillTone::Warning | PillTone::Critical) => semibold(10.5),
+        _ => font(10.5),
+    };
+    let pill_pad_x = if pill_bg.is_some() { 4.5 } else { 0.0 };
+
+    let mut chosen_pill: Option<(std::sync::Arc<egui::Galley>, f32)> = None;
+    let room_at_spine = (row.right() - (value_x + amount_w) - 4.0).max(0.0);
+    for candidate in badge.candidates.iter().flatten() {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(candidate.as_ref().to_owned(), pill_font.clone(), pill_fg);
+        let total_w = galley.size().x + pill_pad_x * 2.0;
+        if total_w <= room_at_spine + 0.5 {
+            chosen_pill = Some((galley, total_w));
+            break;
+        }
+    }
+    // On ultra-narrow widths with long balance strings (e.g. "40,000 credits"),
+    // borrow unused slack after short labels ("OA"/"WB"/"TC") so the shortest pill
+    // stays readable without ever overlapping the balance.
+    if chosen_pill.is_none() {
+        let min_value_x = (label_right + 5.0).min(value_x);
+        let max_room = (row.right() - (min_value_x + amount_w) - 4.0).max(0.0);
+        for candidate in badge.candidates.iter().flatten().rev() {
+            let galley = ui
+                .painter()
+                .layout_no_wrap(candidate.as_ref().to_owned(), pill_font.clone(), pill_fg);
+            let total_w = galley.size().x + pill_pad_x * 2.0;
+            if total_w <= max_room + 0.5 {
+                value_x = (row.right() - total_w - 4.0 - amount_w).clamp(min_value_x, value_x);
+                chosen_pill = Some((galley, total_w));
+                break;
+            }
+        }
+    }
+
+    let amount_right_limit = chosen_pill
+        .as_ref()
+        .map_or(row.right(), |(_, pill_w)| (row.right() - pill_w - 3.0).max(value_x));
+    let amount_clip = Rect::from_min_max(
+        pos2(value_x, row.top()),
+        pos2(amount_right_limit, row.bottom()),
+    );
+    let num_y = optical_center_y(row, &num_galley);
+    let num_ink_bottom = num_galley
+        .mesh_bounds
+        .is_positive()
+        .then(|| num_y + num_galley.mesh_bounds.bottom());
+    let amount_painter = ui
+        .painter()
+        .with_clip_rect(ui.clip_rect().intersect(amount_clip));
+    amount_painter.galley(pos2(value_x, num_y), num_galley, amount_color);
+    if let Some(unit_galley) = unit_galley {
+        let unit_y = if unit_str != Some("req")
+            && unit_galley.mesh_bounds.is_positive()
+        {
+            if let Some(target_bottom) = num_ink_bottom {
+                let min_y = row.top();
+                let max_y = (row.bottom() - unit_galley.size().y).max(min_y);
+                (target_bottom - unit_galley.mesh_bounds.bottom()).clamp(min_y, max_y)
+            } else {
+                optical_center_y(row, &unit_galley)
+            }
+        } else {
+            optical_center_y(row, &unit_galley)
+        };
+        amount_painter.galley(pos2(value_x + num_w + unit_gap, unit_y), unit_galley, unit_color);
+    }
+
+    if let Some((pill_galley, pill_w)) = chosen_pill {
+        let pill_x = (row.right() - pill_w).max(amount_right_limit);
+        if let Some(bg) = pill_bg {
+            let pill_h = (pill_galley.size().y + 2.0).clamp(14.0, (row.height() - 4.0).max(14.0));
+            let pill_rect = Rect::from_min_size(
+                pos2(pill_x, row.center().y - pill_h * 0.5),
+                vec2(pill_w, pill_h),
+            );
+            ui.painter().rect_filled(pill_rect, 3.0, bg);
+            let text_pos = pos2(
+                pill_rect.left() + pill_pad_x,
+                optical_center_y(pill_rect, &pill_galley),
+            );
+            ui.painter()
+                .with_clip_rect(ui.clip_rect().intersect(pill_rect))
+                .galley(text_pos, pill_galley, pill_fg);
+        } else {
+            let text_rect = Rect::from_min_max(
+                pos2(pill_x, row.top()),
+                pos2(row.right(), row.bottom()),
+            );
+            let text_pos = pos2(
+                row.right() - pill_galley.size().x,
+                optical_center_y(row, &pill_galley),
+            );
+            ui.painter()
+                .with_clip_rect(ui.clip_rect().intersect(text_rect))
+                .galley(text_pos, pill_galley, pill_fg);
+        }
+    }
+}
+
+/// Multi-pool Credit Strip rendered below subscription rows (or standalone in compact credit-only mode).
+/// Capped at `MAX_WIDGET_CREDIT_POOLS` rows with a clean `+N` overflow indicator when more pools exist.
+#[allow(clippy::too_many_arguments)]
+fn credit_pool_rows(
+    ui: &Ui,
+    area: Rect,
+    pools: &[&CreditPoolView],
+    form: CellForm,
+    top_rule: bool,
+    click_through: bool,
+    p: Palette,
+    actions: &mut Vec<Action>,
+) {
+    if pools.is_empty() || !area.is_positive() {
+        return;
+    }
+    if top_rule {
+        rule(ui, at(area, 0.0, 0.0, area.width(), 1.0), p.line);
+    }
+    let row_h = WIDGET_CREDIT_ROW_HEIGHT as f32;
+    let visible = pools.len().min(MAX_WIDGET_CREDIT_POOLS);
+    for (index, pool) in pools.iter().take(visible).enumerate() {
+        let y = index as f32 * row_h;
+        if y + 1.0 >= area.height() {
+            break;
+        }
+        let row = at(area, 0.0, y, area.width(), row_h.min(area.height() - y));
+        if index > 0 {
+            rule(ui, at(row, 0.0, 0.0, row.width(), 1.0), p.row);
+        }
+        draw_credit_pool_row(ui, row, pool, form, click_through, p, actions);
+    }
+    let overflow = pools.len().saturating_sub(MAX_WIDGET_CREDIT_POOLS);
+    if overflow > 0 {
+        let y = visible as f32 * row_h;
+        let overflow_h = (area.height() - y).min(WIDGET_CREDIT_OVERFLOW_HEIGHT as f32);
+        if overflow_h >= 10.0 {
+            let strip = at(area, 0.0, y, area.width(), overflow_h);
+            rule(ui, at(strip, 0.0, 0.0, strip.width(), 1.0), p.row);
+            let label = if crate::i18n::english() {
+                format!("+{overflow} more")
+            } else {
+                format!("+{overflow} 项")
+            };
+            if !click_through
+                && hit(
+                    ui,
+                    strip,
+                    "credit-pool-overflow",
+                    crate::i18n::tr("打开主窗口"),
+                )
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked()
+            {
+                actions.push(Action::Show(View::Dashboard));
+            }
+            text(
+                ui,
+                at(strip, 6.0, 0.0, (strip.width() - 6.0).max(8.0), strip.height()),
+                Align2::LEFT_CENTER,
+                label,
+                semibold(10.5),
+                p.tertiary,
+            );
+        }
+    }
+}
+
 pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     if model.appearance.widget.compact_ball {
         draw_ball(ui, model, actions);
@@ -475,164 +1174,244 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         .into_iter()
         .filter(ResolvedDisplayItem::visible_in_widget)
         .collect();
-    let toolbar_visible = model.widget_toolbar;
-    let grid = widget_grid(
-        rect.width(),
-        rect.height(),
-        toolbar_visible,
-        columns.iter().count(),
-        rows.len(),
-    );
-    let form = grid.form;
-    let pad_x = grid.pad_x;
-    let header_h = grid.header_h;
-    let pad_top = grid.body_top - grid.header_h;
-    let pad_bottom = grid.pad_bottom;
-    let row_h = grid.row_h;
-    let cue_h = grid.cue_h;
-    let viewport_h = grid.viewport_h;
-
-    let top_rect = if toolbar_visible {
-        ui.allocate_exact_size(vec2(rect.width(), TITLE), Sense::hover()).0
+    let mut pools = model.widget_credit_pools();
+    let legacy_pool = if pools.is_empty() {
+        legacy_openai_pool_view(model)
     } else {
-        if pad_top > 0.0 {
-            ui.add_space(pad_top);
-        }
-        ui.allocate_exact_size(vec2(rect.width(), header_h), Sense::hover()).0
+        None
     };
-    let right_pad = if toolbar_visible && columns.has_month {
-        12.0_f32.max(pad_x)
-    } else {
-        pad_x
-    };
-
-    if toolbar_visible {
-        toolbar(ui, top_rect, model, p, actions);
-        window_legend(ui, top_rect, columns, p);
-    } else {
-        let body_width = rect.width() - pad_x - right_pad;
-        let header = Rect::from_min_max(
-            pos2(top_rect.left() + pad_x, top_rect.top()),
-            pos2(top_rect.left() + pad_x + body_width, top_rect.bottom()),
-        );
-        draw_headers(ui, header, columns, body_width, p);
-        // The name column of the header holds one thing only: the demo mark when
-        // the data is demo, otherwise the freshness line in the expanded form.
-        // Painting both would put two labels on the same point.
-        if model.is_demo() {
-            text(
-                ui,
-                at(header, 0.0, 0.0, name_width(body_width, form), header.height()),
-                Align2::LEFT_CENTER,
-                crate::i18n::tr("演示"),
-                font(11.0),
-                p.demo,
-            );
-        } else if form == CellForm::Expanded {
-            status_line(
-                ui,
-                at(header, 0.0, 0.0, name_width(body_width, form), header.height()),
-                model,
-                p,
-            );
-        }
-        corner_menu_button(ui, rect, p, model.click_through, actions);
+    if let Some(pool) = legacy_pool.as_ref() {
+        pools.push(pool);
     }
+    let toolbar_visible = model.widget_toolbar;
+    let credit_h = credit_strip_height(pools.len());
+    let credit_only = rows.is_empty() && !pools.is_empty();
 
-    let body = Rect::from_min_max(
-        top_rect.left_bottom() + vec2(pad_x, 0.0),
-        rect.right_bottom() - vec2(right_pad, pad_bottom),
-    );
-    let viewport = Rect::from_min_max(body.min, pos2(body.right(), body.min.y + viewport_h));
-    let fits = (viewport_h / row_h).floor().max(1.0) as usize;
-    ui.scope_builder(UiBuilder::new().max_rect(viewport), |ui| {
-        ui.set_clip_rect(ui.clip_rect().intersect(viewport));
-        ScrollArea::vertical()
-            .id_salt("widget-ledger")
-            .max_height(viewport.height())
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
-            .show(ui, |ui| {
-                ui.set_width(viewport.width());
-                let widget = &model.appearance.widget;
-                let style = RowStyle {
-                    p,
-                    theme: &model.theme,
-                    appearance: &model.appearance,
-                    now: Utc::now(),
-                    show_used: false,
-                    compact: true,
-                    show_reset: widget.show_reset,
-                    recent: model.recent_snapshots(),
-                    show_recent: model.appearance.recent_usage,
-                    heat: model.visible_heat(),
-                    reduce_motion: model.reduce_motion(),
-                    balance_debits: model.visible_balance_debits(),
-                    preview: if model.appearance.burn_effect {
-                        model.effect_preview()
-                    } else {
-                        None
-                    },
-                };
-                draw_ledger(
+    if credit_only {
+        // Zero-subscription-row compact HUD: omit the empty 5h/1w header + divider rule
+        // and anchor credit pool rows tightly beneath the slim 18px chrome/toolbar band.
+        let form = if rect.width() >= 310.0 {
+            CellForm::Expanded
+        } else {
+            CellForm::Narrow
+        };
+        let pad_x = match form {
+            CellForm::Narrow => 8.0,
+            CellForm::Expanded => 12.0,
+        };
+        let top_rect = ui
+            .allocate_exact_size(vec2(rect.width(), TITLE), Sense::hover())
+            .0;
+        if toolbar_visible {
+            toolbar(ui, top_rect, model, p, actions);
+        } else {
+            let label_area = at(
+                top_rect,
+                pad_x + 6.0,
+                0.0,
+                (rect.width() - pad_x - 32.0).max(8.0),
+                top_rect.height(),
+            );
+            if model.is_demo() {
+                text(
                     ui,
-                    &rows,
-                    &style,
-                    columns,
-                    row_h,
-                    (!model.click_through).then_some(config.revision),
-                    model.widget_refresh.as_ref(),
-                    actions,
+                    label_area,
+                    Align2::LEFT_CENTER,
+                    crate::i18n::tr("演示"),
+                    font(10.5),
+                    p.demo,
                 );
-                if let Some(notice) = model
-                    .layout_notice
-                    .as_ref()
-                    .filter(|notice| notice.kind == crate::model::NoticeKind::Error)
-                {
-                    ui.label(egui::RichText::new(crate::i18n::tr(&notice.text)).color(p.warning));
-                }
-                if let Some(notice) = &model.display_notice {
-                    ui.label(egui::RichText::new(crate::i18n::tr(notice)).color(p.warning));
-                }
-                if rows.is_empty() {
-                    let row = ui
-                        .allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover())
-                        .0;
-                    if !model.click_through {
-                        let (label, view) = if model.configured_configs.is_empty() {
-                            (crate::i18n::tr("连接账号"), View::Accounts)
-                        } else {
-                            (crate::i18n::tr("选择显示项"), View::WidgetSettings)
-                        };
-                        if label_button(ui, row, "widget-empty", label, p, false).clicked() {
-                            actions.push(Action::Show(view));
-                        }
-                    } else {
-                        text(
-                            ui,
-                            row,
-                            Align2::CENTER_CENTER,
-                            crate::i18n::tr("暂无额度"),
-                            font(11.0),
-                            p.secondary,
-                        );
-                    }
-                }
-            });
-    });
-    if cue_h > 0.0 {
-        continuation_cue(
-            ui,
-            Rect::from_min_max(
-                pos2(body.left(), viewport.bottom()),
-                pos2(body.right(), viewport.bottom() + cue_h),
-            ),
-            rows.len(),
-            fits,
-            p,
-            model.click_through,
-            actions,
+            } else {
+                text(
+                    ui,
+                    label_area,
+                    Align2::LEFT_CENTER,
+                    crate::i18n::text("积分池", "Credits"),
+                    semibold(10.5),
+                    p.tertiary,
+                );
+            }
+            corner_menu_button(ui, rect, 1.0, 16.0, p, model.click_through, actions);
+        }
+        let available_h = (rect.bottom() - top_rect.bottom() - 2.0).max(0.0);
+        let footer = Rect::from_min_size(
+            pos2(rect.left() + pad_x, top_rect.bottom()),
+            vec2((rect.width() - pad_x * 2.0).max(0.0), credit_h.min(available_h)),
         );
+        credit_pool_rows(ui, footer, &pools, form, false, model.click_through, p, actions);
+    } else {
+        let grid = widget_grid(
+            rect.width(),
+            rect.height() - credit_h,
+            toolbar_visible,
+            columns.iter().count(),
+            rows.len(),
+        );
+        let form = grid.form;
+        let pad_x = grid.pad_x;
+        let header_h = grid.header_h;
+        let pad_top = grid.body_top - grid.header_h;
+        let pad_bottom = grid.pad_bottom;
+        let row_h = grid.row_h;
+        let cue_h = grid.cue_h;
+        let viewport_h = grid.viewport_h;
+
+        let top_rect = if toolbar_visible {
+            ui.allocate_exact_size(vec2(rect.width(), TITLE), Sense::hover()).0
+        } else {
+            if pad_top > 0.0 {
+                ui.add_space(pad_top);
+            }
+            ui.allocate_exact_size(vec2(rect.width(), header_h), Sense::hover()).0
+        };
+        let right_pad = if toolbar_visible && columns.has_month {
+            12.0_f32.max(pad_x)
+        } else {
+            pad_x
+        };
+
+        if toolbar_visible {
+            toolbar(ui, top_rect, model, p, actions);
+            window_legend(ui, top_rect, columns, p);
+        } else {
+            let body_width = rect.width() - pad_x - right_pad;
+            let header = Rect::from_min_max(
+                pos2(top_rect.left() + pad_x, top_rect.top()),
+                pos2(top_rect.left() + pad_x + body_width, top_rect.bottom()),
+            );
+            draw_headers(ui, header, columns, body_width, p);
+            // The name column of the header holds one thing only: the demo mark when
+            // the data is demo, otherwise the freshness line in the expanded form.
+            // Painting both would put two labels on the same point.
+            if model.is_demo() {
+                text(
+                    ui,
+                    at(
+                        header,
+                        6.0,
+                        0.0,
+                        (name_width(body_width, form) - 6.0).max(8.0),
+                        header.height(),
+                    ),
+                    Align2::LEFT_CENTER,
+                    crate::i18n::tr("演示"),
+                    font(11.0),
+                    p.demo,
+                );
+            } else if form == CellForm::Expanded {
+                status_line(
+                    ui,
+                    at(header, 0.0, 0.0, name_width(body_width, form), header.height()),
+                    model,
+                    p,
+                );
+            }
+            corner_menu_button(ui, rect, pad_top, header_h, p, model.click_through, actions);
+        }
+
+        let body = Rect::from_min_max(
+            top_rect.left_bottom() + vec2(pad_x, 0.0),
+            rect.right_bottom() - vec2(right_pad, pad_bottom + credit_h),
+        );
+        let viewport = Rect::from_min_max(body.min, pos2(body.right(), body.min.y + viewport_h));
+        let fits = (viewport_h / row_h).floor().max(1.0) as usize;
+        ui.scope_builder(UiBuilder::new().max_rect(viewport), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(viewport));
+            ScrollArea::vertical()
+                .id_salt("widget-ledger")
+                .max_height(viewport.height())
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+                    ui.set_width(viewport.width());
+                    let widget = &model.appearance.widget;
+                    let style = RowStyle {
+                        p,
+                        theme: &model.theme,
+                        appearance: &model.appearance,
+                        now: Utc::now(),
+                        show_used: false,
+                        compact: true,
+                        show_reset: widget.show_reset,
+                        recent: model.recent_snapshots(),
+                        show_recent: model.appearance.recent_usage,
+                        heat: model.visible_heat(),
+                        reduce_motion: model.reduce_motion(),
+                        balance_debits: model.visible_balance_debits(),
+                        preview: if model.appearance.burn_effect {
+                            model.effect_preview()
+                        } else {
+                            None
+                        },
+                    };
+                    draw_ledger(
+                        ui,
+                        &rows,
+                        &style,
+                        columns,
+                        row_h,
+                        (!model.click_through).then_some(config.revision),
+                        model.widget_refresh.as_ref(),
+                        actions,
+                    );
+                    if let Some(notice) = model
+                        .layout_notice
+                        .as_ref()
+                        .filter(|notice| notice.kind == crate::model::NoticeKind::Error)
+                    {
+                        ui.label(egui::RichText::new(crate::i18n::tr(&notice.text)).color(p.warning));
+                    }
+                    if let Some(notice) = &model.display_notice {
+                        ui.label(egui::RichText::new(crate::i18n::tr(notice)).color(p.warning));
+                    }
+                    if rows.is_empty() && pools.is_empty() {
+                        let row = ui
+                            .allocate_exact_size(vec2(ui.available_width(), row_h), Sense::hover())
+                            .0;
+                        if !model.click_through {
+                            let (label, view) = if model.configured_configs.is_empty() {
+                                (crate::i18n::tr("连接账号"), View::Accounts)
+                            } else {
+                                (crate::i18n::tr("选择显示项"), View::WidgetSettings)
+                            };
+                            if label_button(ui, row, "widget-empty", label, p, false).clicked() {
+                                actions.push(Action::Show(view));
+                            }
+                        } else {
+                            text(
+                                ui,
+                                row,
+                                Align2::CENTER_CENTER,
+                                crate::i18n::tr("暂无额度"),
+                                font(11.0),
+                                p.secondary,
+                            );
+                        }
+                    }
+                });
+        });
+        if cue_h > 0.0 {
+            continuation_cue(
+                ui,
+                Rect::from_min_max(
+                    pos2(body.left(), viewport.bottom()),
+                    pos2(body.right(), viewport.bottom() + cue_h),
+                ),
+                rows.len(),
+                fits,
+                p,
+                model.click_through,
+                actions,
+            );
+        }
+
+        if !pools.is_empty() {
+            let footer = Rect::from_min_size(
+                pos2(body.left(), body.bottom()),
+                vec2(body.width(), credit_h),
+            );
+            credit_pool_rows(ui, footer, &pools, form, true, model.click_through, p, actions);
+        }
     }
 
     if model.widget_awake {
@@ -859,19 +1638,32 @@ fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     }
     ring::paint_segments(ui, center, outer, thickness, &segments, p.sunken, p.tertiary);
 
-    // Which account the centre speaks for, with the focus card's hysteresis.
+    // Which account the centre speaks for, picking the true tightest reading
+    // while keeping ring segments in stable display order.
+    let min_candidate = tightest
+        .iter()
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .copied();
     let focus_id = Id::new("widget-ball-focus");
     let focus = ui.ctx().data_mut(|data| {
         let mut focus = data.get_temp::<BallFocus>(focus_id).unwrap_or_default();
-        if let Some((left, account, _)) = tightest.first() {
+        if let Some((current_left, _, _)) = tightest
+            .iter()
+            .find(|(_, account, _)| account.account.id == focus.id)
+        {
+            focus.ratio = *current_left;
+        } else {
+            focus.id.clear();
+        }
+        if let Some((left, account, _)) = min_candidate {
             let id = account.account.id.clone();
             let observed = account.observed_at.map(|at| at.timestamp());
             if focus.id.is_empty() || focus.id == id {
                 focus.id = id;
-                focus.ratio = *left;
+                focus.ratio = left;
                 focus.candidate.clear();
                 focus.streak = 0;
-            } else if *left < focus.ratio * 0.8 {
+            } else if left < focus.ratio * 0.8 {
                 if focus.candidate != id {
                     focus.candidate = id.clone();
                     focus.candidate_at = observed;
@@ -882,7 +1674,7 @@ fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
                 }
                 if focus.streak >= 2 {
                     focus.id = id;
-                    focus.ratio = *left;
+                    focus.ratio = left;
                     focus.candidate.clear();
                     focus.streak = 0;
                 }
@@ -897,17 +1689,15 @@ fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     let shown = tightest
         .iter()
         .find(|(_, account, _)| account.account.id == focus.id)
-        .or_else(|| tightest.first())
-        .copied();
+        .copied()
+        .or(min_candidate);
 
     if let Some((left, account, meter)) = shown {
         let value_rect =
             Rect::from_center_size(center - vec2(0.0, inner * 0.16), vec2(inner * 1.9, inner * 0.7));
         let label_rect =
             Rect::from_center_size(center + vec2(0.0, inner * 0.46), vec2(inner * 1.9, inner * 0.4));
-        let color = if left <= 0.0 {
-            p.critical
-        } else if left <= f64::from(model.theme.low_threshold) {
+        let color = if left <= 0.0 || left <= f64::from(model.theme.low_threshold) {
             p.critical
         } else if left <= f64::from(model.appearance.quota_colors.watch_at) {
             p.warning
@@ -923,12 +1713,11 @@ fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
             color,
         );
         let window = burn::window_for(&meter.id).unwrap_or(WindowKey::FiveHours);
-        let name = crate::i18n::account_name(account);
-        let short: String = name.chars().filter(|c| c.is_ascii()).take(4).collect();
-        let label = if short.is_empty() {
+        let glyph = quota_core::format::provider_meta(&account.account.provider).glyph;
+        let label = if glyph.is_empty() {
             window.label().to_owned()
         } else {
-            format!("{}\u{00B7}{short}", window.label())
+            format!("{}\u{00B7}{glyph}", window.label())
         };
         text(
             ui,
@@ -1020,11 +1809,13 @@ struct BallFocus {
 fn corner_menu_button(
     ui: &Ui,
     rect: Rect,
+    top: f32,
+    height: f32,
     p: Palette,
     click_through: bool,
     actions: &mut Vec<Action>,
 ) {
-    let button = at(rect, rect.width() - 24.0, 0.0, 24.0, 24.0);
+    let button = at(rect, rect.width() - 24.0, top, 24.0, height.clamp(12.0, 18.0));
     let label = crate::i18n::text("外观与设置", "Appearance & settings");
     let (hovered, clicked, focused) = if click_through {
         (false, false, false)
@@ -1042,11 +1833,11 @@ fn corner_menu_button(
     let alpha = if hovered { 1.0 } else { 0.55 };
     if hovered {
         ui.painter()
-            .rect_filled(button.shrink(2.0), 4.0, p.ink.gamma_multiply(0.06));
+            .rect_filled(button.shrink2(vec2(2.0, 1.0)), 4.0, p.ink.gamma_multiply(0.06));
     }
     if focused {
         ui.painter().rect_stroke(
-            button.shrink(2.0),
+            button.shrink2(vec2(2.0, 1.0)),
             4.0,
             Stroke::new(px(ui), p.ink),
             StrokeKind::Inside,
@@ -1625,14 +2416,13 @@ pub(super) fn draw_ledger(
         }
 
         let account_color = style.account_color(account);
-        let mut text_x = 4.0;
+        let mut text_x = 6.0;
         if is_critical {
             ui.painter().rect_filled(
                 at(row, 0.0, 4.0, 2.0, row_height - 8.0),
                 1.0,
                 p.critical,
             );
-            text_x = 6.0;
             if let Some(color) = account_color {
                 ui.painter()
                     .circle_filled(pos2(row.left() + 8.0, row.center().y), 2.0, color);
@@ -1644,7 +2434,6 @@ pub(super) fn draw_ledger(
                 1.0,
                 color,
             );
-            text_x = 6.0;
         }
 
         let name = at(row, text_x, 0.0, (name_w - text_x).max(8.0), row_height);
@@ -1862,6 +2651,62 @@ mod tests {
         model
     }
 
+    #[test]
+    fn credit_footer_respects_visibility_and_retains_the_date_on_a_narrow_hud() {
+        let mut model = Model::for_test();
+        let expiry = chrono::Local::now().date_naive() + chrono::Duration::days(14);
+        model.openai_grant = Some(quota_core::dashboard::OpenaiGrant {
+            automatic: true,
+            expires_on: Some(expiry),
+            expiring_cents: Some(500),
+            total_cents: 10000,
+            remaining_cents: Some(7500),
+            recorded_at: Utc::now(),
+        });
+        model.grant_widget = true;
+        model.grant_offline = false;
+        assert!(!model.next_widget_columns().grant);
+        model.demo_open = false;
+        model.appearance.widget.show_balances = false;
+        assert!(!model.next_widget_columns().grant);
+        model.appearance.widget.show_balances = true;
+        model.grant_widget = false;
+        assert!(!model.next_widget_columns().grant);
+        model.grant_widget = true;
+        model.widget_columns = model.next_widget_columns();
+        assert!(model.widget_columns.grant);
+        let width = model.widget_columns.min_width() as f32;
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        ctx.set_pixels_per_point(1.5);
+        for offline in [false, true] {
+            model.grant_offline = offline;
+            let mut run = || ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 110.0))),
+                    ..Default::default()
+                },
+                |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+            );
+            let _ = run();
+            let output = inks(&run());
+            let expected = if offline {
+                crate::i18n::text("上次", "Last").to_owned()
+            } else {
+                expiry.format("%m/%d").to_string()
+            };
+            for expected in ["OpenAI", "$75.00", expected.as_str()] {
+                let (_, rect, clip) = output.iter()
+                    .find(|(label, _, _)| {
+                        label.contains(expected) || label.replace('-', "/").contains(expected)
+                    })
+                    .unwrap_or_else(|| panic!("missing {expected}: {output:?}"));
+                assert!(clip.expand(1.0).contains_rect(*rect), "{expected} clipped: {output:?}");
+            }
+        }
+    }
+
     fn visible_rows(model: &Model) -> usize {
         let snapshots = model.visible_accounts();
         let catalog = model.display_catalog(&snapshots);
@@ -2072,6 +2917,886 @@ mod tests {
                 assert!(!texts.iter().any(|text| text == format::DASH), "{texts:?}");
             } else {
                 assert!(texts.iter().any(|text| text == format::DASH), "{texts:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn draw_docked_model_renders_up_to_six_status_dots_and_expands_on_click() {
+        let model = demo_model();
+        let p = Palette::new(&model.theme);
+        let dots = handle_dots(&model, &p);
+        assert!(!dots.is_empty());
+        assert!(dots.len() <= 6);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(14.0, 72.0));
+        let mut actions = Vec::new();
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| draw_docked_model(ctx, Edge::Right, &model, &mut actions),
+        );
+        let circles = output
+            .shapes
+            .iter()
+            .filter(|shape| matches!(shape.shape, egui::Shape::Circle(_)))
+            .count();
+        assert_eq!(circles, dots.len());
+
+        // Clicking the docked handle expands back to the floating widget.
+        let center = screen.center();
+        for pressed in [true, false] {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(center),
+                        egui::Event::PointerButton {
+                            pos: center,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ctx| draw_docked_model(ctx, Edge::Right, &model, &mut actions),
+            );
+        }
+        assert!(actions
+            .iter()
+            .any(|action| matches!(action, Action::Show(View::Widget))));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_pool_view(
+        pool_id: &str,
+        remaining_minor: Option<u64>,
+        total_minor: Option<u64>,
+        lots: Vec<quota_core::credits::CreditLot>,
+        automatic: bool,
+        sync_status: PoolSyncStatus,
+        now: chrono::DateTime<Utc>,
+        today: chrono::NaiveDate,
+    ) -> CreditPoolView {
+        let desc = quota_core::credits::pool_descriptor(pool_id).unwrap();
+        let snapshot = remaining_minor.map(|rem| quota_core::credits::CreditPoolSnapshot {
+            schema_version: quota_core::credits::CREDIT_POOL_SCHEMA_VERSION,
+            pool_id: desc.pool_id.into(),
+            provider: desc.provider.into(),
+            label: desc.label.into(),
+            short_label: desc.short_label.into(),
+            organization: Some("Acme Org".into()),
+            unit: desc.unit,
+            scale: desc.scale,
+            automatic,
+            total_minor,
+            remaining_minor: Some(rem),
+            lots,
+            deduction_order: desc.deduction_order.map(str::to_owned),
+            recorded_at: now,
+        });
+        let config = quota_core::credits::PoolSyncConfig {
+            enabled: automatic,
+            widget: true,
+            region: None,
+        };
+        let sync_state = quota_core::credits::PoolSyncState {
+            status: sync_status,
+            pending: false,
+            consecutive_failures: 0,
+            error: None,
+            last_attempt_at: Some(now),
+        };
+        let evaluated = quota_core::credits::evaluate_pool(
+            pool_id,
+            snapshot.as_ref(),
+            Some(&sync_state),
+            now,
+            today,
+        );
+        CreditPoolView::from_parts(evaluated, &config, &sync_state)
+    }
+
+    #[test]
+    fn credit_pool_badge_covers_all_expiry_freshness_and_exhausted_states() {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let lot = |rem, expiry| quota_core::credits::CreditLot {
+            lot_id: None,
+            source: None,
+            scope: None,
+            total_minor: None,
+            remaining_minor: rem,
+            received_on: None,
+            effective_at: None,
+            expiry,
+        };
+
+        // 1. Exhausted $0.00 -> critical "已用尽" / "Empty", NEVER "到期未知" / "No date"
+        let exhausted = make_pool_view(
+            quota_core::credits::OPENAI_CREDITS_POOL_ID,
+            Some(0),
+            Some(10000),
+            vec![],
+            true,
+            PoolSyncStatus::Synced,
+            now,
+            today,
+        );
+        let b_zh = credit_pool_badge(&exhausted, false);
+        let b_en = credit_pool_badge(&exhausted, true);
+        assert_eq!(b_zh.tone, Some(PillTone::Critical));
+        assert_eq!(b_zh.candidates[0].as_deref(), Some("已用尽"));
+        assert_eq!(b_en.candidates[0].as_deref(), Some("Empty"));
+
+        // 2. AuthRequired -> warning "需登录" / "Auth"
+        let auth = make_pool_view(
+            quota_core::credits::OPENAI_CREDITS_POOL_ID,
+            Some(7500),
+            Some(10000),
+            vec![],
+            true,
+            PoolSyncStatus::AuthRequired,
+            now,
+            today,
+        );
+        assert_eq!(credit_pool_badge(&auth, false).tone, Some(PillTone::Warning));
+        assert_eq!(
+            credit_pool_badge(&auth, false).candidates[0].as_deref(),
+            Some("需登录")
+        );
+        assert_eq!(
+            credit_pool_badge(&auth, true).candidates[0].as_deref(),
+            Some("Auth")
+        );
+
+        // 3. StaleOffline -> warning "上次" / "Last"
+        let stale = make_pool_view(
+            quota_core::credits::OPENAI_CREDITS_POOL_ID,
+            Some(7500),
+            Some(10000),
+            vec![lot(7500, LotExpiry::Date { date: today + chrono::Duration::days(20), tz_offset_minutes: None })],
+            true,
+            PoolSyncStatus::Offline,
+            now,
+            today,
+        );
+        assert_eq!(credit_pool_badge(&stale, false).tone, Some(PillTone::Warning));
+        assert_eq!(
+            credit_pool_badge(&stale, false).candidates[0].as_deref(),
+            Some("上次")
+        );
+        assert_eq!(
+            credit_pool_badge(&stale, true).candidates[0].as_deref(),
+            Some("Last")
+        );
+
+        // 4. Urgent (1 day left) -> critical "明到期" / "Due 1d"
+        let urgent = make_pool_view(
+            quota_core::credits::TRAE_CN_POOL_ID,
+            Some(500),
+            Some(4000),
+            vec![lot(500, LotExpiry::Date { date: today + chrono::Duration::days(1), tz_offset_minutes: Some(480) })],
+            false,
+            PoolSyncStatus::Idle,
+            now,
+            today,
+        );
+        assert_eq!(credit_pool_badge(&urgent, false).tone, Some(PillTone::Critical));
+        assert_eq!(
+            credit_pool_badge(&urgent, false).candidates[0].as_deref(),
+            Some("明到期")
+        );
+        assert_eq!(
+            credit_pool_badge(&urgent, true).candidates[0].as_deref(),
+            Some("Due 1d")
+        );
+
+        // 5. Soon (3 days left) -> warning "3天到期" / "Exp 3d"
+        let soon = make_pool_view(
+            quota_core::credits::WORKBUDDY_AI_POOL_ID,
+            Some(245000),
+            Some(300000),
+            vec![lot(245000, LotExpiry::Date { date: today + chrono::Duration::days(3), tz_offset_minutes: None })],
+            false,
+            PoolSyncStatus::Idle,
+            now,
+            today,
+        );
+        assert_eq!(credit_pool_badge(&soon, false).tone, Some(PillTone::Warning));
+        assert_eq!(
+            credit_pool_badge(&soon, false).candidates[0].as_deref(),
+            Some("3天到期")
+        );
+        assert_eq!(
+            credit_pool_badge(&soon, true).candidates[0].as_deref(),
+            Some("Exp 3d")
+        );
+
+        // 6. Normal future date (partial) -> sunken "近 MM-DD" / "1st MM-DD"
+        let future_day = today + chrono::Duration::days(20);
+        let mm_dd = future_day.format("%m-%d").to_string();
+        let partial_normal = make_pool_view(
+            quota_core::credits::OPENAI_CREDITS_POOL_ID,
+            Some(7500),
+            Some(10000),
+            vec![
+                lot(500, LotExpiry::Date { date: future_day, tz_offset_minutes: None }),
+                lot(7000, LotExpiry::Date { date: today + chrono::Duration::days(60), tz_offset_minutes: None }),
+            ],
+            true,
+            PoolSyncStatus::Synced,
+            now,
+            today,
+        );
+        assert_eq!(
+            credit_pool_badge(&partial_normal, false).tone,
+            Some(PillTone::Normal)
+        );
+        assert_eq!(
+            credit_pool_badge(&partial_normal, false).candidates[0].as_deref(),
+            Some(format!("近 {mm_dd}").as_str())
+        );
+        assert_eq!(
+            credit_pool_badge(&partial_normal, true).candidates[0].as_deref(),
+            Some(format!("1st {mm_dd}").as_str())
+        );
+
+        // 7. Perpetual -> secondary text (no pill) "永久" / "No exp"
+        let perpetual = make_pool_view(
+            quota_core::credits::TRAE_CN_POOL_ID,
+            Some(1200),
+            None,
+            vec![lot(1200, LotExpiry::Perpetual)],
+            false,
+            PoolSyncStatus::Idle,
+            now,
+            today,
+        );
+        assert_eq!(credit_pool_badge(&perpetual, false).tone, None);
+        assert_eq!(
+            credit_pool_badge(&perpetual, false).candidates[0].as_deref(),
+            Some("永久")
+        );
+        assert_eq!(
+            credit_pool_badge(&perpetual, true).candidates[0].as_deref(),
+            Some("No exp")
+        );
+
+        // 8. Unknown (balance > 0) -> muted text (no pill) "到期未知" / "No date"
+        let unknown = make_pool_view(
+            quota_core::credits::TRAE_CN_POOL_ID,
+            Some(1200),
+            None,
+            vec![lot(1200, LotExpiry::Unknown)],
+            false,
+            PoolSyncStatus::Idle,
+            now,
+            today,
+        );
+        assert_eq!(credit_pool_badge(&unknown, false).tone, None);
+        assert!(credit_pool_badge(&unknown, false).muted);
+        assert_eq!(
+            credit_pool_badge(&unknown, false).candidates[0].as_deref(),
+            Some("到期未知")
+        );
+        assert_eq!(
+            credit_pool_badge(&unknown, true).candidates[0].as_deref(),
+            Some("No date")
+        );
+    }
+
+    #[test]
+    fn zero_subscription_multi_pool_compact_hud_has_no_empty_header_and_no_overlap() {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let lot = |rem, days| quota_core::credits::CreditLot {
+            lot_id: None,
+            source: None,
+            scope: None,
+            total_minor: None,
+            remaining_minor: rem,
+            received_on: None,
+            effective_at: None,
+            expiry: LotExpiry::Date {
+                date: today + chrono::Duration::days(days),
+                tz_offset_minutes: None,
+            },
+        };
+
+        let mut model = Model::for_test();
+        model.demo_open = false;
+        model.appearance.widget.show_balances = true;
+        model.set_credit_pools(vec![
+            make_pool_view(
+                quota_core::credits::OPENAI_CREDITS_POOL_ID,
+                Some(7500),
+                Some(10000),
+                vec![lot(7500, 20)],
+                true,
+                PoolSyncStatus::Synced,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::WORKBUDDY_AI_POOL_ID,
+                Some(245000),
+                Some(300000),
+                vec![lot(245000, 3)],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::TRAE_CN_POOL_ID,
+                Some(0),
+                Some(4000),
+                vec![],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+        ]);
+        model.widget_columns = model.next_widget_columns();
+        assert!(model.widget_columns.credit_only());
+        let sized = model.widget_columns.sized(&model.appearance.widget);
+        assert_eq!(sized.height, 88);
+
+        for width in [model.widget_columns.min_width() as f32, 252.0, 330.0] {
+            for toolbar in [false, true] {
+                model.widget_toolbar = toolbar;
+                let ctx = egui::Context::default();
+                ctx.set_fonts(fonts());
+                ctx.set_style(crate::ui::style(&model.theme));
+                ctx.set_pixels_per_point(1.5);
+                let screen =
+                    Rect::from_min_size(pos2(0.0, 0.0), vec2(width, sized.height as f32));
+                let mut run = || {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+                    )
+                };
+                let _ = run();
+                let all = inks(&run());
+                // Must NOT render empty subscription window headers in credit-only mode.
+                assert!(!all.iter().any(|(t, _, _)| t == "5h" || t == "1w"), "{all:?}");
+                // Must render all 3 remaining balances and exhausted badge (never "到期未知").
+                assert!(all.iter().any(|(t, _, _)| t == "$75.00"), "{all:?}");
+                assert!(
+                    all.iter()
+                        .any(|(t, _, _)| t.contains("2,450")),
+                    "{all:?}"
+                );
+                assert!(
+                    all.iter()
+                        .any(|(t, _, _)| t == "已用尽" || t == "Empty"),
+                    "{all:?}"
+                );
+                assert!(
+                    !all.iter()
+                        .any(|(t, _, _)| t == "到期未知" || t == "No date"),
+                    "{all:?}"
+                );
+                // Zero text overlaps and zero clipping out of window!
+                for (i, (text, rect, clip)) in all.iter().enumerate() {
+                    assert!(
+                        screen.expand(0.5).contains_rect(*rect),
+                        "w={width} toolbar={toolbar}: {text:?} outside window at {rect:?}"
+                    );
+                    assert!(
+                        clip.expand(2.0).contains_rect(*rect),
+                        "w={width} toolbar={toolbar}: {text:?} clipped by {clip:?} at {rect:?}"
+                    );
+                    for (other, other_rect, _) in all.iter().skip(i + 1) {
+                        assert!(
+                            !overlap(*rect, *other_rect),
+                            "w={width} toolbar={toolbar}: {text:?} overlaps {other:?} ({rect:?} vs {other_rect:?})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn corner_menu_button_stays_strictly_inside_header_band() {
+        let mut model = demo_model();
+        model.appearance.widget.width = 252;
+        model.appearance.widget.height = 158;
+        model.widget_toolbar = false;
+        model.widget_columns = model.next_widget_columns();
+        let grid = widget_grid(
+            252.0,
+            158.0,
+            false,
+            model.widget_columns.iter().count(),
+            visible_rows(&model),
+        );
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        ctx.set_pixels_per_point(1.5);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(252.0, 158.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+        );
+        let corner_dots: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.center.x > 228.0 && c.center.y < 30.0 => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(corner_dots.len(), 3);
+        for dot in corner_dots {
+            assert!(
+                dot.center.y + dot.radius <= grid.body_top,
+                "corner dot overhangs Row 1: center={:?} body_top={}",
+                dot.center,
+                grid.body_top
+            );
+        }
+    }
+
+    #[test]
+    fn mixed_ledger_and_multi_pool_strip_share_left_spine_and_show_overflow_indicator() {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let lot = |rem, days| quota_core::credits::CreditLot {
+            lot_id: None,
+            source: None,
+            scope: None,
+            total_minor: None,
+            remaining_minor: rem,
+            received_on: None,
+            effective_at: None,
+            expiry: LotExpiry::Date {
+                date: today + chrono::Duration::days(days),
+                tz_offset_minutes: None,
+            },
+        };
+
+        let mut model = Model::for_test();
+        model.demo_open = false;
+        let mut account = quota_core::Batch::demo_at(now).accounts.remove(0);
+        account.account.id = "codex-test".into();
+        account.account.alias = "CX".into();
+        account.account.name = "Codex".into();
+        account.account.provider = "codex".into();
+        account.status = quota_core::Status::Healthy;
+        account.observed_at = Some(now);
+        model.configured_configs.push(quota_core::config::AccountConfig {
+            account: account.account.clone(),
+            enabled: true,
+            credential: quota_core::config::CredentialRef::None,
+            harness: None,
+            base_url: None,
+            cli_path: None,
+            poll_seconds: 60,
+            ttl_seconds: 1200,
+        });
+        model
+            .configured_snapshots
+            .insert(account.account.id.clone(), account);
+        let accounts = model.configured_accounts();
+        model.display_config = Default::default();
+        model
+            .display_config
+            .reconcile(&model.display_catalog(&accounts));
+
+        let mut pools = vec![
+            make_pool_view(
+                quota_core::credits::OPENAI_CREDITS_POOL_ID,
+                Some(7500),
+                Some(10000),
+                vec![lot(7500, 20)],
+                true,
+                PoolSyncStatus::Synced,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::WORKBUDDY_AI_POOL_ID,
+                Some(245000),
+                Some(300000),
+                vec![lot(245000, 3)],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::WORKBUDDY_CN_POOL_ID,
+                Some(180000),
+                Some(200000),
+                vec![lot(180000, 12)],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::TRAE_CN_POOL_ID,
+                Some(3200),
+                Some(4000),
+                vec![lot(3200, 1)],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+        ];
+        // Add a 5th pool to verify the "+1" overflow strip appears cleanly below the 4th row.
+        let mut fifth = pools[0].clone();
+        fifth.evaluated.pool_id = "extra-credits".into();
+        fifth.evaluated.label = "Extra Pool".into();
+        fifth.evaluated.short_label = "EX".into();
+        pools.push(fifth);
+
+        model.set_credit_pools(pools);
+        model.appearance.widget.width = 252;
+        model.appearance.widget.height = 88;
+        model.widget_toolbar = false;
+        model.widget_columns = model.next_widget_columns();
+        assert!(!model.widget_columns.credit_only());
+        assert_eq!(model.widget_columns.visible_credit_pool_count(), 4);
+        assert_eq!(model.widget_columns.credit_pool_overflow(), 1);
+        let sized = model.widget_columns.sized(&model.appearance.widget);
+        assert_eq!(sized.height, 88 + 4 * 22 + 14);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        ctx.set_pixels_per_point(1.5);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(252.0, sized.height as f32));
+        let mut run = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+            )
+        };
+        let _ = run();
+        let all = inks(&run());
+
+        // Subscription row "CX" and credit pool row "OpenAI API"/"OpenAI"/"OA" share the exact left alignment spine (pad_x + 6.0).
+        let (_, cx_rect, _) = all
+            .iter()
+            .find(|(t, _, _)| t == "CX")
+            .unwrap_or_else(|| panic!("missing CX: {all:?}"));
+        let (_, oa_rect, _) = all
+            .iter()
+            .find(|(t, _, _)| t == "OpenAI API" || t == "OpenAI" || t == "OA")
+            .unwrap_or_else(|| panic!("missing OpenAI/OA: {all:?}"));
+        assert!(
+            (cx_rect.left() - oa_rect.left()).abs() < 0.5,
+            "left alignment spine drifted: CX={:?} vs OpenAI={:?}",
+            cx_rect.left(),
+            oa_rect.left()
+        );
+
+        // Overflow cue "+1" appears for the 5th pool.
+        assert!(
+            all.iter().any(|(t, _, _)| t.starts_with("+1")),
+            "missing +1 overflow indicator: {all:?}"
+        );
+
+        // Zero text overlaps across the entire mixed ledger + multi-pool footer.
+        for (i, (text, rect, _)) in all.iter().enumerate() {
+            assert!(
+                screen.expand(0.5).contains_rect(*rect),
+                "{text:?} outside window at {rect:?}"
+            );
+            for (other, other_rect, _) in all.iter().skip(i + 1) {
+                assert!(
+                    !overlap(*rect, *other_rect),
+                    "{text:?} overlaps {other:?} ({rect:?} vs {other_rect:?})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn zh_credit_pool_splits_numeric_and_unit_onto_matching_baseline() {
+        assert_eq!(split_amount_unit("2,450 积分"), ("2,450", Some("积分")));
+        assert_eq!(split_amount_unit("0 积分"), ("0", Some("积分")));
+        assert_eq!(split_amount_unit("2,450 credits"), ("2,450", Some("credits")));
+        assert_eq!(split_amount_unit("420 req"), ("420", Some("req")));
+        assert_eq!(split_amount_unit("$75.00"), ("$75.00", None));
+
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let mut model = Model::for_test();
+        model.demo_open = false;
+        model.set_credit_pools(vec![
+            make_pool_view(
+                quota_core::credits::WORKBUDDY_AI_POOL_ID,
+                Some(245000),
+                Some(300000),
+                vec![quota_core::credits::CreditLot {
+                    lot_id: None,
+                    source: None,
+                    scope: None,
+                    total_minor: None,
+                    remaining_minor: 245000,
+                    received_on: None,
+                    effective_at: None,
+                    expiry: LotExpiry::Date {
+                        date: today + chrono::Duration::days(4),
+                        tz_offset_minutes: None,
+                    },
+                }],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::TRAE_CN_POOL_ID,
+                Some(0),
+                Some(4000),
+                vec![],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+        ]);
+        model.widget_columns = model.next_widget_columns();
+        let sized = model.widget_columns.sized(&model.appearance.widget);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        ctx.set_pixels_per_point(1.5);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(224.0, sized.height as f32));
+        let mut run = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+            )
+        };
+        let _ = run();
+        let output = run();
+
+        let text_ink_bottom = |needle: &str| {
+            output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == needle => {
+                    Some((t.pos.y + t.galley.mesh_bounds.bottom(), Rect::from_min_size(t.pos, t.galley.size())))
+                }
+                _ => None,
+            })
+        };
+        let (num_b, num_r) = text_ink_bottom("2,450").expect("missing split numeric '2,450'");
+        let unit_needle = if crate::i18n::english() { "credits" } else { "积分" };
+        let (unit_b, unit_r) = text_ink_bottom(unit_needle)
+            .unwrap_or_else(|| panic!("missing split unit '{unit_needle}'"));
+        assert!(
+            (num_b - unit_b).abs() <= 0.6,
+            "baseline drifted between '2,450' ({num_b}) and '{unit_needle}' ({unit_b})"
+        );
+        assert!(
+            !overlap(num_r, unit_r),
+            "numeric and unit overlapped: {num_r:?} vs {unit_r:?}"
+        );
+    }
+
+    #[test]
+    fn draw_ball_picks_tightest_account_and_uses_provider_glyph() {
+        let now = Utc::now();
+        let mut model = Model::for_test();
+        model.appearance.widget.compact_ball = true;
+        let base = quota_core::Batch::demo_at(now).accounts.remove(0);
+
+        let make_acct = |id: &str, alias: &str, provider: &str, pct: f64| {
+            let mut a = base.clone();
+            a.account.id = id.into();
+            a.account.alias = alias.into();
+            a.account.name = alias.into();
+            a.account.provider = provider.into();
+            a.status = quota_core::Status::Healthy;
+            a.observed_at = Some(now);
+            a.meters.truncate(1);
+            a.meters[0].id = "5h".into();
+            a.meters[0].limit = quota_core::Limit::Ratio {
+                remaining_percent: pct,
+            };
+            a
+        };
+
+        // First account is 64% ("本机 Codex"), tightest is 8% ("OpenCode Go"),
+        // proving draw_ball selects the true minimum and uses provider glyph ("5h·OC")
+        // rather than chopping "Codex" into "5h·Code" or "5h· Cod".
+        model.mock_batch.accounts = vec![
+            make_acct("codex-first", "本机 Codex", "codex", 64.0),
+            make_acct("opencode-tight", "OpenCode Go", "opencode-go", 8.0),
+            make_acct("od-third", "OpenDesign", "opendesign", 45.0),
+        ];
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        ctx.set_pixels_per_point(1.5);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 56.0));
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+        );
+        let texts: Vec<String> = inks(&output).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "8%"), "expected tightest 8%: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "5h\u{00B7}OC"),
+            "expected provider glyph 5h·OC: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("Code") || t == "64%"),
+            "must not pick first account or truncate alias: {texts:?}"
+        );
+    }
+
+    #[test]
+    fn trae_international_and_trae_cn_render_side_by_side_with_emerald_spines() {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let lot = |rem, days, tz| quota_core::credits::CreditLot {
+            lot_id: None,
+            source: Some("plan_base".into()),
+            scope: None,
+            total_minor: None,
+            remaining_minor: rem,
+            received_on: None,
+            effective_at: None,
+            expiry: LotExpiry::Date {
+                date: today + chrono::Duration::days(days),
+                tz_offset_minutes: tz,
+            },
+        };
+
+        let mut model = Model::for_test();
+        model.demo_open = false;
+        model.appearance.widget.show_balances = true;
+        model.set_credit_pools(vec![
+            make_pool_view(
+                quota_core::credits::TRAE_AI_POOL_ID,
+                Some(1450),
+                Some(2000),
+                vec![lot(1450, 12, None)],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+            make_pool_view(
+                quota_core::credits::TRAE_CN_POOL_ID,
+                Some(3200),
+                Some(4000),
+                vec![lot(3200, 5, Some(480))],
+                false,
+                PoolSyncStatus::Idle,
+                now,
+                today,
+            ),
+        ]);
+        model.widget_columns = model.next_widget_columns();
+        assert!(model.widget_columns.credit_only());
+        let sized = model.widget_columns.sized(&model.appearance.widget);
+        assert_eq!(sized.height, 66);
+
+        let expected_spine = Palette::new(&model.theme).provider_accent("trae-ai");
+        assert_eq!(expected_spine, crate::ui::tokens::rgb(0x158A4E));
+
+        for width in [model.widget_columns.min_width() as f32, 252.0, 330.0] {
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts());
+            ctx.set_style(crate::ui::style(&model.theme));
+            ctx.set_pixels_per_point(1.5);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, sized.height as f32));
+            let mut run = || {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+                )
+            };
+            let _ = run();
+            let output = run();
+            let all = inks(&output);
+
+            // Trae International renders as "Trae" / "TR" with USD "$14.50";
+            // Trae CN renders as "Trae CN" / "TC" with credits "3,200".
+            assert!(
+                all.iter().any(|(t, _, _)| t == "Trae" || t == "TR"),
+                "w={width}: missing Trae/TR label: {all:?}"
+            );
+            assert!(
+                all.iter().any(|(t, _, _)| t == "$14.50"),
+                "w={width}: missing $14.50 USD balance: {all:?}"
+            );
+            assert!(
+                all.iter().any(|(t, _, _)| t == "Trae CN" || t == "TC"),
+                "w={width}: missing Trae CN/TC label: {all:?}"
+            );
+            assert!(
+                all.iter().any(|(t, _, _)| t == "3,200"),
+                "w={width}: missing 3,200 credits balance: {all:?}"
+            );
+
+            // Both rows paint the WCAG-safe Light emerald 2px brand spine (#158A4E).
+            let emerald_spines = output
+                .shapes
+                .iter()
+                .filter(|s| matches!(
+                    &s.shape,
+                    egui::Shape::Rect(r)
+                        if r.fill == expected_spine
+                            && (r.rect.width() - 2.0).abs() < 0.1
+                            && r.rect.height() >= 8.0
+                ))
+                .count();
+            assert_eq!(emerald_spines, 2, "w={width}: expected 2 emerald spines");
+
+            for (i, (text, rect, clip)) in all.iter().enumerate() {
+                assert!(
+                    screen.expand(0.5).contains_rect(*rect),
+                    "w={width}: {text:?} outside window at {rect:?}"
+                );
+                assert!(
+                    clip.expand(2.0).contains_rect(*rect),
+                    "w={width}: {text:?} clipped by {clip:?} at {rect:?}"
+                );
+                for (other, other_rect, _) in all.iter().skip(i + 1) {
+                    assert!(
+                        !overlap(*rect, *other_rect),
+                        "w={width}: {text:?} overlaps {other:?} ({rect:?} vs {other_rect:?})"
+                    );
+                }
             }
         }
     }

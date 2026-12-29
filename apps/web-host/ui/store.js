@@ -36,13 +36,17 @@
     motion: 'full',
     settings: Object.assign({}, DEFAULTS),
     hostData: null,
-    items: [], view: [], accounts: [], providers: [],
+    items: [], view: [], accounts: [], providers: [], creditPools: [],
     updates: null, operation: null,
     now: Date.now(),
     revision: 0, profile: 'local', synthetic: false,
     connected: false, connectionError: null, commandError: null,
     load: { state: 'loading', errors: [], count: 0 },
     expanded: null,
+    expandedPools: Object.create(null),
+    pinnedPools: Object.create(null),
+    poolDrafts: Object.create(null),
+    showPoolAdder: false,
     monthly: false,
     onlyWidget: false,
     trendWindow: '5h',
@@ -51,6 +55,7 @@
     renderPending: false,
     legendOff: {},
     accountId: null,
+    poolId: null,
     accountFilter: '',
     focusId: null,
     focusStreak: 0,
@@ -115,7 +120,7 @@
     /* 抬起事件丢在窗口外时，按下标记不能一直卡住重绘。 */
     if (S.pointerDown && S.pointerDownAt && Date.now() - S.pointerDownAt > 1500) S.pointerDown = false;
     if (S.dragging || S.pointerDown) { S.renderPending = true; return; }
-    render();
+    render(S.page);
   }
 
   function set(patch, skipRender, keep) {
@@ -457,6 +462,521 @@
       return true;
     });
   }
+
+  /* ---------- 积分池共用领域助手（宿主模式与夹具模式共用） ---------- */
+
+  var BUILTIN_POOL_META = {
+    'openai-credits': {
+      poolId: 'openai-credits',
+      provider: 'openai-credits',
+      label: 'OpenAI API',
+      shortLabel: 'OA',
+      unit: 'USD',
+      scale: 2,
+      supportsWebSync: true,
+      consoleUrl: 'https://platform.openai.com/settings/organization/billing/credit-grants',
+      deductionOrderZh: null,
+      deductionOrderEn: null
+    },
+    'workbuddy-ai': {
+      poolId: 'workbuddy-ai',
+      provider: 'workbuddy',
+      label: 'WorkBuddy',
+      shortLabel: 'WB',
+      unit: 'credit',
+      scale: 2,
+      supportsWebSync: false,
+      consoleUrl: 'https://www.workbuddy.ai/profile/plans-usage',
+      deductionOrderZh: '模型专属优先 → 临期优先 → 同到期日基础优先',
+      deductionOrderEn: 'Model-specific first → Earliest expiry first → Base before bonus'
+    },
+    'workbuddy-cn': {
+      poolId: 'workbuddy-cn',
+      provider: 'workbuddy',
+      label: 'WorkBuddy CN',
+      shortLabel: 'WB',
+      unit: 'credit',
+      scale: 2,
+      supportsWebSync: false,
+      consoleUrl: 'https://www.workbuddy.cn/profile/plans-usage',
+      deductionOrderZh: '模型专属优先 → 临期优先 → 同到期日基础优先',
+      deductionOrderEn: 'Model-specific first → Earliest expiry first → Base before bonus'
+    },
+    'trae-ai-credits': {
+      poolId: 'trae-ai-credits',
+      provider: 'trae-ai',
+      label: 'Trae',
+      shortLabel: 'TR',
+      unit: 'USD',
+      scale: 2,
+      supportsWebSync: false,
+      consoleUrl: 'https://www.trae.ai/account-setting#usage',
+      deductionOrderZh: '优先扣基础美元额度 → 赠送美元额度 → 即用即付 (每 $3 结算)',
+      deductionOrderEn: 'Basic Usage first → Bonus Usage → On-Demand ($3 increments)'
+    },
+    'trae-cn-credits': {
+      poolId: 'trae-cn-credits',
+      provider: 'trae-cn',
+      label: 'Trae CN',
+      shortLabel: 'TC',
+      unit: 'credit',
+      scale: 0,
+      supportsWebSync: false,
+      consoleUrl: 'https://www.trae.cn/dashboard',
+      deductionOrderZh: '临期优先；同到期日优先扣奖励积分 > 会员积分 > 增购积分',
+      deductionOrderEn: 'Earliest expiry first; same expiry: Reward > Membership > Add-on'
+    }
+  };
+
+  var BUILTIN_PROVIDER_DISPLAY = {
+    'openai-credits': {
+      id: 'openai-credits', code: 'OA',
+      zh: 'OpenAI API 赠金', en: 'OpenAI API Credits',
+      shortName: 'OpenAI API'
+    },
+    workbuddy: {
+      id: 'workbuddy', code: 'WB',
+      zh: 'WorkBuddy', en: 'WorkBuddy',
+      shortName: 'WorkBuddy'
+    },
+    trae: {
+      id: 'trae', code: 'TR',
+      zh: 'Trae / Trae CN', en: 'Trae / Trae CN',
+      shortName: 'Trae'
+    },
+    'trae-ai': {
+      id: 'trae-ai', code: 'TR',
+      zh: 'Trae 国际版', en: 'Trae',
+      shortName: 'Trae'
+    },
+    'trae-cn': {
+      id: 'trae-cn', code: 'TC',
+      zh: 'Trae CN', en: 'Trae CN',
+      shortName: 'Trae CN'
+    }
+  };
+
+  function pow10(scale) {
+    var n = 1;
+    for (var i = 0; i < scale; i++) n *= 10;
+    return n;
+  }
+
+  function groupThousands(whole) {
+    return String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  }
+
+  function formatMinor(minor, scale, unit, en) {
+    if (minor == null || !isFinite(minor) || minor < 0) return '—';
+    var s = Math.max(0, Math.min(9, Number(scale) || 0));
+    var u = String(unit || '').toLowerCase();
+    var div = pow10(s);
+    var whole = Math.floor(minor / div);
+    var frac = Math.round(minor % div);
+    var num = groupThousands(whole);
+    var forceTwo = u === 'usd' || u === 'cny';
+    if (s > 0 && (forceTwo || frac > 0)) {
+      var pad = String(frac);
+      while (pad.length < s) pad = '0' + pad;
+      num += '.' + pad;
+    } else if (s === 0 && forceTwo) {
+      num += '.00';
+    }
+    if (u === 'usd') return '$' + num;
+    if (u === 'cny') return '¥' + num;
+    if (u === 'credit') return en ? num + ' credits' : num + ' 积分';
+    if (u === 'request') return en ? num + ' req' : num + ' 次';
+    if (u === 'token') return num + ' tokens';
+    return num;
+  }
+
+  function formatMinorInput(minor, scale, unit) {
+    if (minor == null || !isFinite(minor) || minor < 0) return '';
+    var s = Math.max(0, Math.min(9, Number(scale) || 0));
+    if (s === 0) return String(Math.round(minor));
+    var u = String(unit || '').toLowerCase();
+    var div = pow10(s);
+    var whole = Math.floor(minor / div);
+    var frac = Math.round(minor % div);
+    var forceTwo = u === 'usd' || u === 'cny';
+    if (!forceTwo && frac === 0) return String(whole);
+    var pad = String(frac);
+    while (pad.length < s) pad = '0' + pad;
+    if (!forceTwo) pad = pad.replace(/0+$/, '');
+    return whole + '.' + pad;
+  }
+
+  /** 精确整数小数解析（无浮点舍入误差），非法输入返回 null。 */
+  function parseMinor(raw, scale) {
+    if (raw == null) return null;
+    var s = Math.max(0, Math.min(9, Number(scale) || 0));
+    var cleaned = String(raw).trim().replace(/^[$¥]\s*/, '').replace(/,/g, '');
+    if (!cleaned || !/^\d+(?:\.\d+)?$/.test(cleaned)) return null;
+    var parts = cleaned.split('.');
+    var whole = parseInt(parts[0], 10);
+    if (!isFinite(whole)) return null;
+    var fracPart = parts[1] || '';
+    var trimmedFrac = fracPart.replace(/0+$/, '');
+    if (trimmedFrac.length > s) return null;
+    var fracVal = 0;
+    if (s > 0 && trimmedFrac.length > 0) {
+      var padded = trimmedFrac;
+      while (padded.length < s) padded += '0';
+      fracVal = parseInt(padded, 10);
+    }
+    var out = whole * pow10(s) + fracVal;
+    return isFinite(out) && out <= Number.MAX_SAFE_INTEGER ? out : null;
+  }
+
+  function validIsoDate(str) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(str || '').trim());
+    if (!m) return false;
+    var y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+    if (mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+    var dt = new Date(Date.UTC(y, mo - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+  }
+
+  function toIsoDate(dt) {
+    var y = dt.getFullYear();
+    var m = dt.getMonth() + 1;
+    var d = dt.getDate();
+    return y + '-' + (m < 10 ? '0' : '') + m + '-' + (d < 10 ? '0' : '') + d;
+  }
+
+  function monthEndIso(nowMs) {
+    var base = new Date(nowMs || S.now || Date.now());
+    return toIsoDate(new Date(base.getFullYear(), base.getMonth() + 1, 0));
+  }
+
+  function daysAheadIso(nowMs, days) {
+    var base = new Date(nowMs || S.now || Date.now());
+    return toIsoDate(new Date(base.getFullYear(), base.getMonth(), base.getDate() + (days || 0)));
+  }
+
+  function poolAccent(providerOrPool) {
+    if (providerOrPool === 'trae' || providerOrPool === 'trae-ai' || providerOrPool === 'trae-ai-credits' ||
+      providerOrPool === 'trae-cn' || providerOrPool === 'trae-cn-credits') {
+      return 'var(--cp-trae)';
+    }
+    if (QM.preview && QM.preview.poolAccent) return QM.preview.poolAccent(providerOrPool);
+    if (providerOrPool === 'openai-credits') return 'var(--cp-openai)';
+    if (providerOrPool === 'workbuddy' || providerOrPool === 'workbuddy-ai' || providerOrPool === 'workbuddy-cn') {
+      return 'var(--cp-workbuddy)';
+    }
+    return 'var(--accent)';
+  }
+
+  function providerDisplay(id) {
+    if (id === 'harness') {
+      return { id: 'harness', code: 'HM', name: QM.t('acc.customSource'), accent: 'var(--acct-stone)' };
+    }
+    var builtin = BUILTIN_PROVIDER_DISPLAY[id];
+    if (builtin) {
+      return {
+        id: builtin.id,
+        code: builtin.code,
+        name: S.lang === 'en' ? builtin.en : builtin.zh,
+        shortName: builtin.shortName,
+        accent: poolAccent(builtin.id)
+      };
+    }
+    var found = (S.providers || []).filter(function (p) { return p.id === id; })[0];
+    if (found) {
+      return {
+        id: found.id,
+        code: found.code || found.id,
+        name: found.id === 'harness' ? QM.t('acc.customSource') : found.name,
+        accent: 'var(--accent)'
+      };
+    }
+    return { id: id, code: id, name: id, accent: 'var(--accent)' };
+  }
+
+  function normalizePool(raw) {
+    if (!raw) return null;
+    var ev = raw.evaluated || raw;
+    var meta = BUILTIN_POOL_META[ev.poolId || raw.poolId] || {};
+    return Object.assign({}, meta, ev, {
+      enabled: raw.enabled != null ? !!raw.enabled : !!ev.enabled,
+      widget: raw.widget != null ? !!raw.widget : (ev.widget !== false),
+      pending: raw.pending != null ? !!raw.pending : !!ev.pending,
+      syncStatus: raw.syncStatus || ev.syncStatus || 'idle',
+      error: raw.error != null ? raw.error : (ev.error || null),
+      lots: Array.isArray(ev.lots) ? ev.lots : []
+    });
+  }
+
+  function fallbackPoolFromMeta(poolId) {
+    var meta = BUILTIN_POOL_META[poolId];
+    if (!meta) return null;
+    return {
+      poolId: meta.poolId,
+      provider: meta.provider,
+      label: meta.label,
+      shortLabel: meta.shortLabel,
+      organization: null,
+      unit: meta.unit,
+      scale: meta.scale,
+      automatic: false,
+      supportsWebSync: meta.supportsWebSync,
+      consoleUrl: meta.consoleUrl,
+      deductionOrder: meta.deductionOrderZh,
+      enabled: false,
+      widget: true,
+      pending: false,
+      syncStatus: 'idle',
+      error: null,
+      totalMinor: null,
+      remainingMinor: null,
+      remainingTextZh: null,
+      remainingTextEn: null,
+      totalTextZh: null,
+      totalTextEn: null,
+      pct: null,
+      exhausted: false,
+      available: false,
+      activeLotCount: 0,
+      expiredLotCount: 0,
+      lots: [],
+      nearestExpiry: null,
+      urgency: 'unknown',
+      freshness: meta.supportsWebSync ? 'fresh' : 'manual',
+      stale: false,
+      recordedAt: null,
+      lotSumMismatch: false
+    };
+  }
+
+  function pools() {
+    var list = (S.creditPools || []).map(normalizePool).filter(Boolean);
+    if (list.length) return list;
+    /* 向后兼容旧字段 openaiGrant / openaiSync */
+    if (!S.synthetic && S.openaiSync) {
+      var g = S.openaiGrant, sync = S.openaiSync;
+      var base = fallbackPoolFromMeta('openai-credits');
+      base.enabled = !!sync.enabled;
+      base.widget = sync.widget !== false;
+      base.pending = !!sync.pending;
+      base.error = sync.error || null;
+      base.syncStatus = sync.error ? 'offline' : (sync.enabled ? 'synced' : 'idle');
+      if (g) {
+        var amt = formatMinor(g.remainingCents, 2, 'USD', false);
+        var tot = formatMinor(g.totalCents, 2, 'USD', false);
+        base.automatic = !!g.automatic;
+        base.totalMinor = g.totalCents;
+        base.remainingMinor = g.remainingCents;
+        base.remainingTextZh = g.remainingCents == null ? null : amt;
+        base.remainingTextEn = g.remainingCents == null ? null : amt;
+        base.totalTextZh = tot;
+        base.totalTextEn = tot;
+        base.pct = (g.remainingCents != null && g.totalCents > 0 && g.remainingCents <= g.totalCents)
+          ? Math.round((g.remainingCents / g.totalCents) * 1000) / 10 : null;
+        base.exhausted = g.remainingCents === 0;
+        base.available = g.remainingCents != null && g.remainingCents > 0;
+        base.recordedAt = g.recordedAt || null;
+        base.stale = !g.automatic || !sync.enabled || !!sync.error ||
+          (g.recordedAt ? (S.now - Date.parse(g.recordedAt) > 30 * 60000) : false);
+        base.freshness = !g.automatic ? 'manual' : sync.error ? 'stale_offline' : base.stale ? 'stale_age' : 'fresh';
+        base.urgency = base.exhausted ? 'exhausted' : (g.expiresOn ? 'normal' : 'unknown');
+        if (g.expiresOn) {
+          base.nearestExpiry = {
+            expiry: { kind: 'date', date: g.expiresOn },
+            expiringMinor: g.expiringCents != null ? g.expiringCents : (g.remainingCents || 0),
+            daysLeft: null,
+            partial: g.expiringCents != null && g.remainingCents != null && g.expiringCents < g.remainingCents
+          };
+        }
+      }
+      return [base];
+    }
+    return [];
+  }
+
+  function poolById(poolId) {
+    var found = pools().filter(function (p) { return p.poolId === poolId; })[0];
+    return found || fallbackPoolFromMeta(poolId);
+  }
+
+  function familyOf(poolOrId) {
+    var id = typeof poolOrId === 'string' ? poolOrId : (poolOrId && (poolOrId.provider || poolOrId.poolId));
+    if (id === 'workbuddy' || id === 'workbuddy-ai' || id === 'workbuddy-cn') return 'workbuddy';
+    if (id === 'trae' || id === 'trae-ai' || id === 'trae-ai-credits' || id === 'trae-cn' || id === 'trae-cn-credits') {
+      return 'trae';
+    }
+    if (id === 'openai-credits') return 'openai-credits';
+    return id || '';
+  }
+
+  function hasRecord(pool) {
+    if (!pool) return false;
+    return pool.remainingMinor != null || pool.totalMinor != null ||
+      (pool.lots && pool.lots.length > 0) || !!pool.recordedAt;
+  }
+
+  function isActivePool(pool) {
+    if (!pool) return false;
+    return !!(pool.enabled || pool.pending || hasRecord(pool) ||
+      pool.syncStatus === 'auth_required' || pool.error ||
+      S.poolDrafts[pool.poolId] || S.pinnedPools[pool.poolId]);
+  }
+
+  function defaultWorkbuddyPoolId() {
+    var list = pools();
+    var wbActive = list.filter(function (p) { return familyOf(p) === 'workbuddy' && isActivePool(p); })[0];
+    if (wbActive) return wbActive.poolId;
+    var wbFirst = list.filter(function (p) { return familyOf(p) === 'workbuddy'; })[0];
+    return wbFirst ? wbFirst.poolId : 'workbuddy-ai';
+  }
+
+  function defaultTraePoolId() {
+    var list = pools();
+    var trActive = list.filter(function (p) { return familyOf(p) === 'trae' && isActivePool(p); })[0];
+    if (trActive) return trActive.poolId;
+    return S.lang === 'en' ? 'trae-ai-credits' : 'trae-cn-credits';
+  }
+
+  function poolTitle(pool) {
+    if (!pool) return '';
+    if (pool.poolId === 'openai-credits') return QM.tr('OpenAI API 赠金', 'OpenAI API Credits');
+    if (pool.poolId === 'workbuddy-cn') return QM.tr('WorkBuddy 国内版', 'WorkBuddy CN');
+    if (pool.poolId === 'workbuddy-ai') return 'WorkBuddy';
+    if (pool.poolId === 'trae-ai-credits') return QM.tr('Trae 国际版', 'Trae');
+    if (pool.poolId === 'trae-cn-credits') return 'Trae CN';
+    return pool.label || pool.poolId;
+  }
+
+  function deductionOrderText(pool) {
+    if (!pool) return '';
+    var en = S.lang === 'en';
+    var meta = BUILTIN_POOL_META[pool.poolId];
+    if (meta && (meta.deductionOrderZh || meta.deductionOrderEn)) {
+      return en ? (meta.deductionOrderEn || '') : (meta.deductionOrderZh || '');
+    }
+    return pool.deductionOrder || '';
+  }
+
+  function expiryDateText(expiry, en) {
+    if (!expiry) return '';
+    if (expiry.kind === 'date' && expiry.date) return expiry.date;
+    if (expiry.kind === 'at' && expiry.at) {
+      var ms = Date.parse(expiry.at);
+      if (!isFinite(ms)) return expiry.at;
+      var d = new Date(ms);
+      return toIsoDate(d) + ' ' + F.clock(ms);
+    }
+    if (expiry.kind === 'perpetual') return en ? 'Perpetual' : '永久有效';
+    return en ? 'Expiry unknown' : '到期未知';
+  }
+
+  function expiryTooltip(expiry, en) {
+    if (!expiry) return '';
+    if (expiry.kind === 'date' && expiry.date) {
+      var tz = '';
+      if (expiry.tzOffsetMinutes != null) {
+        var mins = Number(expiry.tzOffsetMinutes);
+        var sign = mins >= 0 ? '+' : '-';
+        var abs = Math.abs(mins);
+        var h = Math.floor(abs / 60);
+        var m = abs % 60;
+        tz = ' (UTC' + sign + h + (m ? ':' + (m < 10 ? '0' : '') + m : '') + ')';
+      }
+      return (en ? 'Date: ' : '到期日期：') + expiry.date + tz;
+    }
+    if (expiry.kind === 'at' && expiry.at) {
+      var ms = Date.parse(expiry.at);
+      var local = isFinite(ms) ? new Date(ms).toLocaleString(en ? 'en-US' : 'zh-CN') : expiry.at;
+      return (en ? 'Exact expiry: ' : '精确到期时刻：') + local + ' · UTC ' + expiry.at;
+    }
+    return '';
+  }
+
+  function planPresets(poolId) {
+    if (poolId === 'trae-ai-credits') {
+      return [
+        { label: 'Lite $8', total: '8' },
+        { label: 'Pro $20', total: '20' },
+        { label: 'Pro+ $60', total: '60' },
+        { label: 'Ultra $200', total: '200' }
+      ];
+    }
+    if (poolId === 'trae-cn-credits') {
+      return [
+        { label: 'Free 500', total: '500' },
+        { label: 'Lite 2,000', total: '2000' },
+        { label: 'Pro 4,000', total: '4000' },
+        { label: 'Pro+ 12,000', total: '12000' },
+        { label: 'Ultra 40,000', total: '40000' }
+      ];
+    }
+    if (poolId === 'workbuddy-ai') {
+      return [
+        { label: 'Free 100', total: '100' },
+        { label: 'Pro 2,000', total: '2000' },
+        { label: 'Pro+ 5,500', total: '5500' },
+        { label: 'Ultra 25,000', total: '25000' }
+      ];
+    }
+    if (poolId === 'workbuddy-cn') {
+      return [
+        { label: 'Free 500', total: '500' },
+        { label: QM.tr('标准版 4,000', 'Standard 4,000'), total: '4000' },
+        { label: 'Pro 9,000', total: '9000' },
+        { label: 'Ultra 50,000', total: '50000' }
+      ];
+    }
+    return [];
+  }
+
+  function sourceChoices(poolId) {
+    var keys;
+    if (poolId === 'openai-credits') {
+      keys = ['grant', 'manual'];
+    } else if (familyOf(poolId) === 'workbuddy') {
+      keys = ['plan_base', 'plan_bonus', 'checkin', 'welcome_promo', 'topup', 'model_specific', 'manual'];
+    } else if (poolId === 'trae-ai-credits') {
+      keys = ['plan_base', 'plan_bonus', 'manual'];
+    } else if (poolId === 'trae-cn-credits') {
+      keys = ['membership', 'addon', 'reward', 'checkin', 'manual'];
+    } else {
+      keys = ['manual', 'grant', 'reward'];
+    }
+    return keys.map(function (k) {
+      return [k, QM.t('cp.lots.source.' + k)];
+    });
+  }
+
+  function sourceLabel(source) {
+    if (!source) return '';
+    var key = 'cp.lots.source.' + source;
+    return QM.i18nHas && QM.i18nHas(key) ? QM.t(key) : source;
+  }
+
+  QM.credits = {
+    BUILTIN_POOL_META: BUILTIN_POOL_META,
+    formatMinor: formatMinor,
+    formatMinorInput: formatMinorInput,
+    parseMinor: parseMinor,
+    validIsoDate: validIsoDate,
+    monthEndIso: monthEndIso,
+    daysAheadIso: daysAheadIso,
+    poolAccent: poolAccent,
+    providerDisplay: providerDisplay,
+    pools: pools,
+    poolById: poolById,
+    familyOf: familyOf,
+    hasRecord: hasRecord,
+    isActivePool: isActivePool,
+    defaultWorkbuddyPoolId: defaultWorkbuddyPoolId,
+    defaultTraePoolId: defaultTraePoolId,
+    poolTitle: poolTitle,
+    deductionOrderText: deductionOrderText,
+    expiryDateText: expiryDateText,
+    expiryTooltip: expiryTooltip,
+    planPresets: planPresets,
+    sourceChoices: sourceChoices,
+    sourceLabel: sourceLabel
+  };
 
   QM.S = S;
   QM.DEFAULTS = DEFAULTS;
