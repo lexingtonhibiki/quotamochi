@@ -6,9 +6,9 @@
   <a href="LICENSE"><img alt="Apache 2.0 license" src="https://img.shields.io/badge/license-Apache%202.0-326a8e?style=flat-square"></a>
   <a href="https://github.com/lexingtonhibiki/quotamochi/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/lexingtonhibiki/quotamochi?style=flat-square"></a>
 </p>
-<p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#integrations">Integrations</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">Chinese</a></p>
+<p align="center"><a href="#download">Download</a> · <a href="#supported-sources">Supported sources</a> · <a href="#integrations">Integrations</a> · <a href="#custom-sources-and-automation">Automation</a> · <a href="README.zh-CN.md">简体中文</a></p>
 
-<p align="center"><img src="assets/demo/afterglow-en.gif" alt="Afterglow preview. CX drops from 72% to 54% while its reset time stays visible."></p>
+<p align="center"><img src="assets/demo/afterglow-en.gif" alt="Afterglow consumption preview on the dark narrow floating widget, showing live quota drops, reset countdowns, and the compact credit-pool strip."></p>
 
 **One glance for the next reset. One click for the trend.** Keep the accounts you use beside your editor. Open Overview to compare their usage, then return to the compact widget. All screenshots use sample data.
 
@@ -48,12 +48,12 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 - **Resilient background refresh.** Compare usage over time with dashed forecast estimates, choose your consumption effect (Afterglow, Meteor, Embers, or Pixels), and let external CLI logins such as Antigravity automatically retry with backoff after `auth_expired` so they recover once you sign back in.
 - **Overhauled native widget & tiny footprint.** Pure native Rust and egui draw the tray and floating widget (~3.5 MB Windows setup, low single-digit MB resident widget RAM, near-zero idle CPU — verifiable with [verify-native.ps1](scripts/verify-native.ps1)). The WebView2 main dashboard and optional OpenAI browser sync launch on demand in isolated hosts and exit when closed. Uninstalling cleans app-owned browser-data directories while leaving system browsers and CLI logins untouched.
 
-![Overview comparing five-hour quota trends and reset times](assets/demo/overview-en.png)
+![Balanced two-column Overview in light theme: quota ledger with reset countdowns on the left, usage trend chart and unified Credit Pools & Balances card on the right](assets/demo/overview-en.png)
 
 <details>
 <summary>Preview layouts and effects in Theme</summary>
 
-![Dark theme with a live widget preview and four consumption styles](assets/demo/studio-en.png)
+![Theme Studio in Graphite Dark with a 1:1 live floating widget preview including the credit-pool strip and consumption effect controls](assets/demo/studio-en.png)
 
 </details>
 
@@ -85,7 +85,7 @@ Window and reset information depend on what each provider reports. See the conne
 
 ## Custom sources and automation
 
-`aqd` lets shell scripts and AI agents query conjunctive availability, route to the soonest-resetting account, track credit pools, manage accounts, and edit display order with stable JSON or table output. A custom source emits a [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json) through a file, HTTP endpoint, or command; QuotaMochi validates the first reading before adding the source.
+`aqd` acts as a lightweight local quota broker for shell scripts and AI agents: query conjunctive `5h`/`1w`/`1m` availability, route to the soonest-resetting account, inspect or record credit pools, manage accounts, and edit display order with stable JSON or table output. A custom source emits a [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json) through a file, HTTP endpoint, or command; QuotaMochi validates the first reading before adding the source.
 
 ```sh
 ./aqd quota query --only-available --sort reset --sort-window 1w --json
@@ -95,7 +95,20 @@ Window and reset information depend on what each provider reports. See the conne
 ./aqd credits record --pool trae-ai-credits --remaining 14.50 --total 20.00 --json
 ```
 
-Use `./aqd source templates --json`, `./aqd harness template ...`, and `./aqd display order --json` to connect custom sources and manage layout order. Run these commands from the extracted or installed folder as `./aqd` on Linux or `.\aqd.exe` in PowerShell. See the [CLI examples](docs/native-user-guide.en.md#command-line).
+Sample output of `./aqd quota query --format table` (synthetic data):
+
+```text
+TARGET                    STATE           5H   1W  NEXT RESET / UNBLOCK  AGE
+------------------------  -------------  ---  ---  --------------------  ---
+codex-local               ok             72%  64%  5h 1h40m              18s
+opendesign-local          ok             22%  58%  5h 2h55m              18s
+antigravity-local:gemini  ok             85%    -  5h 4h10m              24s
+opencode-go               exhausted(5h)   0%  45%  unblock 5h 38m        18s
+
+Summary: 3/4 available (0 stale) | Recommended: codex-local
+```
+
+Use `./aqd source templates --json`, `./aqd harness template ...`, and `./aqd display order --json` to connect custom sources and manage layout order. Run these commands from the extracted or installed folder as `./aqd` on Linux or `.\aqd.exe` in PowerShell (or bare `aqd` if added to `PATH`). See the [CLI examples](docs/native-user-guide.en.md#command-line).
 
 ## Local data and updates
 

@@ -8,7 +8,7 @@
 </p>
 <p align="center"><a href="#下载">下载</a> · <a href="#支持的数据源">支持的数据源</a> · <a href="#工具集成">工具集成</a> · <a href="#自定义来源与自动化">自动化</a> · <a href="README.md">English</a></p>
 
-<p align="center"><img src="assets/demo/afterglow-zh.gif" alt="扣血残影预览。CX 从 72% 降到 54%，重置倒计时仍然可见。"></p>
+<p align="center"><img src="assets/demo/afterglow-zh.gif" alt="深色窄窗悬浮组件上的扣血残影预览，展示实时额度下降、重置倒计时与底部紧凑积分池条。"></p>
 
 **写代码时看余量，做计划时看趋势。** 把常用账号留在编辑器旁边，想知道哪一组消耗得快，就打开总览对比。图中均为演示数据。
 
@@ -16,7 +16,7 @@
 
 | 系统 | v1.4.0 | 包含功能 |
 | --- | --- | --- |
-| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
+| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 [aqd](#自定义来源与自动化) |
 | Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
 
 [发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.4.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/SHA256SUMS.txt)
@@ -50,12 +50,12 @@ cd QuotaMochi-1.4.0-linux-x86_64
 - **趋势对比、消耗反馈与断连自恢复。** 点击行查看历史走势与虚线预测，自选扣血残影、流星、余烬或像素动效；Antigravity 等外部 CLI 登录出现 `auth_expired` 后会按退避间隔自动重试，重新登录后自动恢复采集。
 - **安全卸载清理。** Windows 卸载时会清理应用自建的 `webview2/`、`openai-browser/` 与 `credit-browsers/` 目录及本地缓存，不触碰系统浏览器、原有 CLI 登录和个人文件。
 
-![额度总览对比各账号的五小时额度走势与重置时间](assets/demo/overview-zh.png)
+![亮色主题下的双栏总览界面：左侧为带重置倒计时的额度账本，右侧为用量趋势图与统一的积分池及余额卡片](assets/demo/overview-zh.png)
 
 <details>
 <summary>展开查看主题、布局与消耗动效</summary>
 
-![深色主题下的悬浮窗预览及四种消耗样式](assets/demo/studio-zh.png)
+![石墨深色主题下的主题工坊，提供 1:1 实时悬浮窗预览（含底部积分池条）与消耗动效调节](assets/demo/studio-zh.png)
 
 </details>
 
@@ -87,7 +87,7 @@ cd QuotaMochi-1.4.0-linux-x86_64
 
 ## 自定义来源与自动化
 
-开发者和 Agent 可以用 `aqd` 查询多窗口联合可用性、按最早恢复时间路由账号、查看与记录积分池、管理账号及显示顺序，输出支持稳定 JSON 与表格。自定义来源通过文件、HTTP 或命令提供 [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json)，应用在添加前验证第一份读取结果。
+`aqd` 可作为本地脚本与 AI Agent 的轻量额度调度接口，支持查询 `5h`/`1w`/`1m` 多窗口联合可用性、按最早恢复时间路由账号、查看与记录积分池、管理账号及显示顺序，提供稳定 JSON 与终端表格输出。自定义来源通过文件、HTTP 或命令提供 [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json)，应用在添加前验证第一份读取结果。
 
 ```sh
 ./aqd quota query --only-available --sort reset --sort-window 1w --json
@@ -97,7 +97,20 @@ cd QuotaMochi-1.4.0-linux-x86_64
 ./aqd credits record --pool trae-cn-credits --remaining 2450 --total 4000 --json
 ```
 
-如需接入自定义来源或调整展示顺序，可使用 `./aqd source templates --json`、`./aqd harness template ...` 与 `./aqd display order --json`。请在程序目录运行（Linux 用 `./aqd`，PowerShell 用 `.\aqd.exe`）。[CLI 示例](docs/native-user-guide.md#6-aqd-配置命令) · [显示协议](docs/native-display.md) · [布局与背景图](docs/native-layout.md)
+`./aqd quota query --format table` 示例输出（合成演示数据）：
+
+```text
+TARGET                    STATE           5H   1W  NEXT RESET / UNBLOCK  AGE
+------------------------  -------------  ---  ---  --------------------  ---
+codex-local               ok             72%  64%  5h 1h40m              18s
+opendesign-local          ok             22%  58%  5h 2h55m              18s
+antigravity-local:gemini  ok             85%    -  5h 4h10m              24s
+opencode-go               exhausted(5h)   0%  45%  unblock 5h 38m        18s
+
+Summary: 3/4 available (0 stale) | Recommended: codex-local
+```
+
+如需接入自定义来源或调整展示顺序，可使用 `./aqd source templates --json`、`./aqd harness template ...` 与 `./aqd display order --json`。请在程序目录运行（Linux 用 `./aqd`，PowerShell 用 `.\aqd.exe`，加入 `PATH` 后可直接运行 `aqd`）。[CLI 示例](docs/native-user-guide.md#6-aqd-配置命令) · [显示协议](docs/native-display.md) · [布局与背景图](docs/native-layout.md)
 
 ## 本地数据与更新
 
