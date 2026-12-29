@@ -58,9 +58,24 @@ To uninstall, run `codex plugin remove quotamochi@quotamochi-local`. You can als
 
 [Codex plugins](https://learn.chatgpt.com/docs/plugins)
 
+## Agent routing & credit pool queries
+
+For new AI agents, orchestrators, and local scripts that need to pick the best available account or inspect expiring credits, prefer `aqd quota query` and `aqd credits list` over raw `aqd quota list`:
+
+- **Conjunctive availability & soonest-reset routing**: `aqd quota query` evaluates `5h`/`1w`/`1m` windows together (default `5h,1w`), filters to usable targets with `--only-available`, ranks by soonest reset via `--sort reset --sort-window 1w`, and optionally refreshes stale readings via `--max-age SECONDS`.
+- **Credit pools in the same pipeline**: add `--include-credits` to `aqd quota query`, or query dedicated pool expiry urgency with `aqd credits list`.
+
+```sh
+aqd quota query --only-available --sort reset --sort-window 1w --json
+aqd quota query --windows 5h,1w,1m --max-age 120 --include-credits --json
+aqd credits list --only-available --sort expiry --json
+```
+
+Existing OpenCode and Codex integrations continue using `aqd quota list --provider PROVIDER --json`.
+
 ## Build an integration
 
-Use the [QuotaSnapshot v1 schema](../contracts/quota-snapshot.v1.schema.json) for a tool that provides its own usage. Connect via a file, HTTP endpoint, or executable. For tools whose provider is already supported, reuse the account connection and query saved data with `aqd quota list`.
+Use the [QuotaSnapshot v1 schema](../contracts/quota-snapshot.v1.schema.json) for a tool that provides its own usage. Connect via a file, HTTP endpoint, or executable. For tools whose provider is already supported, reuse the account connection and query saved data with `aqd quota query` (or `aqd quota list` for raw per-account snapshots) and `aqd credits list`.
 
 1. Run `aqd source templates --json` for the protocol and transport examples.
 2. Use a stable account ID and provider ID. Reflect the source's actual reset and remaining values. Unknown windows can be omitted. Keep credentials outside snapshots and command arguments.

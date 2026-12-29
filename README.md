@@ -14,12 +14,12 @@
 
 ## Download
 
-| Platform | v1.3.0 | Included |
+| Platform | v1.4.0 | Included |
 | --- | --- | --- |
-| Windows x86-64 | [Installer](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-windows-x86_64-setup.exe) | Desktop dashboard, floating window, system tray, terminal dashboard, and [aqd](#custom-sources-and-automation) |
-| Linux x86-64 | [Archive](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-linux-x86_64.tar.gz) | Terminal dashboard and aqd, tested on Ubuntu 22.04 with glibc 2.35 |
+| Windows x86-64 | [Installer](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-windows-x86_64-setup.exe) | Desktop dashboard, floating window, system tray, terminal dashboard, and [aqd](#custom-sources-and-automation) |
+| Linux x86-64 | [Archive](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-linux-x86_64.tar.gz) | Terminal dashboard and aqd, tested on Ubuntu 22.04 with glibc 2.35 |
 
-[Release notes](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.3.0) · [SHA-256 checksums](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/SHA256SUMS.txt)
+[Release notes](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.4.0) · [SHA-256 checksums](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/SHA256SUMS.txt)
 
 ### Windows quick start
 
@@ -32,8 +32,8 @@ The installer supports English, Simplified Chinese, and Traditional Chinese. Cha
 ### Linux quick start
 
 ```sh
-tar -xzf QuotaMochi-1.3.0-linux-x86_64.tar.gz
-cd QuotaMochi-1.3.0-linux-x86_64
+tar -xzf QuotaMochi-1.4.0-linux-x86_64.tar.gz
+cd QuotaMochi-1.4.0-linux-x86_64
 ./ai-quota-tui --demo --once
 ./aqd source discover --json
 ```
@@ -42,11 +42,11 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 
 ## What makes it useful
 
-- **A ledger that fits beside your work.** Choose which accounts and model groups stay visible. Resize and pin the widget, fold the monthly column, or tuck the widget into any screen edge. Auto-dodge lets the pointer reach the window underneath. Hold Left Ctrl + Left Alt over the widget when you want to use its controls.
-- **A consistent view across accounts.** Compare 5h, 1w, and 1m side by side with compact reset countdowns. Missing windows stay empty. API balances and optional credits have separate rows and preserve their original units. Dashboard, widget, and terminal share the saved row order.
-- **Compare usage over time.** Select a row to inspect its history and reset time. Dashed forecasts are estimates. The monthly column has separate controls in Overview and the widget.
-- **Choose how spending looks.** Afterglow shows the size of the drop. Meteor, Embers, and Pixels add motion at the edge of the bar. Preview a simulated drop without changing account history.
-- **Keep only the widget running.** Rust and egui draw the widget. In a [Windows release build test](scripts/verify-native.ps1), peak private memory was **2.18 MiB** in the tray and **4.83 MiB** for the initial widget. The WebView2 dashboard runs separately and uses more memory while open. Returning to the widget closes its host.
+- **A ledger that fits beside your work.** Choose which accounts, model groups, and credit pools stay visible. Resize and pin the widget, fold the monthly column, or tuck the widget into any screen edge. Auto-dodge lets the pointer reach the window underneath; hold Left Ctrl + Left Alt over the widget to interact.
+- **Unified subscriptions, balances, and credit pools.** Compare 5h, 1w, and 1m windows side by side with compact reset countdowns, and track expiring credit lots alongside them — showing nearest expiry dates, deduction order, and clear staleness labels without fabricating unknown balances. Dashboard, widget, and terminal share the saved row order.
+- **Lightweight CLI quota broker (`aqd`).** Use `aqd quota query` to filter conjunctively available targets across `5h`/`1w`/`1m`, rank by soonest reset, and include credit pools, or manage credit lots with `aqd credits` in stable JSON or table output.
+- **Resilient background refresh.** Compare usage over time with dashed forecast estimates, choose your consumption effect (Afterglow, Meteor, Embers, or Pixels), and let external CLI logins such as Antigravity automatically retry with backoff after `auth_expired` so they recover once you sign back in.
+- **Overhauled native widget & tiny footprint.** Pure native Rust and egui draw the tray and floating widget (~3.5 MB Windows setup, low single-digit MB resident widget RAM, near-zero idle CPU — verifiable with [verify-native.ps1](scripts/verify-native.ps1)). The WebView2 main dashboard and optional OpenAI browser sync launch on demand in isolated hosts and exit when closed. Uninstalling cleans app-owned browser-data directories while leaving system browsers and CLI logins untouched.
 
 ![Overview comparing five-hour quota trends and reset times](assets/demo/overview-en.png)
 
@@ -67,6 +67,10 @@ Run `./ai-quota-tui` for the interactive terminal dashboard. Use `./aqd --help` 
 | Antigravity | Gemini and Other model quota groups you can show and sort independently | Signed-in Antigravity CLI |
 | DeepSeek API | API balances by currency | DeepSeek API key |
 | Command Code | Subscription windows and reported credit balances | Command Code Studio key |
+| OpenAI API Credits | Credit grants and expiry lots (USD) | Isolated read-only browser sync (no API key) or manual record |
+| WorkBuddy | Plan, check-in, and add-on credit lots (`workbuddy.ai` / `workbuddy.cn`) | Official console link with guided lot/balance recording or `aqd credits record` |
+| Trae | Monthly Basic and Bonus Dollar Usage (USD, `trae.ai`) | Official console link with guided lot/balance recording or `aqd credits record` |
+| Trae CN | Membership, reward, and add-on credit lots (Credits, `trae.cn`) | Official console link with guided lot/balance recording or `aqd credits record` |
 | Custom source | Quota windows and balances your own tool provides | JSON file, HTTP endpoint, or executable |
 
 Window and reset information depend on what each provider reports. See the connection options and account requirements in the [Windows user guide](docs/native-user-guide.en.md).
@@ -81,19 +85,21 @@ Window and reset information depend on what each provider reports. See the conne
 
 ## Custom sources and automation
 
-`aqd` lets shell scripts and agents discover sources, manage accounts, and edit the display order with stable JSON output. A custom source emits a [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json) through a file, HTTP endpoint, or command. QuotaMochi validates the first reading before adding the source.
+`aqd` lets shell scripts and AI agents query conjunctive availability, route to the soonest-resetting account, track credit pools, manage accounts, and edit display order with stable JSON or table output. A custom source emits a [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json) through a file, HTTP endpoint, or command; QuotaMochi validates the first reading before adding the source.
 
 ```sh
-./aqd source templates --json
-./aqd harness template --id my-tool --name "My Tool" --provider my-tool --json
-./aqd display order --json
+./aqd quota query --only-available --sort reset --sort-window 1w --json
+./aqd quota query --windows 5h,1w,1m --format table
+./aqd quota query --include-credits --json
+./aqd credits list --format table
+./aqd credits record --pool trae-ai-credits --remaining 14.50 --total 20.00 --json
 ```
 
-Run these commands from the extracted or installed folder as `./aqd` on Linux or `.\aqd.exe` in PowerShell. See the [CLI examples](docs/native-user-guide.en.md#command-line).
+Use `./aqd source templates --json`, `./aqd harness template ...`, and `./aqd display order --json` to connect custom sources and manage layout order. Run these commands from the extracted or installed folder as `./aqd` on Linux or `.\aqd.exe` in PowerShell. See the [CLI examples](docs/native-user-guide.en.md#command-line).
 
 ## Local data and updates
 
-Account settings, normalized quota samples, and appearance settings stay on your machine. Windows stores pasted provider keys in Credential Manager. Environment-based credentials are referenced by name. Quota requests go to the source you configure. The optional version check reads the public GitHub release tag and offers to open the release page.
+Account settings, normalized quota samples, credit pool records, and appearance settings stay on your machine. Windows stores pasted provider keys in Credential Manager. Environment-based credentials are referenced by name. Quota requests go to the source you configure. Uninstalling on Windows removes app-owned `webview2/`, `openai-browser/`, and `credit-browsers/` directories alongside app settings and cache while leaving system browsers, existing CLI logins, and personal files untouched. The optional version check reads the public GitHub release tag and offers to open the release page.
 
 ## Build from source
 

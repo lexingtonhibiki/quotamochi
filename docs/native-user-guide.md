@@ -1,6 +1,6 @@
 # QuotaMochi 使用说明
 
-纯原生 Windows 桌面产品，基于 Rust + egui + 纯 CPU GDI 光栅化 + Win32 原生托盘/窗口 API + SQLite WAL 构建，零 WebView2 依赖。
+Windows 桌面产品：常驻系统托盘与悬浮窗由纯原生 Rust + egui + 纯 CPU GDI 光栅化 + Win32 原生托盘/窗口 API 构建（无常驻 Chromium 进程），本地配置与快照存储于 SQLite WAL 与 JSON；主看板窗口及可选的 OpenAI API 赠金只读网页同步按需启动隔离的 WebView2 宿主进程，关闭或返回悬浮窗即退出（WebView2 不可用时主窗口自动回退至原生界面）。
 
 ## 1. 安装与启动
 
@@ -13,7 +13,7 @@
 - **`aqd.exe`** 随桌面程序安装，可在 PowerShell 配置账号和额度账本。
 - 可勾选「创建桌面快捷方式」与「开机自启动（`--tray` 托盘驻留）」。
 
-在 Windows「已安装的应用」中卸载时，确认页会说明将清理本应用的配置、额度缓存、应用凭据、快捷方式和启动项。用自定义配置目录时，清理当前目录里的应用文件及其凭据引用。服务商原有登录和个人文件保留。
+在 Windows「已安装的应用」中卸载时，确认页会说明将清理本应用的配置、额度缓存、积分池记录、应用凭据、快捷方式、启动项，以及应用自建的 `webview2/`、`openai-browser/` 和 `credit-browsers/` 目录（校验拒绝符号链接/重解析点）。用自定义配置目录时，清理当前目录里的应用文件、上述应用自建目录及其凭据引用。系统浏览器、服务商原有 CLI 登录和个人文件均保留。
 
 ### 方式 B：便携绿色运行
 直接双击 `ai-quota-native.exe`，或通过命令行参数控制已运行的单实例：
@@ -36,7 +36,7 @@
 - `ai-quota-native.exe --disable-click-through`：命令行一键解除悬浮窗点击穿透
 - `ai-quota-native.exe --quit`：安全退出常驻进程
 
-账号、主题和额度快照默认保存在 `%LOCALAPPDATA%\AIQuotaDashboardNative\quota.db`，组件布局保存在同目录的 `native-layout.json`。设置环境变量 `AI_QUOTA_PROFILE_DIR=<绝对路径>` 可使用独立配置目录。
+账号、主题和额度快照默认保存在 `%LOCALAPPDATA%\AIQuotaDashboardNative\quota.db`，组件布局保存在同目录的 `native-layout.json`，积分池配置与批次记录保存在 `credit-pools.json`。设置环境变量 `AI_QUOTA_PROFILE_DIR=<绝对路径>` 可使用独立配置目录。
 
 账号页会标明独立配置档。日常配置可以从开始菜单打开 QuotaMochi。外观预演使用独立的示例额度，版本检查使用独立的设置文件。
 
@@ -78,7 +78,15 @@
 - **Command Code** 在 Studio 的 **API keys** 创建密钥，也可复用 `COMMAND_CODE_API_KEY`。订阅时间窗口和按量 Credits 以独立条目展示。 [Command Code 密钥说明](https://commandcode.ai/docs/studio#api-keys)
 - **Codex** 选择「使用本机登录」即可复用已登录的 CLI。首次使用可打开登录窗口。已有单独的 `CODEX_HOME` 时，可选择该目录里的 `auth.json`，应用只记录目录。CLI 放在自定义位置时可浏览选择可执行文件。
 - **OpenDesign** 点「在浏览器授权并连接」，登录后选择要追踪的工作区并批准。网页要求验证码时，从 QuotaMochi 复制。应用会自动验证额度并保存连接。已有的额度授权可从「其他连接方式」粘贴或复用本机 Vela 授权。 [OpenDesign 用量说明](https://open-design.ai/help/billing/)
-- **Antigravity** 会自动查找官方 CLI。已安装时，App 或 CLI 登录后点「测试并连接 Antigravity」即可只读验证并连接；未安装时需要安装官方 CLI 才能读取额度，它会复用 App 的登录。CLI 在自定义位置时，可在高级设置选择程序位置。Agy-Gemini 和 Agy-Others 各占一行，可分别勾选和排序。 [官方安装与登录](https://antigravity.google/docs/getting-started?tab=cli)
+- **Antigravity** 在「账号」点「接入本机」，或选择「添加账号 → Antigravity」测试。程序通过官方 CLI 的 `agy usage --json` 只读查询。已在 App 登录时先测试，只有 CLI 提示未登录才需打开浏览器授权。无需复制 Cookie 或令牌。请安装 1.5.22 或更高版本，非标准位置可在高级设置中指定 `agy.exe`。若出现登录失效（`auth_expired`），调度器会按退避间隔（1m → 2m → 4m → 8m → 15m）自动重试，重新登录后即可自动恢复，也可随时手动刷新。Gemini 和 Others 可独立显示。[官方用量说明](https://antigravity.google/docs/cli/commands/usage/)
+
+### 积分池与赠金（Credit Pools）
+
+在总览右侧的 **「积分池与余额」** 或 **「账号 → 连接账号 → 积分池与赠金」** 中管理内置积分池。所有积分池仅做只读展示或用户记录，不代为签到、领取或扣费；可展开查看到期批次与扣减顺序、切换是否在悬浮窗显示，并可配合 `aqd credits` CLI 使用。[积分池与有效期模型](credit-pools.md)
+
+- **OpenAI API 赠金（`openai-credits`，USD）**：支持 **隔离浏览器只读同步** 与 **手动记录**。点「登录并同步」会打开应用专用的隔离 WebView2 窗口（会话保存在配置目录下的 `openai-browser/`，与系统浏览器隔离）；登录 OpenAI Platform 并确认目标组织后，每 15 分钟只读同步一次赠金总额与到期批次，无需 API 密钥。可随时点「暂停自动同步 / 恢复自动同步」保留本地读数，或点「断开并清除会话」停止同步并清理该专用会话与缓存。
+- **WorkBuddy（国际版 `workbuddy-ai` / 国内版 `workbuddy-cn`，积分）**：可在卡片顶部切换国际版（`workbuddy.ai`）与国内版（`workbuddy.cn`），点「打开官方积分页 ↗」核对余额与到期日后，通过引导表单记录套餐、每日签到或加量包批次（或使用 `aqd credits record`）。当前采用官方控制台直达 + 引导记录，不进行网页自动抓取。
+- **Trae 国际版（`trae-ai-credits`，USD）与 Trae CN（`trae-cn-credits`，积分）**：同一区域切换器支持国际版（`trae.ai`，美元额度 Dollar Usage，扣减顺序：基础美元额度 → 赠送美元额度 → 即用即付每 $3 结算）与国内版（`trae.cn`，整数积分，含会员/奖励/增购批次），跨单位切换区域时自动隔离草稿以防数值混用。二者均提供官方控制台直达 + 引导式批次记录及 `aqd credits record`，当前不进行网页自动抓取。
 
 ### 外部用量来源（Harness）
 
@@ -96,19 +104,40 @@
 
 ## 6. aqd 配置命令
 
-在程序所在目录运行 `./aqd.exe --help`。CLI、桌面与 TUI 使用同一个配置档，兼容 `AI_QUOTA_PROFILE_DIR`。
+在程序所在目录运行 `.\aqd.exe --help`。CLI、桌面与 TUI 使用同一个配置档，兼容 `AI_QUOTA_PROFILE_DIR`。
+
+### 查询额度与积分池（推荐用于脚本与 Agent）
+
+- **`aqd quota query`**：默认只读评估本机缓存，对每个目标在指定时间窗口上做**联合可用性判断**（默认评估 `5h,1w`；传入 `--windows 5h,1w,1m` 或 `--windows all` 时同时检查月度窗口，目标上报的所有参与窗口均未耗尽才判定 `available: true`）。
+  - 筛选：`--provider LIST`、`--account LIST`、`--target LIST`、`--only-available`（仅保留可用目标）、`--strict-fresh`（将过期缓存判为不可用）。
+  - 排序：`--sort order|reset|remaining`，配合 `--sort-window 5h|1w|1m` 可按指定窗口的最早恢复时间或剩余量排序（例如 `--sort reset --sort-window 1w` 优先选出周额度最快恢复的可用账号）。
+  - 按需刷新与扩展：`--max-age SECONDS`（仅刷新缓存早于指定秒数的目标）、`--refresh`（强制刷新）、`--include-balances`（纳入余额账户）、`--include-credits`（纳入积分池）。
+  - 输出：`--format json|table`（`--json` 输出单行 JSON，不可与 `--format table` 同时使用）。
+- **`aqd credits list`**：列出并评估已记录的积分池（支持 `--provider LIST`、`--pool LIST`、`--only-available`、`--strict-fresh`、`--sort order|expiry|remaining`、`--format json|table`、`--json`）。
+- **`aqd credits record`**：手动记录、更新或清除内置积分池余额与到期批次（内置池 ID：`openai-credits`、`workbuddy-ai`、`workbuddy-cn`、`trae-ai-credits`、`trae-cn-credits`；支持 `--remaining`、`--total`、`--expires YYYY-MM-DD`、`--source`、`--scope`、`--org`、`--lot-json JSON`、`--widget true|false`、`--clear`、`--dry-run`、`--json`）。
 
 ```powershell
-./aqd.exe source discover --json
-./aqd.exe source templates --json
-./aqd.exe account list --json
-./aqd.exe account add --provider antigravity --auth local --json
-./aqd.exe account add --provider opencode-go --id ocg-work --alias '工作账号' --auth env --key-env MY_OPENCODE_KEY --json
-./aqd.exe account update --id ocg-work --alias 'OCG 工作' --json
-./aqd.exe display group list --account antigravity-local --json
-./aqd.exe display order --json
-./aqd.exe display hide --item display:antigravity-local:others --in widget --json
-./aqd.exe display move --item display:codex-local:main --after display:antigravity-local:gemini --dry-run --json
+.\aqd.exe quota query --only-available --sort reset --sort-window 1w --json
+.\aqd.exe quota query --windows 5h,1w,1m --format table
+.\aqd.exe quota query --max-age 120 --include-credits --json
+.\aqd.exe credits list --only-available --sort expiry --format table
+.\aqd.exe credits record --pool trae-cn-credits --remaining 2450 --total 4000 --expires 2026-08-01 --source membership --json
+.\aqd.exe credits record --pool trae-ai-credits --remaining 14.50 --total 20.00 --source plan_base --json
+```
+
+### 账号管理与显示顺序
+
+```powershell
+.\aqd.exe source discover --json
+.\aqd.exe source templates --json
+.\aqd.exe account list --json
+.\aqd.exe account add --provider antigravity --auth local --json
+.\aqd.exe account add --provider opencode-go --id ocg-work --alias '工作账号' --auth env --key-env MY_OPENCODE_KEY --json
+.\aqd.exe account update --id ocg-work --alias 'OCG 工作' --json
+.\aqd.exe display group list --account antigravity-local --json
+.\aqd.exe display order --json
+.\aqd.exe display hide --item display:antigravity-local:others --in widget --json
+.\aqd.exe display move --item display:codex-local:main --after display:antigravity-local:gemini --dry-run --json
 ```
 
 添加或切换认证方式时，CLI 先做一次额度采集。成功后保存并通知正在运行的桌面应用。修改支持 `--dry-run` 和 `--if-revision`。自动化可先读 `display order --json`，用返回的 `revision` 提交，遇到 `DISPLAY_REVISION_CONFLICT` 时重新读取。

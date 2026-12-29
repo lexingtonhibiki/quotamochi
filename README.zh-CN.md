@@ -14,12 +14,12 @@
 
 ## 下载
 
-| 系统 | v1.3.0 | 包含功能 |
+| 系统 | v1.4.0 | 包含功能 |
 | --- | --- | --- |
-| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
-| Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/QuotaMochi-1.3.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
+| Windows x86-64 | [安装包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-windows-x86_64-setup.exe) | 桌面总览、悬浮窗、托盘、终端看板和 aqd |
+| Linux x86-64 | [压缩包](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/QuotaMochi-1.4.0-linux-x86_64.tar.gz) | 终端看板和 aqd，已在 Ubuntu 22.04（glibc 2.35）验证 |
 
-[发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.3.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.3.0/SHA256SUMS.txt)
+[发布说明](https://github.com/lexingtonhibiki/quotamochi/releases/tag/v1.4.0) · [SHA-256 校验](https://github.com/lexingtonhibiki/quotamochi/releases/download/v1.4.0/SHA256SUMS.txt)
 
 ### 快速上手
 
@@ -34,8 +34,8 @@
 **Linux**　解压后先看演示，也可以检查能复用的连接。
 
 ```sh
-tar -xzf QuotaMochi-1.3.0-linux-x86_64.tar.gz
-cd QuotaMochi-1.3.0-linux-x86_64
+tar -xzf QuotaMochi-1.4.0-linux-x86_64.tar.gz
+cd QuotaMochi-1.4.0-linux-x86_64
 ./ai-quota-tui --demo --once
 ./aqd source discover --json
 ```
@@ -44,11 +44,11 @@ cd QuotaMochi-1.3.0-linux-x86_64
 
 ## 主要特点
 
-- **悬浮窗可以缩到四边。** 常驻时只勾选关心的账号和模型组，支持缩放、透明度、置顶和点击穿透。平时可折叠月额度列，想看时再展开。
-- **不同来源共用一张额度账本。** 5h、1w、1m 对齐显示，附简短重置倒计时。缺少某个窗口时留空。API 余额和备用积分各占一行，保留原单位。拖动调整的顺序会在悬浮窗、总览和终端看板中共享。
-- **从总览追到单个账号。** 点击账本中的一行查看采样历史和重置时间。虚线表示估算。总览与悬浮窗可以分别展开月额度列。
-- **自选消耗反馈。** 扣血残影标出刚扣掉的额度，流星、余烬和像素在进度条末端增加动效。试播只改变预览，不写入用量历史。
-- **常驻只保留轻量组件。** Rust 和 egui 绘制原生悬浮窗。一次 [Windows Release 采样](scripts/verify-native.ps1)中，冷启动托盘和首次打开悬浮窗的私有内存峰值分别为 **2.18 MiB** 和 **4.83 MiB**。打开主窗口时，独立的 WebView2 宿主会额外占用内存，返回悬浮窗时退出。
+- **悬浮窗视觉与性能重构。** 纯原生 Rust + egui 绘制托盘与悬浮窗，Windows 安装包约 3.5 MB，常驻悬浮窗仅占低个位数 MB 内存、静息 CPU 接近零（可用 [verify-native.ps1](scripts/verify-native.ps1) 复测）。支持缩放、透明度、置顶、贴边收起与点击穿透；打开主看板或可选的 OpenAI 网页同步时才按需启动隔离 WebView2 宿主，关闭即退出。
+- **统一订阅额度与积分池批次账本。** 5h、1w、1m 窗口对齐展示并附紧凑倒计时，同时在总览、悬浮窗和 CLI 中统一追踪积分池余额、最近到期日与扣减顺序，不虚构未观测余量。排序在悬浮窗、总览与终端看板之间共享。
+- **轻量 CLI 额度调度接口（`aqd`）。** `aqd quota query` 支持联合可用性筛选、按最早恢复排序并纳入积分池，`aqd credits` 支持查看与记录积分批次，提供稳定 JSON 与终端表格输出。
+- **趋势对比、消耗反馈与断连自恢复。** 点击行查看历史走势与虚线预测，自选扣血残影、流星、余烬或像素动效；Antigravity 等外部 CLI 登录出现 `auth_expired` 后会按退避间隔自动重试，重新登录后自动恢复采集。
+- **安全卸载清理。** Windows 卸载时会清理应用自建的 `webview2/`、`openai-browser/` 与 `credit-browsers/` 目录及本地缓存，不触碰系统浏览器、原有 CLI 登录和个人文件。
 
 ![额度总览对比各账号的五小时额度走势与重置时间](assets/demo/overview-zh.png)
 
@@ -69,9 +69,13 @@ cd QuotaMochi-1.3.0-linux-x86_64
 | Antigravity | Gemini 和 Others 模型组，可分别显示和排序 | 已登录的 Antigravity CLI |
 | DeepSeek API | 按币种显示 API 余额 | DeepSeek API 密钥 |
 | Command Code | 订阅额度窗口和上游提供的积分余额 | Command Code Studio 密钥 |
+| OpenAI API 赠金 | 官方赠金余额与到期批次（USD） | 隔离 WebView2 只读网页同步（无需 API 密钥）或手动记录 |
+| WorkBuddy | 国际版（`workbuddy.ai`）/ 国内版（`workbuddy.cn`）套餐、签到与加量积分批次 | 官方控制台直达 + 引导式批次/余额记录，或 `aqd credits record` |
+| Trae（国际版） | `trae.ai` 月度基础与赠送美元额度（USD Dollar Usage） | 官方控制台直达 + 引导式批次/余额记录，或 `aqd credits record` |
+| Trae CN | `trae.cn` 会员、奖励与增购积分批次（积分） | 官方控制台直达 + 引导式批次/余额记录，或 `aqd credits record` |
 | 自定义来源 | 由你的工具提供额度窗口或余额 | JSON 文件、HTTP 接口或本地可执行程序 |
 
-实际窗口和重置时间取决于服务商返回的数据。[适配器与连接说明](docs/native-adapters.md)
+实际窗口和重置时间取决于服务商返回的数据。[适配器与连接说明](docs/native-adapters.md) · [积分池与有效期模型](docs/credit-pools.md)
 
 ## 工具集成
 
@@ -83,21 +87,23 @@ cd QuotaMochi-1.3.0-linux-x86_64
 
 ## 自定义来源与自动化
 
-开发者和 Agent 可以用 `aqd` 发现来源、管理账号和调整顺序，输出支持 JSON。自定义来源通过文件、HTTP 或命令提供 [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json)。应用在添加前验证第一份读取结果。
+开发者和 Agent 可以用 `aqd` 查询多窗口联合可用性、按最早恢复时间路由账号、查看与记录积分池、管理账号及显示顺序，输出支持稳定 JSON 与表格。自定义来源通过文件、HTTP 或命令提供 [QuotaSnapshot v1](contracts/quota-snapshot.v1.schema.json)，应用在添加前验证第一份读取结果。
 
 ```sh
-./aqd source templates --json
-./aqd harness template --id my-tool --name "My Tool" --provider my-tool --json
-./aqd display order --json
+./aqd quota query --only-available --sort reset --sort-window 1w --json
+./aqd quota query --windows 5h,1w,1m --format table
+./aqd quota query --include-credits --json
+./aqd credits list --format table
+./aqd credits record --pool trae-cn-credits --remaining 2450 --total 4000 --json
 ```
 
-请在程序目录运行。Linux 用 `./aqd`，PowerShell 用 `.\aqd.exe`。[CLI 示例](docs/native-user-guide.md#6-aqd-配置命令) · [显示协议](docs/native-display.md) · [布局与背景图](docs/native-layout.md)
+如需接入自定义来源或调整展示顺序，可使用 `./aqd source templates --json`、`./aqd harness template ...` 与 `./aqd display order --json`。请在程序目录运行（Linux 用 `./aqd`，PowerShell 用 `.\aqd.exe`）。[CLI 示例](docs/native-user-guide.md#6-aqd-配置命令) · [显示协议](docs/native-display.md) · [布局与背景图](docs/native-layout.md)
 
 ## 本地数据与更新
 
-账号设置、规范化的额度快照及外观设置保存在本机。Windows 上粘贴的密钥由凭据管理器保管。通过环境变量接入时，配置只保存变量名。额度采集连接你配置的数据源。开启版本检查后，应用读取 GitHub 的公开发行版本，可按需打开发布页。
+账号设置、规范化的额度快照、积分池记录及外观设置均保存在本机。Windows 上粘贴的密钥由凭据管理器保管，通过环境变量接入时只保存变量名，额度采集只连接你配置的数据源。Windows 卸载时会清理应用自建的 `webview2/`、`openai-browser/`、`credit-browsers/` 目录及应用配置缓存，同时保留系统浏览器、原有 CLI 登录和个人文件。开启版本检查后，应用读取 GitHub 的公开发行版本，可按需打开发布页。
 
-Windows 主窗口按需启动 WebView2，无法启动时会打开原生界面。托盘和悬浮窗始终独立运行。
+Windows 主窗口与可选的 OpenAI 赠金只读同步按需启动隔离 WebView2，无法启动主窗口时会回退到原生界面；托盘和悬浮窗始终以纯原生独立运行。
 
 如果它对你有帮助，欢迎到 [GitHub 点个 Star](https://github.com/lexingtonhibiki/quotamochi)，让更多人找到它。问题和建议可提交到 [Issues](https://github.com/lexingtonhibiki/quotamochi/issues)。
 

@@ -58,9 +58,24 @@ OpenCode 和 Codex 插件通过本分支的 `aqd quota list --provider PROVIDER 
 
 [Codex 插件说明](https://learn.chatgpt.com/docs/plugins)
 
+## Agent 路由与积分池查询
+
+如果正在开发新的 AI Agent、调度器或本地脚本，需要根据当前余量选择可用账号或排查即将到期的积分池，建议优先使用 `aqd quota query` 与 `aqd credits list`：
+
+- **联合可用性与最早恢复路由**：`aqd quota query` 默认联合检查 `5h`/`1w` 窗口（可通过 `--windows 5h,1w,1m` 纳入月度），用 `--only-available` 筛出真正可用的目标，用 `--sort reset --sort-window 1w` 按最早恢复时间排序，并可按需用 `--max-age SECONDS` 刷新陈旧缓存。
+- **同时纳入积分池**：在 `aqd quota query` 中加上 `--include-credits`，或直接用 `aqd credits list` 按到期紧迫度读取内置积分池状态。
+
+```sh
+aqd quota query --only-available --sort reset --sort-window 1w --json
+aqd quota query --windows 5h,1w,1m --max-age 120 --include-credits --json
+aqd credits list --only-available --sort expiry --json
+```
+
+现有的 OpenCode 与 Codex 集成继续沿用 `aqd quota list --provider PROVIDER --json`。
+
 ## 开发自己的集成
 
-自定义工具可按 [QuotaSnapshot v1](../contracts/quota-snapshot.v1.schema.json) 输出额度，通过 JSON 文件、HTTP 接口或命令接入。现有数据源的集成可复用账号连接，再用 `aqd quota list` 查询。
+自定义工具可按 [QuotaSnapshot v1](../contracts/quota-snapshot.v1.schema.json) 输出额度，通过 JSON 文件、HTTP 接口或命令接入。现有数据源的集成可复用账号连接，再用 `aqd quota query`（或获取原始按账号快照的 `aqd quota list`）与 `aqd credits list` 查询。
 
 1. 用 `aqd source templates --json` 查看数据协议和三种接入模板。
 2. 固定账号 ID 和提供方 ID，保留上游实际返回的额度和重置时间。缺失的额度窗口可省略。凭据留在安全存储或环境变量里。
