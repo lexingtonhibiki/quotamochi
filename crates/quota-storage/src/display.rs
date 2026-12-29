@@ -10,7 +10,8 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 use serde::Deserialize;
 
 use crate::{
-    clear_snapshots, db, decode, encode, put_config, put_snapshot, validate_config, Result, Storage,
+    clear_snapshots, db, decode, encode, put_config, put_snapshot, table_exists, validate_config,
+    Result, Storage,
 };
 
 pub struct AccountEdit<'a> {
@@ -153,6 +154,9 @@ impl Storage {
 }
 
 fn read_config(connection: &Connection) -> Result<Option<DisplayConfig>> {
+    if !table_exists(connection, "display_config")? {
+        return Ok(None);
+    }
     let json: Option<String> = db(connection
         .query_row("SELECT json FROM display_config WHERE id=1", [], |row| {
             row.get(0)

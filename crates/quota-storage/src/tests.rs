@@ -249,3 +249,145 @@ fn previous_observation_survives_restart_and_is_cleared_when_rebinding() {
     db.delete_snapshot(id).unwrap();
     assert!(db.previous_snapshot(id).unwrap().is_none());
 }
+
+#[test]
+fn open_read_only_returns_none_without_creating_files_for_missing_or_empty_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing_profile = dir.path().join("does-not-exist");
+    assert!(Storage::open_read_only(&missing_profile).unwrap().is_none());
+    assert!(!missing_profile.exists());
+
+    // Existing profile directory without quota.db also creates nothing.
+    let empty_profile = dir.path().join("empty-profile");
+    fs::create_dir_all(&empty_profile).unwrap();
+    assert!(Storage::open_read_only(&empty_profile).unwrap().is_none());
+    assert!(!empty_profile.join("quota.db").exists());
+
+    // Uninitialized SQLite file with user_version == 0 returns Ok(None).
+    let v0_profile = dir.path().join("v0-profile");
+    fs::create_dir_all(&v0_profile).unwrap();
+    let conn = Connection::open(v0_profile.join("quota.db")).unwrap();
+    drop(conn);
+    assert!(Storage::open_read_only(&v0_profile).unwrap().is_none());
+}
+
+#[test]
+fn open_read_only_reads_wal_db_concurrently_with_active_writer_and_blocks_writes() {
+    use std::{sync::Barrier, thread};
+
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let snapshot = Batch::demo_at(now).accounts.remove(0);
+    let config = AccountConfig {
+        account: snapshot.account.clone(),
+        enabled: true,
+        credential: CredentialRef::None,
+        harness: None,
+        base_url: None,
+        cli_path: None,
+        poll_seconds: 60,
+        ttl_seconds: 600,
+    };
+
+    let mut writer = Storage::open(dir.path()).unwrap();
+    writer.save_account_config(&config).unwrap();
+    writer
+        .save_poll_update(&snapshot, AuditKind::Collected, now)
+        .unwrap();
+
+    // Concurrent read-only reader while writer holds Storage::open and writes in WAL mode.
+    let barrier = Barrier::new(2);
+    let profile_path = dir.path();
+    let account_id = snapshot.account.id.clone();
+    thread::scope(|scope| {
+        let reader_handle = scope.spawn(|| {
+            let ro = Storage::open_read_only(profile_path)
+                .unwrap()
+                .expect("initialized v1 db should open read-only");
+            barrier.wait();
+            let configs = ro.account_configs().unwrap();
+            let snapshots = ro.snapshots().unwrap();
+            let display = ro.display_config().unwrap();
+            assert_eq!(configs.len(), 1);
+            assert_eq!(configs[0].account.id, account_id);
+            assert_eq!(snapshots.len(), 1);
+            assert_eq!(snapshots[0].account.id, account_id);
+            assert!(display.is_none());
+            // Query-only / read-only connection must reject writes.
+            assert!(ro.save_snapshot(&snapshot).is_err());
+        });
+
+        barrier.wait();
+        let mut updated = snapshot.clone();
+        updated.revision += 1;
+        writer
+            .save_poll_update(&updated, AuditKind::Collected, now + chrono::TimeDelta::seconds(5))
+            .unwrap();
+        reader_handle.join().unwrap();
+    });
+
+    // Lock-free WAL check: read-only reader succeeds even while writer holds an open IMMEDIATE write transaction.
+    {
+        let tx = writer
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .unwrap();
+        tx.execute(
+            "INSERT OR REPLACE INTO theme_settings(id,json) VALUES (1,?1)",
+            [encode(&Theme::default()).unwrap()],
+        )
+        .unwrap();
+        let ro = Storage::open_read_only(dir.path()).unwrap().unwrap();
+        assert_eq!(ro.account_configs().unwrap().len(), 1);
+        assert_eq!(ro.snapshots().unwrap().len(), 1);
+        tx.commit().unwrap();
+    }
+
+    // Also works after writer closes cleanly.
+    drop(writer);
+    let ro = Storage::open_read_only(dir.path()).unwrap().unwrap();
+    assert_eq!(ro.account_configs().unwrap().len(), 1);
+    assert_eq!(ro.snapshots().unwrap()[0].revision, snapshot.revision + 1);
+    assert!(ro.display_config().unwrap().is_none());
+}
+
+#[test]
+fn open_read_only_handles_older_v1_database_without_optional_tables() {
+    let dir = tempfile::tempdir().unwrap();
+    let now = Utc::now();
+    let snapshot = Batch::demo_at(now).accounts.remove(0);
+    let config = AccountConfig {
+        account: snapshot.account.clone(),
+        enabled: true,
+        credential: CredentialRef::None,
+        harness: None,
+        base_url: None,
+        cli_path: None,
+        poll_seconds: 60,
+        ttl_seconds: 600,
+    };
+
+    let writer = Storage::open(dir.path()).unwrap();
+    writer.save_account_config(&config).unwrap();
+    writer.save_snapshot(&snapshot).unwrap();
+    writer.save_window_prefs(&WindowPrefs::default()).unwrap();
+    // Simulate an older v1 database created before optional migration tables existed.
+    writer
+        .connection
+        .execute_batch(
+            "DROP TABLE display_config;
+             DROP TABLE theme_rotation;
+             DROP TABLE snapshot_previous;
+             DROP TABLE quota_history;",
+        )
+        .unwrap();
+    drop(writer);
+
+    let ro = Storage::open_read_only(dir.path()).unwrap().unwrap();
+    assert_eq!(ro.account_configs().unwrap().len(), 1);
+    assert_eq!(ro.snapshots().unwrap().len(), 1);
+    assert_eq!(ro.display_config().unwrap(), None);
+    assert!(ro.window_prefs().unwrap().is_some());
+    assert!(ro.previous_snapshot(&snapshot.account.id).unwrap().is_none());
+    assert!(ro.quota_history(now - chrono::TimeDelta::hours(1)).unwrap().is_empty());
+}

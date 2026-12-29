@@ -1,8 +1,13 @@
-use chrono::{DateTime, Utc};
+use std::ops::Deref;
+
+use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     config::{StudioPreset, ThemeRotation, WidgetInputMode},
+    credits::{
+        CreditLot, EvaluatedCreditPool, LotExpiry, PoolSyncConfig, PoolSyncState, PoolSyncStatus,
+    },
     display::{DisplayItemId, WindowKey},
     Account, Density, Status, Theme, Unit, ValueMode,
 };
@@ -115,6 +120,40 @@ pub enum Action {
     },
     RemoveAccount {
         account_id: String,
+    },
+    SyncOpenaiGrant { interactive: bool },
+    ConfigureOpenaiGrant { enabled: bool, widget: bool },
+    SaveOpenaiGrant {
+        total_cents: u32,
+        remaining_cents: Option<u32>,
+    },
+    SyncCreditPool {
+        pool_id: String,
+        interactive: bool,
+    },
+    CancelCreditPoolSync {
+        pool_id: String,
+    },
+    ConfigureCreditPool {
+        pool_id: String,
+        enabled: bool,
+        widget: bool,
+    },
+    SaveManualCreditPool {
+        pool_id: String,
+        #[serde(default)]
+        total_minor: Option<u64>,
+        #[serde(default)]
+        remaining_minor: Option<u64>,
+        #[serde(default)]
+        lots: Vec<ManualCreditLotInput>,
+        #[serde(default)]
+        clear: bool,
+    },
+    DisconnectCreditPool {
+        pool_id: String,
+        #[serde(default)]
+        clear_record: bool,
     },
     OpenProviderHelp {
         provider: String,
@@ -332,7 +371,141 @@ pub enum Reply {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct OpenaiSync {
+    pub enabled: bool,
+    pub pending: bool,
+    pub widget: bool,
+    pub error: Option<String>,
+}
+
+/// Current organization grant or manual record. Never inferred from spend.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenaiGrant {
+    #[serde(default)]
+    pub automatic: bool,
+    #[serde(default)]
+    pub expires_on: Option<chrono::NaiveDate>,
+    #[serde(default)]
+    pub expiring_cents: Option<u32>,
+    pub total_cents: u32,
+    pub remaining_cents: Option<u32>,
+    pub recorded_at: DateTime<Utc>,
+}
+
+impl OpenaiGrant {
+    pub fn valid(&self) -> bool {
+        (self.total_cents > 0 || self.automatic)
+            && self.remaining_cents.is_none_or(|v| v <= self.total_cents)
+            && (!self.automatic || self.remaining_cents.is_some())
+            && self.expiring_cents.is_none_or(|v| v <= self.remaining_cents.unwrap_or(0))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ManualCreditLotInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_minor: Option<u64>,
+    pub remaining_minor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub received_on: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_on: Option<NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub perpetual: bool,
+}
+
+impl ManualCreditLotInput {
+    pub fn into_credit_lot(
+        self,
+        default_tz_offset_minutes: Option<i32>,
+    ) -> Result<CreditLot, &'static str> {
+        if self.perpetual && (self.expires_on.is_some() || self.expires_at.is_some()) {
+            return Err("INVALID_LOT_EXPIRY");
+        }
+        if self.expires_on.is_some() && self.expires_at.is_some() {
+            return Err("INVALID_LOT_EXPIRY");
+        }
+        let expiry = if let Some(at) = self.expires_at {
+            LotExpiry::At { at }
+        } else if let Some(date) = self.expires_on {
+            LotExpiry::Date {
+                date,
+                tz_offset_minutes: default_tz_offset_minutes,
+            }
+        } else if self.perpetual {
+            LotExpiry::Perpetual
+        } else {
+            LotExpiry::Unknown
+        };
+        let lot = CreditLot {
+            lot_id: crate::credits::sanitize_text(self.lot_id.as_deref(), 64),
+            source: crate::credits::sanitize_text(self.source.as_deref(), 48),
+            scope: crate::credits::sanitize_text(self.scope.as_deref(), 64),
+            total_minor: self.total_minor,
+            remaining_minor: self.remaining_minor,
+            received_on: self.received_on,
+            effective_at: None,
+            expiry,
+        };
+        lot.validate()?;
+        Ok(lot)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreditPoolView {
+    pub enabled: bool,
+    pub widget: bool,
+    pub pending: bool,
+    pub sync_status: PoolSyncStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(flatten)]
+    pub evaluated: EvaluatedCreditPool,
+}
+
+impl CreditPoolView {
+    pub fn from_parts(
+        evaluated: EvaluatedCreditPool,
+        config: &PoolSyncConfig,
+        sync_state: &PoolSyncState,
+    ) -> Self {
+        Self {
+            enabled: config.enabled,
+            widget: config.widget,
+            pending: sync_state.pending,
+            sync_status: sync_state.status,
+            error: sync_state.error.clone(),
+            evaluated,
+        }
+    }
+}
+
+impl Deref for CreditPoolView {
+    type Target = EvaluatedCreditPool;
+
+    fn deref(&self) -> &Self::Target {
+        &self.evaluated
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct State {
+    pub openai_sync: OpenaiSync,
+    pub openai_grant: Option<OpenaiGrant>,
+    pub credit_pools: Vec<CreditPoolView>,
     pub api_version: u8,
     pub now: DateTime<Utc>,
     pub synthetic: bool,
@@ -591,5 +764,71 @@ mod tests {
         let response = to_value(draft.fields).unwrap();
         assert_eq!(response["credential"], "windowsCredential");
         assert!(response.get("secret").is_none());
+    }
+
+    #[test]
+    fn credit_pool_actions_and_flat_view_wire_round_trip() {
+        use crate::credits::{build_manual_snapshot, evaluate_pool, TRAE_CN_POOL_ID};
+
+        let save_cmd = json!({
+            "apiVersion": 1,
+            "id": 9,
+            "action": {
+                "type": "saveManualCreditPool",
+                "poolId": "trae-cn-credits",
+                "totalMinor": 4000,
+                "remainingMinor": 3200,
+                "lots": [{
+                    "source": "membership",
+                    "remainingMinor": 3200,
+                    "expiresOn": "2027-01-31"
+                }]
+            }
+        });
+        let req: Request = from_value(save_cmd).unwrap();
+        assert!(matches!(req.action, Action::SaveManualCreditPool { .. }));
+
+        for action in [
+            json!({"type": "syncCreditPool", "poolId": "openai-credits", "interactive": true}),
+            json!({"type": "cancelCreditPoolSync", "poolId": "openai-credits"}),
+            json!({"type": "configureCreditPool", "poolId": "workbuddy-ai", "enabled": false, "widget": true}),
+            json!({"type": "disconnectCreditPool", "poolId": "openai-credits", "clearRecord": true}),
+            json!({"type": "syncOpenaiGrant", "interactive": false}),
+            json!({"type": "configureOpenaiGrant", "enabled": true, "widget": true}),
+            json!({"type": "saveOpenaiGrant", "totalCents": 10000, "remainingCents": 7500}),
+        ] {
+            let parsed: Request = from_value(json!({
+                "apiVersion": 1,
+                "id": 10,
+                "action": action,
+            }))
+            .unwrap();
+            assert_eq!(parsed.id, 10);
+        }
+
+        let now: DateTime<Utc> = "2026-12-29T12:00:00Z".parse().unwrap();
+        let snap =
+            build_manual_snapshot(TRAE_CN_POOL_ID, Some(4000), Some(3200), vec![], None, now)
+                .unwrap();
+        let eval = evaluate_pool(TRAE_CN_POOL_ID, Some(&snap), None, now, now.date_naive());
+        let view = CreditPoolView::from_parts(
+            eval,
+            &PoolSyncConfig::default(),
+            &PoolSyncState::default(),
+        );
+        let wire = to_value(&view).unwrap();
+        assert_eq!(wire["poolId"], "trae-cn-credits");
+        assert_eq!(wire["provider"], "trae-cn");
+        assert_eq!(wire["enabled"], false);
+        assert_eq!(wire["widget"], true);
+        assert_eq!(wire["pending"], false);
+        assert_eq!(wire["syncStatus"], "idle");
+        assert_eq!(wire["remainingMinor"], 3200);
+        assert_eq!(wire["remainingTextZh"], "3,200 积分");
+        assert_eq!(wire["remainingTextEn"], "3,200 credits");
+        assert_eq!(wire["freshness"], "manual");
+        assert_eq!(wire["urgency"], "unknown");
+        assert!(wire.get("evaluated").is_none());
+        assert_eq!(from_value::<CreditPoolView>(wire).unwrap(), view);
     }
 }

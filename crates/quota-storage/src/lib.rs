@@ -10,7 +10,7 @@ use quota_core::{
     config::{AccountConfig, CredentialRef, HarnessConfig, ThemeRotation, WindowPrefs},
     Account, QuotaSnapshot, Theme,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 
 mod display;
@@ -90,6 +90,29 @@ impl Storage {
             connection,
             profile_dir: profile_dir.to_owned(),
         })
+    }
+
+    pub fn open_read_only(profile_dir: &Path) -> Result<Option<Self>> {
+        let db_path = profile_dir.join("quota.db");
+        match db_path.try_exists() {
+            Ok(false) => return Ok(None),
+            Ok(true) => {}
+            Err(error) => return Err(io_error("check quota database", error)),
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let connection = db(Connection::open_with_flags(&db_path, flags))?;
+        db(connection.execute_batch("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;"))?;
+        let version: u32 =
+            db(connection.pragma_query_value(None, "user_version", |row| row.get(0)))?;
+        match version {
+            0 => return Ok(None),
+            1 => {}
+            _ => return Err("unsupported quota database schema version".into()),
+        }
+        Ok(Some(Self {
+            connection,
+            profile_dir: profile_dir.to_owned(),
+        }))
     }
 
     pub fn theme(&self) -> Result<Option<Theme>> {
@@ -246,6 +269,9 @@ impl Storage {
     }
 
     pub fn previous_snapshot(&self, account_id: &str) -> Result<Option<QuotaSnapshot>> {
+        if !table_exists(&self.connection, "snapshot_previous")? {
+            return Ok(None);
+        }
         read_snapshot(
             &self.connection,
             "SELECT json FROM snapshot_previous WHERE account_id=?1",
@@ -283,9 +309,16 @@ impl Storage {
         let Some(mut prefs) = json.as_deref().map(decode::<WindowPrefs>).transpose()? else {
             return Ok(None);
         };
-        let rotation: Option<String> = db(self.connection
-            .query_row("SELECT json FROM theme_rotation WHERE id=1", [], |row| row.get(0))
-            .optional())?;
+        let rotation: Option<String> = if table_exists(&self.connection, "theme_rotation")? {
+            db(self
+                .connection
+                .query_row("SELECT json FROM theme_rotation WHERE id=1", [], |row| {
+                    row.get(0)
+                })
+                .optional())?
+        } else {
+            None
+        };
         if let Some(rotation) = rotation {
             prefs.theme_rotation = decode(&rotation)?;
         }
@@ -384,6 +417,9 @@ impl Storage {
 
     /// Read the retained observations in sampling order. The caller chooses its chart range.
     pub fn quota_history(&self, since: DateTime<Utc>) -> Result<Vec<QuotaSnapshot>> {
+        if !table_exists(&self.connection, "quota_history")? {
+            return Ok(Vec::new());
+        }
         let mut stmt = db(self.connection.prepare(
             "SELECT json FROM quota_history WHERE bucket>=?1 ORDER BY bucket",
         ))?;
@@ -622,6 +658,17 @@ fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
 fn read_json_rows<T: DeserializeOwned>(query: &mut rusqlite::Statement<'_>) -> Result<Vec<T>> {
     let rows = db(query.query_map([], |row| row.get::<_, String>(0)))?;
     rows.map(|row| decode(&db(row)?)).collect()
+}
+
+pub(crate) fn table_exists(connection: &Connection, table: &str) -> Result<bool> {
+    let exists: Option<i64> = db(connection
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1",
+            [table],
+            |row| row.get(0),
+        )
+        .optional())?;
+    Ok(exists.is_some())
 }
 
 fn db<T>(result: rusqlite::Result<T>) -> Result<T> {

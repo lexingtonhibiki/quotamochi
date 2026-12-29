@@ -2,9 +2,11 @@ use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
 pub mod config;
+pub mod credits;
 pub mod dashboard;
 pub mod display;
 pub mod format;
+pub mod query;
 pub mod state_machine;
 mod validation;
 

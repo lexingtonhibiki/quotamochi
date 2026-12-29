@@ -132,6 +132,10 @@ pub fn provider_meta(id: &str) -> ProviderMeta {
         "antigravity" => ("Antigravity", "AG", "#a5b2ef"),
         "deepseek" => ("DeepSeek API", "DS", "#75c8f3"),
         "command-code" => ("Command Code", "CC", "#f1b371"),
+        "openai-credits" => ("OpenAI API", "OA", "#10A37F"),
+        "workbuddy" => ("WorkBuddy", "WB", "#0CC8A5"),
+        "trae-ai" | "trae" => ("Trae", "TR", "#32F08C"),
+        "trae-cn" => ("Trae CN", "TC", "#32F08C"),
         "harness" => ("自定义来源", "EX", "#a5aeca"),
         id => {
             return ProviderMeta {
@@ -267,6 +271,31 @@ mod tests {
         assert_eq!(countdown(now + TimeDelta::hours(50), now), "2天 2时");
         assert_eq!(status_text(Status::RateLimited), "请求限流");
         assert_eq!(provider_meta("codex").glyph, "CX");
+        assert_eq!(provider_meta("openai-credits"), ProviderMeta {
+            name: "OpenAI API".into(),
+            glyph: "OA".into(),
+            color: "#10A37F",
+        });
+        assert_eq!(provider_meta("workbuddy"), ProviderMeta {
+            name: "WorkBuddy".into(),
+            glyph: "WB".into(),
+            color: "#0CC8A5",
+        });
+        assert_eq!(provider_meta("trae-ai"), ProviderMeta {
+            name: "Trae".into(),
+            glyph: "TR".into(),
+            color: "#32F08C",
+        });
+        assert_eq!(provider_meta("trae"), ProviderMeta {
+            name: "Trae".into(),
+            glyph: "TR".into(),
+            color: "#32F08C",
+        });
+        assert_eq!(provider_meta("trae-cn"), ProviderMeta {
+            name: "Trae CN".into(),
+            glyph: "TC".into(),
+            color: "#32F08C",
+        });
         assert_eq!(provider_meta("other").glyph, "OT");
     }
 
