@@ -23,6 +23,9 @@ aqd account list
 aqd account add --provider PROVIDER [--id ID] [--alias NAME] [--auth local|env|credman|profile]
 aqd account update --id ID [--alias NAME] [--enabled true|false] [--auth ...]
 aqd quota list [--provider PROVIDER]
+aqd quota query [--provider LIST] [--account LIST] [--target LIST] [--windows 5h,1w|all] [--only-available] [--strict-fresh] [--include-balances] [--include-credits] [--sort order|reset|remaining] [--sort-window 5h|1w|1m] [--max-age SECONDS] [--refresh] [--format json|table]
+aqd credits list [--provider LIST] [--pool LIST] [--only-available] [--strict-fresh] [--sort order|expiry|remaining] [--format json|table]
+aqd credits record --pool POOL_ID [--remaining AMOUNT] [--total AMOUNT] [--expires YYYY-MM-DD] [--source SOURCE] [--scope SCOPE] [--org NAME] [--lot-json JSON] [--clear] [--widget true|false]
 aqd harness add --id ID --name NAME (--exec EXE | --file FILE | --url URL)
 aqd harness update --id ID [--name NAME] [--exec EXE | --file FILE | --url URL]
 aqd harness template --id ID --name NAME [--provider ID]
@@ -37,7 +40,12 @@ Use source templates --json for external provider examples and the snapshot cont
 The credman option is available on Windows.
 Use --json for one line. Mutations accept --dry-run and --if-revision N.";
 
-type Result<T> = std::result::Result<T, &'static str>;
+pub(crate) type Result<T> = std::result::Result<T, &'static str>;
+
+pub(crate) enum CommandOutput {
+    Json(Value),
+    Text(String),
+}
 
 struct Options<'a> {
     flags: HashSet<&'a str>,
@@ -115,32 +123,53 @@ pub fn run() -> ExitCode {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let result = execute(&args);
-    let success = result.is_ok();
-    let output = result.unwrap_or_else(|code| {
-        json!({
-            "ok":false, "changed":false, "error":{"code":code,"message":message(code)}
-        })
-    });
-    if args.iter().any(|arg| arg == "--json") {
-        println!("{output}");
-    } else {
-        println!("{output:#}");
-    }
-    if success {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
+    match execute(&args) {
+        Ok(CommandOutput::Json(output)) => {
+            if args.iter().any(|arg| arg == "--json") {
+                println!("{output}");
+            } else {
+                println!("{output:#}");
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(CommandOutput::Text(text)) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(code) => {
+            let output = json!({
+                "ok":false, "changed":false, "error":{"code":code,"message":message(code)}
+            });
+            if args.iter().any(|arg| arg == "--json") {
+                println!("{output}");
+            } else {
+                println!("{output:#}");
+            }
+            ExitCode::FAILURE
+        }
     }
 }
 
-fn execute(args: &[String]) -> Result<Value> {
+fn execute(args: &[String]) -> Result<CommandOutput> {
     let split = args
         .iter()
         .position(|arg| arg.starts_with("--"))
         .unwrap_or(args.len());
     let verb: Vec<_> = args[..split].iter().map(String::as_str).collect();
-    let (allowed, mutation): (&[&str], bool) = match verb.as_slice() {
+    if verb.as_slice() == ["quota", "query"] {
+        return crate::query::run(&args[split..]);
+    }
+    if verb.as_slice() == ["credits", "list"] {
+        return crate::credits::run_list(&args[split..]);
+    }
+    if verb.as_slice() == ["credits", "record"] {
+        return crate::credits::run_record(&args[split..]);
+    }
+    execute_legacy(&verb, &args[split..]).map(CommandOutput::Json)
+}
+
+fn execute_legacy(verb: &[&str], flag_args: &[String]) -> Result<Value> {
+    let (allowed, mutation): (&[&str], bool) = match verb {
         ["source", "discover" | "templates"] | ["account", "list"] | ["display", "order"] => {
             (&[], false)
         }
@@ -191,7 +220,7 @@ fn execute(args: &[String]) -> Result<Value> {
         ),
         _ => return Err("INVALID_COMMAND"),
     };
-    let opts = Options::parse(&args[split..], allowed, mutation)?;
+    let opts = Options::parse(flag_args, allowed, mutation)?;
     if verb == ["source", "templates"] {
         return Ok(source_templates());
     }
@@ -695,7 +724,7 @@ fn notify(_: Reload) -> bool {
     false
 }
 
-fn storage_error(error: String) -> &'static str {
+pub(crate) fn storage_error(error: String) -> &'static str {
     match error.as_str() {
         "DISPLAY_REVISION_CONFLICT" => "DISPLAY_REVISION_CONFLICT",
         "DISPLAY_ITEM_NOT_FOUND" => "DISPLAY_ITEM_NOT_FOUND",
@@ -731,6 +760,12 @@ fn message(code: &str) -> &'static str {
         }
         "INVALID_CLI_PATH" => {
             "Specify an installed Codex or Antigravity executable by absolute path."
+        }
+        "INVALID_WINDOW" => {
+            "Specify a valid window subset of 5h, 1w, 1m, or all."
+        }
+        "INVALID_POOL" => {
+            "Specify a supported credit pool ID (openai-credits, workbuddy-ai, workbuddy-cn, trae-ai-credits, trae-cn-credits)."
         }
         _ => "Check the command and required options with aqd --help.",
     }

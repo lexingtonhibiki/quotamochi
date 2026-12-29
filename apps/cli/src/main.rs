@@ -1,4 +1,6 @@
 mod commands;
+mod credits;
+mod query;
 #[cfg(windows)]
 mod uninstall;
 
