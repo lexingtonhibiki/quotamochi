@@ -1,6 +1,6 @@
 use egui::{pos2, vec2, Align2, Color32, FontId, Rect, Response, Sense, Stroke, StrokeKind, Ui};
 
-use super::tokens::{font, rgb, semibold, Palette};
+use super::tokens::{rgb, semibold, Palette};
 
 pub fn at(rect: Rect, x: f32, y: f32, width: f32, height: f32) -> Rect {
     Rect::from_min_size(rect.min + vec2(x, y), vec2(width.max(0.0), height.max(0.0)))
@@ -78,148 +78,15 @@ pub fn label_button(
     response
 }
 
-pub fn icon_label_button(
-    ui: &Ui,
-    rect: Rect,
-    id: impl std::hash::Hash,
-    label: &str,
-    icon: Icon,
-    p: Palette,
-    primary: bool,
-) -> Response {
-    let response = hit(ui, rect, id, label);
-    let fill = if primary {
-        if response.is_pointer_button_down_on() {
-            p.accent.gamma_multiply(0.80)
-        } else {
-            p.accent
-        }
-    } else if response.hovered() || response.is_pointer_button_down_on() {
-        p.raised
-    } else {
-        Color32::TRANSPARENT
-    };
-    let fg = if primary {
-        p.on_accent
-    } else if response.hovered() {
-        p.ink
-    } else {
-        p.secondary
-    };
-    ui.painter().rect_filled(rect, 4.0, fill);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.into(), semibold(12.5), fg);
-    let icon_w = 13.0;
-    let gap = 5.0;
-    let total_w = (icon_w + gap + galley.size().x).min((rect.width() - 10.0).max(1.0));
-    let start_x = rect.center().x - total_w * 0.5;
-    let icon_rect = Rect::from_center_size(pos2(start_x + icon_w * 0.5, rect.center().y), vec2(icon_w, icon_w));
-    icon_at(ui, icon_rect, icon, fg);
-    let text_rect = Rect::from_min_max(
-        pos2(start_x + icon_w + gap, rect.top()),
-        pos2(rect.right() - 4.0, rect.bottom()),
-    );
-    ui.painter().with_clip_rect(text_rect).galley(
-        pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5),
-        galley,
-        fg,
-    );
-    focus(ui, p, &response);
-    response
-}
-
-pub fn pill(ui: &Ui, rect: Rect, label: &str, fg: Color32, bg: Color32) {
-    ui.painter().rect_filled(rect, 9.0, bg);
-    text(ui, rect, Align2::CENTER_CENTER, label, font(11.5), fg);
-}
-
-pub fn tab(
-    ui: &Ui,
-    rect: Rect,
-    id: impl std::hash::Hash,
-    label: &str,
-    p: Palette,
-    selected: bool,
-) -> Response {
-    let response = hit(ui, rect, id, label);
-    // The active tab owns a pill as well as the underline, so the current page
-    // is obvious at a glance and not only from the accent line under it.
-    let pill = rect.shrink2(vec2(0.0, (rect.height() - 28.0) * 0.5));
-    if selected {
-        ui.painter().rect_filled(pill, 5.0, p.raised);
-    } else if response.hovered() {
-        ui.painter().rect_filled(pill, 5.0, p.hover);
-    }
-    text(
-        ui,
-        rect,
-        Align2::CENTER_CENTER,
-        label,
-        if selected { semibold(13.0) } else { font(13.0) },
-        if selected || response.hovered() {
-            p.ink
-        } else {
-            p.secondary
-        },
-    );
-    if selected {
-        let width = ui
-            .painter()
-            .layout_no_wrap(label.into(), semibold(13.0), p.ink)
-            .size()
-            .x;
-        ui.painter().rect_filled(
-            at(
-                rect,
-                (rect.width() - width) / 2.0,
-                rect.height() - 2.0,
-                width,
-                2.0,
-            ),
-            0.0,
-            p.accent,
-        );
-    }
-    focus(ui, p, &response);
-    response
-}
-
-pub fn brand(ui: &Ui, rect: Rect, p: Palette) {
-    let height = [6.0, 10.0, 14.0];
-    for (i, h) in height.into_iter().enumerate() {
-        ui.painter().rect_filled(
-            at(rect, i as f32 * 5.0, rect.height() - h, 3.0, h),
-            0.0,
-            p.bar,
-        );
-    }
-}
-
 #[derive(Clone, Copy)]
 pub enum Icon {
     Refresh,
     RefreshSpin(f32),
     PassThrough,
     Close,
-    Minimize,
-    Maximize,
     More,
     Theme,
-    ReturnWidget,
     Ball,
-}
-
-pub fn icon_button(
-    ui: &Ui,
-    rect: Rect,
-    id: impl std::hash::Hash,
-    label: &str,
-    icon: Icon,
-    p: Palette,
-    active: bool,
-) -> Response {
-    icon_control(ui, rect, id, label, icon, p, active).on_hover_text(label)
 }
 
 pub fn icon_control(
@@ -303,15 +170,6 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
             line((-4.5, -4.5), (4.5, 4.5));
             line((4.5, -4.5), (-4.5, 4.5));
         }
-        Icon::Minimize => line((-5.3, 1.5), (5.3, 1.5)),
-        Icon::Maximize => {
-            painter.rect_stroke(
-                Rect::from_center_size(center, vec2(10.0, 10.0)),
-                0.0,
-                stroke,
-                StrokeKind::Inside,
-            );
-        }
         Icon::More => {
             for x in [-4.0, 0.0, 4.0] {
                 painter.circle_filled(point(x, 0.0), 1.0, fg);
@@ -322,15 +180,6 @@ fn icon_at(ui: &Ui, rect: Rect, icon: Icon, fg: Color32) {
             for radius in [1.0, 2.5, 4.1] {
                 painter.line_segment([point(radius, -2.8), point(radius, 2.8)], stroke);
             }
-        }
-        Icon::ReturnWidget => {
-            painter.rect_stroke(
-                Rect::from_center_size(point(1.0, 0.0), vec2(8.5, 7.0)),
-                1.5,
-                stroke,
-                StrokeKind::Inside,
-            );
-            path(&[(-5.0, -2.5), (-2.2, 0.0), (-5.0, 2.5)]);
         }
         Icon::Ball => {
             painter.circle_stroke(center, 5.4, stroke);

@@ -2,9 +2,6 @@ use std::{env, fmt::Write, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=ui");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
-    }
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("ui");
     let mut assets: Vec<_> = fs::read_dir(root)
         .unwrap()

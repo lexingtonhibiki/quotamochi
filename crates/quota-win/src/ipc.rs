@@ -56,6 +56,7 @@ pub enum Command {
     Refresh,
     ReloadDisplay,
     ReloadAccounts,
+    ReloadCredits,
     ConnectLocal,
     ConnectAntigravity,
     Demo,
@@ -64,7 +65,7 @@ pub enum Command {
     StopPreview,
     RotateTheme,
     SnoozeBurn,
-    SetEnglish(bool),
+    SetLanguage(String),
     SetReducedMotion(Option<bool>),
     SetClickThrough(bool),
     AutoDodge,
@@ -96,6 +97,7 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
             Some("--accounts") => Command::Show(View::Accounts),
             Some("--close") => Command::CloseWindow,
             Some("--refresh") => Command::Refresh,
+            Some("--reload-credits") => Command::ReloadCredits,
             Some("--connect-local") => Command::ConnectLocal,
             Some("--connect-antigravity") => Command::ConnectAntigravity,
             Some("--demo") => Command::Demo,
@@ -109,11 +111,21 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
                 Some("reduced") => Command::SetReducedMotion(Some(true)),
                 _ => return Err("--motion requires system, full, or reduced".into()),
             },
-            Some("--language") => match args.next().as_deref().and_then(|value| value.to_str()) {
-                Some("en") => Command::SetEnglish(true),
-                Some("zh-CN") => Command::SetEnglish(false),
-                _ => return Err("--language requires en or zh-CN".into()),
-            },
+            Some("--language") => {
+                let raw = args
+                    .next()
+                    .and_then(|value| value.into_string().ok())
+                    .ok_or_else(|| {
+                        "--language requires a language code (zh-CN, zh-TW, en, ja, ko, ru, de, fr, es, pt-BR)"
+                            .to_owned()
+                    })?;
+                let code = normalize_language_arg(&raw).ok_or_else(|| {
+                    format!(
+                        "Unsupported --language '{raw}'; expected one of zh-CN, zh-TW, en, ja, ko, ru, de, fr, es, pt-BR"
+                    )
+                })?;
+                Command::SetLanguage(code.to_owned())
+            }
             Some("--click-through") => Command::SetClickThrough(true),
             Some("--auto-dodge") => Command::AutoDodge,
             Some("--lock-click-through") => Command::LockClickThrough,
@@ -146,6 +158,22 @@ pub fn parse_args(mut args: impl Iterator<Item = OsString>) -> Result<Vec<Comman
         commands.push(Command::WebDashboard);
     }
     Ok(commands)
+}
+
+fn normalize_language_arg(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "zh-cn" | "zh_cn" | "zh" | "chinese" => Some("zh-CN"),
+        "zh-tw" | "zh_tw" | "zh-hant" | "zh_hant" => Some("zh-TW"),
+        "en" | "english" | "en-us" | "en_us" | "en-gb" | "en_gb" => Some("en"),
+        "ja" | "ja-jp" | "ja_jp" | "jp" => Some("ja"),
+        "ko" | "ko-kr" | "ko_kr" | "kr" => Some("ko"),
+        "ru" | "ru-ru" | "ru_ru" => Some("ru"),
+        "de" | "de-de" | "de_de" => Some("de"),
+        "fr" | "fr-fr" | "fr_fr" => Some("fr"),
+        "es" | "es-es" | "es_es" => Some("es"),
+        "pt-br" | "pt_br" | "pt" => Some("pt-BR"),
+        _ => None,
+    }
 }
 
 pub struct Profile {
@@ -407,6 +435,48 @@ mod tests {
             ] if inp.is_absolute() && out.is_absolute()
         ));
         assert!(parse(&["--import-theme"]).is_err());
+
+        for (raw, expected) in [
+            ("zh-CN", "zh-CN"),
+            ("zh", "zh-CN"),
+            ("chinese", "zh-CN"),
+            ("zh-tw", "zh-TW"),
+            ("zh-Hant", "zh-TW"),
+            ("en", "en"),
+            ("english", "en"),
+            ("ja", "ja"),
+            ("ko", "ko"),
+            ("ru", "ru"),
+            ("de", "de"),
+            ("fr", "fr"),
+            ("es", "es"),
+            ("pt-BR", "pt-BR"),
+            ("pt", "pt-BR"),
+        ] {
+            assert!(
+                matches!(&parse(&["--language", raw]).unwrap()[..], [Command::SetLanguage(code)] if code == expected),
+                "raw={raw} expected={expected}"
+            );
+        }
+        assert!(parse(&["--language"]).is_err());
+        assert!(parse(&["--language", "klingon"]).is_err());
+        assert!(matches!(
+            &parse(&["--reload-credits"]).unwrap()[..],
+            [Command::ReloadCredits]
+        ));
+
+        let roundtrip: Vec<Command> = serde_json::from_str(
+            &serde_json::to_string(&[
+                Command::SetLanguage("ja".into()),
+                Command::ReloadCredits,
+            ])
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            roundtrip.as_slice(),
+            [Command::SetLanguage(code), Command::ReloadCredits] if code == "ja"
+        ));
     }
 
     #[test]

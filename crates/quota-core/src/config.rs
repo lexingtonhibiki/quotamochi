@@ -132,12 +132,151 @@ pub enum WidgetInputMode {
     AutoDodge,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum Language {
     #[default]
-    Chinese,
-    English,
+    #[serde(
+        rename = "zh-CN",
+        alias = "chinese",
+        alias = "zh",
+        alias = "zh_cn",
+        alias = "zh-cn",
+        alias = "zh_CN",
+        alias = "zh-Hans"
+    )]
+    ZhCn,
+    #[serde(
+        rename = "zh-TW",
+        alias = "zh_tw",
+        alias = "zh-tw",
+        alias = "zh_TW",
+        alias = "zh-Hant",
+        alias = "zh-HK"
+    )]
+    ZhTw,
+    #[serde(
+        rename = "en",
+        alias = "english",
+        alias = "en-US",
+        alias = "en_US",
+        alias = "en-us",
+        alias = "en-GB"
+    )]
+    En,
+    #[serde(rename = "ja", alias = "ja-JP", alias = "ja_JP", alias = "japanese")]
+    Ja,
+    #[serde(rename = "ko", alias = "ko-KR", alias = "ko_KR", alias = "korean")]
+    Ko,
+    #[serde(rename = "ru", alias = "ru-RU", alias = "ru_RU", alias = "russian")]
+    Ru,
+    #[serde(rename = "de", alias = "de-DE", alias = "de_DE", alias = "german")]
+    De,
+    #[serde(rename = "fr", alias = "fr-FR", alias = "fr_FR", alias = "french")]
+    Fr,
+    #[serde(rename = "es", alias = "es-ES", alias = "es_ES", alias = "spanish")]
+    Es,
+    #[serde(
+        rename = "pt-BR",
+        alias = "pt",
+        alias = "pt_br",
+        alias = "pt-br",
+        alias = "pt_BR",
+        alias = "portuguese"
+    )]
+    PtBr,
+}
+
+impl Language {
+    pub const ALL: [Self; 10] = [
+        Self::ZhCn,
+        Self::ZhTw,
+        Self::En,
+        Self::Ja,
+        Self::Ko,
+        Self::Ru,
+        Self::De,
+        Self::Fr,
+        Self::Es,
+        Self::PtBr,
+    ];
+
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::ZhTw => "zh-TW",
+            Self::En => "en",
+            Self::Ja => "ja",
+            Self::Ko => "ko",
+            Self::Ru => "ru",
+            Self::De => "de",
+            Self::Fr => "fr",
+            Self::Es => "es",
+            Self::PtBr => "pt-BR",
+        }
+    }
+
+    pub const fn native_name(self) -> &'static str {
+        match self {
+            Self::ZhCn => "简体中文",
+            Self::ZhTw => "繁體中文",
+            Self::En => "English",
+            Self::Ja => "日本語",
+            Self::Ko => "한국어",
+            Self::Ru => "Русский",
+            Self::De => "Deutsch",
+            Self::Fr => "Français",
+            Self::Es => "Español",
+            Self::PtBr => "Português (BR)",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match normalized.as_str() {
+            "zh-cn" | "zh" | "chinese" | "zh-hans" => Some(Self::ZhCn),
+            "zh-tw" | "zh-hant" | "zh-hk" => Some(Self::ZhTw),
+            "en" | "english" | "en-us" | "en-gb" => Some(Self::En),
+            "ja" | "ja-jp" | "japanese" => Some(Self::Ja),
+            "ko" | "ko-kr" | "korean" => Some(Self::Ko),
+            "ru" | "ru-ru" | "russian" => Some(Self::Ru),
+            "de" | "de-de" | "german" => Some(Self::De),
+            "fr" | "fr-fr" | "french" => Some(Self::Fr),
+            "es" | "es-es" | "spanish" => Some(Self::Es),
+            "pt-br" | "pt" | "portuguese" => Some(Self::PtBr),
+            _ => None,
+        }
+    }
+
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::ZhCn => 0,
+            Self::ZhTw => 1,
+            Self::En => 2,
+            Self::Ja => 3,
+            Self::Ko => 4,
+            Self::Ru => 5,
+            Self::De => 6,
+            Self::Fr => 7,
+            Self::Es => 8,
+            Self::PtBr => 9,
+        }
+    }
+
+    pub const fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            0 => Some(Self::ZhCn),
+            1 => Some(Self::ZhTw),
+            2 => Some(Self::En),
+            3 => Some(Self::Ja),
+            4 => Some(Self::Ko),
+            5 => Some(Self::Ru),
+            6 => Some(Self::De),
+            7 => Some(Self::Fr),
+            8 => Some(Self::Es),
+            9 => Some(Self::PtBr),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize, Serialize)]
@@ -305,9 +444,52 @@ mod tests {
         let prefs: WindowPrefs = serde_json::from_value(json).unwrap();
         assert_eq!(prefs.widget_input_mode, WidgetInputMode::AutoDodge);
         assert!(prefs.widget_key_wake);
-        assert_eq!(prefs.language, Language::Chinese);
+        assert_eq!(prefs.language, Language::ZhCn);
         assert!(prefs.theme_rotation.enabled);
         assert_eq!(prefs.theme_rotation.days, 3);
+    }
+
+    #[test]
+    fn languages_serialize_bcp47_accept_legacy_aliases_and_map_indices() {
+        assert_eq!(Language::ALL.len(), 10);
+        for (idx, lang) in Language::ALL.into_iter().enumerate() {
+            assert_eq!(lang.to_u8(), idx as u8);
+            assert_eq!(Language::from_u8(idx as u8), Some(lang));
+            assert_eq!(Language::parse(lang.code()), Some(lang));
+            assert!(!lang.native_name().is_empty());
+            let json = serde_json::to_string(&lang).unwrap();
+            assert_eq!(json, format!("\"{}\"", lang.code()));
+            assert_eq!(serde_json::from_str::<Language>(&json).unwrap(), lang);
+        }
+        assert_eq!(Language::from_u8(10), None);
+        assert_eq!(Language::parse("invalid"), None);
+
+        let aliases = [
+            ("chinese", Language::ZhCn),
+            ("zh", Language::ZhCn),
+            ("zh_cn", Language::ZhCn),
+            ("zh-cn", Language::ZhCn),
+            ("zh-CN", Language::ZhCn),
+            ("zh_tw", Language::ZhTw),
+            ("zh-tw", Language::ZhTw),
+            ("zh-TW", Language::ZhTw),
+            ("zh-Hant", Language::ZhTw),
+            ("english", Language::En),
+            ("en-US", Language::En),
+            ("en_US", Language::En),
+            ("pt", Language::PtBr),
+            ("pt_br", Language::PtBr),
+            ("pt-br", Language::PtBr),
+            ("pt-BR", Language::PtBr),
+        ];
+        for (raw, expected) in aliases {
+            assert_eq!(
+                serde_json::from_str::<Language>(&format!("\"{raw}\"")).unwrap(),
+                expected,
+                "serde alias {raw}"
+            );
+            assert_eq!(Language::parse(raw), Some(expected), "parse alias {raw}");
+        }
     }
 
     #[test]

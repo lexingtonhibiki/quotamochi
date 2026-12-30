@@ -21,9 +21,18 @@
   --accent: #2F55E4;
   --accent-ink: #FFFFFF;
   --shadow-card: 0 1px 3px rgba(20, 22, 26, .05);
+  --shadow-hero: 0 6px 20px -6px rgba(20, 23, 31, .09), 0 1px 3px rgba(20, 23, 31, .045);
   --shadow-1: 0 1px 2px rgba(20, 22, 26, .07);
   --shadow-2: 0 10px 28px rgba(20, 22, 26, .11), 0 1px 3px rgba(20, 22, 26, .06);
+  --shadow-menu: 0 16px 40px -8px rgba(20, 23, 31, .18), 0 0 0 1px rgba(20, 23, 31, .09);
   --overlay-fill: rgba(255, 255, 255, .95);
+  --glass: rgba(255, 255, 255, .90);
+  --topbar-bg: rgba(245, 243, 238, .88);
+
+  /* C1 方向性浅色面晕（不抢主体，强化空间层级） */
+  --hero-crit-tint: linear-gradient(135deg, rgba(194, 54, 31, .085) 0%, rgba(194, 54, 31, .015) 68%, transparent 100%);
+  --hero-ok-tint: linear-gradient(135deg, rgba(30, 122, 70, .085) 0%, rgba(30, 122, 70, .015) 68%, transparent 100%);
+  --hero-warn-tint: linear-gradient(135deg, rgba(154, 91, 0, .095) 0%, rgba(154, 91, 0, .018) 68%, transparent 100%);
 
   /* 状态色：账号色与特效不得占用 */
   --low: #9A5B00;
@@ -70,9 +79,17 @@
   --accent: #8EA6FF;
   --accent-ink: #0B0D11;
   --shadow-card: inset 0 1px 0 rgba(255, 255, 255, .04), 0 4px 16px rgba(0, 0, 0, .22);
+  --shadow-hero: 0 10px 28px -8px rgba(0, 0, 0, .52), inset 0 1px 0 rgba(255, 255, 255, .06);
   --shadow-1: 0 1px 2px rgba(0, 0, 0, .28), inset 0 1px 0 rgba(255, 255, 255, .04);
   --shadow-2: inset 0 1px 0 rgba(255, 255, 255, .05), 0 12px 32px rgba(0, 0, 0, .42);
+  --shadow-menu: 0 20px 48px -6px rgba(0, 0, 0, .68), 0 0 0 1px rgba(255, 255, 255, .12);
   --overlay-fill: rgba(18, 21, 27, .94);
+  --glass: rgba(18, 21, 27, .92);
+  --topbar-bg: rgba(11, 13, 17, .88);
+
+  --hero-crit-tint: linear-gradient(135deg, rgba(255, 107, 87, .145) 0%, rgba(255, 107, 87, .025) 68%, transparent 100%);
+  --hero-ok-tint: linear-gradient(135deg, rgba(111, 217, 138, .13) 0%, rgba(111, 217, 138, .02) 68%, transparent 100%);
+  --hero-warn-tint: linear-gradient(135deg, rgba(240, 178, 62, .145) 0%, rgba(240, 178, 62, .025) 68%, transparent 100%);
 
   --low: #F0B23E;
   --low-fill: rgba(240, 178, 62, .14);
@@ -102,10 +119,12 @@
 
 /* ---------- 字体与数字 ---------- */
 :root {
-  --font-text: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "PingFang SC",
+  --font-text: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI",
+    "Microsoft JhengHei UI", "Yu Gothic UI", "Malgun Gothic", "PingFang SC",
     "Noto Sans SC", system-ui, sans-serif;
   --font-display: "Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI",
-    "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+    "Microsoft YaHei UI", "Microsoft JhengHei UI", "Yu Gothic UI", "Malgun Gothic",
+    "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
   --font-num: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
 
   --t-display: 34px;
@@ -135,10 +154,15 @@
   /* 动效令牌 */
   --ease-press: cubic-bezier(.2, 0, 0, 1);
   --ease-base: cubic-bezier(.05, .7, .1, 1);
+  --ease-snappy: cubic-bezier(.22, 1, .36, 1);
   --ease-squish: cubic-bezier(.34, 1.36, .64, 1);
+  --ease-flip: cubic-bezier(.22, 1.12, .36, 1);
   --ease-ghost: cubic-bezier(.4, 0, .2, 1);
   --d-press: 80ms;
   --d-fast: 140ms;
+  --d-exit: 140ms;
+  --d-enter: 200ms;
+  --d-flip: 200ms;
   --d-base: 220ms;
   --d-slow: 360ms;
   --d-ghost-hold: 160ms;
@@ -216,6 +240,9 @@
 [data-motion="reduced"] {
   --d-press: 0ms;
   --d-fast: 0ms;
+  --d-exit: 0ms;
+  --d-enter: 0ms;
+  --d-flip: 0ms;
   --d-base: 0ms;
   --d-slow: 0ms;
   --d-ghost-hold: 0ms;
@@ -225,6 +252,9 @@
   :root:not([data-motion="full"]) {
     --d-press: 0ms;
     --d-fast: 0ms;
+    --d-exit: 0ms;
+    --d-enter: 0ms;
+    --d-flip: 0ms;
     --d-base: 0ms;
     --d-slow: 0ms;
     --d-ghost-hold: 0ms;

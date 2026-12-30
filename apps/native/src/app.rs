@@ -6,7 +6,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -17,7 +17,7 @@ use chrono::Utc;
 use quota_adapters::{antigravity, credentials, opendesign::DeviceAuthorization, scheduler::Scheduler};
 use quota_core::{
     config::{AccountConfig, CredentialRef, DataMode, Language, StudioColors, StudioPreset, ThemeRotation, WidgetInputMode, WindowPrefs},
-    display::{resolve_display_items, DisplayEdit, DisplayItemId, DisplayScope},
+    display::{resolve_display_items, DisplayEdit},
     dashboard::{self as web, Action as WebAction},
     state_machine::FetchOutcome,
     Density, QuotaSnapshot, Reset, Status, Theme,
@@ -42,10 +42,10 @@ use winit::{
 
 pub use crate::model::Model;
 use crate::{
-    appearance::{self, Appearance, Background},
+    appearance::{self, Appearance},
     effects::EffectPreset,
     i18n,
-    model::{discover_local_accounts, update_legacy_gog_label, BrowserLogin, Notice, NoticeKind, ThemeDraft},
+    model::{discover_local_accounts, update_legacy_gog_label, BrowserLogin, Notice, NoticeKind},
     renderer::Renderer,
     ui::{self, burn::{self, Level, Playback, Preview}}, updates,
     widget_input::{Pointer, WidgetInput},
@@ -73,13 +73,24 @@ impl Request {
 
 enum Event {
     Credits(String, u64, quota_core::credits::CreditReaderOutcome),
+    CreditHarness(
+        String,
+        u64,
+        Result<quota_core::credits::CreditPoolSnapshot, &'static str>,
+    ),
     Request(Request),
     WebRequest(u64, Option<web::HostMessage>),
     SnapshotUpdated(u64, QuotaSnapshot),
     AccountProbed(u64, Box<AccountProbe>, Result<QuotaSnapshot, String>),
     OpenDesignApproval(u64, String, String),
     AntigravityProbe { token: u64, outcome: FetchOutcome },
-    ReleaseChecked(Result<quota_adapters::releases::Release, &'static str>),
+    ReleaseChecked(Result<quota_adapters::releases::Release, quota_adapters::releases::CheckError>),
+    UpdateProgress(u64, u64, Option<u64>),
+    UpdateVerifying(u64),
+    UpdateDownloaded(
+        u64,
+        Result<PathBuf, quota_adapters::releases::DownloadError>,
+    ),
     QuitAcknowledged,
 }
 
@@ -87,6 +98,7 @@ struct AccountProbe {
     config: AccountConfig,
     previous: Option<AccountConfig>,
     key: Option<credentials::SecretString>,
+    short_names: crate::model::ShortNameEdits,
 }
 
 impl AccountProbe {
@@ -124,11 +136,11 @@ struct PendingAntigravity {
     from_form: bool,
     config: AccountConfig,
     previous: Option<AccountConfig>,
+    short_names: crate::model::ShortNameEdits,
 }
 
 struct ActiveWindow {
     renderer: Renderer,
-    view: View,
     opening: Option<Instant>,
     burn_visible: bool,
     pointer: Option<PhysicalPosition<f64>>,
@@ -303,11 +315,10 @@ struct App {
     web_generation: u64,
     web_state_requests: u64,
     web_account_editor: bool,
-    last_view: View,
     recreate_count: u64,
     frame_count: u64,
     tray_attached: Arc<AtomicBool>,
-    tray_english: Arc<AtomicBool>,
+    tray_language: Arc<AtomicU8>,
     startup_to_tray_ms: f64,
     first_frame_ms: Option<f64>,
     repaint_at: Option<Instant>,
@@ -315,7 +326,6 @@ struct App {
     widget_resize_at: Option<Instant>,
     widget_drag: Option<WidgetDrag>,
     widget_input: WidgetInput,
-    widget_guide_seen: bool,
     account_probe_sequence: u64,
     widget_refresh_attempts: HashMap<Option<String>, Instant>,
     pending_frame: Option<Command>,
@@ -382,7 +392,7 @@ pub fn run() -> Result<(), String> {
     }
     i18n::set(prefs.language);
     let snapshots = storage.snapshots()?;
-    let mut model = Model::from_persisted(theme, prefs, configs, snapshots, Vec::new());
+    let mut model = Model::from_persisted(theme, prefs, configs, snapshots);
     model.profile_isolated = env::var_os("AI_QUOTA_PROFILE_DIR").is_some();
     model.updates = updates::Updates::load(profile.dir());
     let saved_display = storage.display_config()?.unwrap_or_default();
@@ -418,15 +428,14 @@ pub fn run() -> Result<(), String> {
     let launch_demo = commands
         .iter()
         .any(|command| matches!(command, Command::Demo));
-    let initial_last_view = view_from_pref(&model.prefs.last_view);
 
     let event_loop = EventLoop::<Event>::with_user_event()
         .build()
         .map_err(|error| error.to_string())?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let tray_proxy = event_loop.create_proxy();
-    let tray_english = Arc::new(AtomicBool::new(i18n::english()));
-    let _tray = Tray::start(Arc::clone(&tray_english), move |command| {
+    let tray_language = Arc::new(AtomicU8::new(model.prefs.language.to_u8()));
+    let _tray = Tray::start(Arc::clone(&tray_language), move |command| {
         let _ = tray_proxy.send_event(Event::Request(Request::new(vec![command], None)));
     })
     .map_err(|error| format!("Tray startup: {error}"))?;
@@ -465,11 +474,10 @@ pub fn run() -> Result<(), String> {
         web_generation: 0,
         web_state_requests: 0,
         web_account_editor: false,
-        last_view: initial_last_view,
         recreate_count: 0,
         frame_count: 0,
         tray_attached,
-        tray_english,
+        tray_language,
         startup_to_tray_ms,
         first_frame_ms: None,
         repaint_at: None,
@@ -477,7 +485,6 @@ pub fn run() -> Result<(), String> {
         widget_resize_at: None,
         widget_drag: None,
         widget_input: WidgetInput::default(),
-        widget_guide_seen: false,
         account_probe_sequence: 0,
         widget_refresh_attempts: HashMap::new(),
         pending_frame: None,
@@ -553,8 +560,50 @@ impl App {
         self.model.heat.clear();
         self.burn_samples.clear();
         self.sync_scheduler();
+        self.sync_widget_fonts();
         self.redraw();
         Ok(())
+    }
+
+    fn reload_credits(&mut self) -> Result<(), String> {
+        self.grants = grants::Sync::load(&self.profile_dir, &mut self.model);
+        self.sync_widget_size(false);
+        self.sync_widget_fonts();
+        self.redraw();
+        Ok(())
+    }
+
+    fn current_font_request(&self) -> quota_win::fonts::FontRequest {
+        let mut req = quota_win::fonts::FontRequest::for_language(self.model.prefs.language.to_u8());
+        for config in &self.model.configured_configs {
+            req = req.with_scanned_text([
+                config.account.alias.as_str(),
+                config.account.name.as_str(),
+            ]);
+        }
+        for entry in &self.model.active_display_config().items {
+            req = req.with_scanned_text(
+                entry
+                    .alias
+                    .as_deref()
+                    .into_iter()
+                    .chain(entry.short_alias.as_deref()),
+            );
+        }
+        for pool in self.model.active_credit_pools() {
+            req = req.with_scanned_text([
+                pool.label.as_str(),
+                pool.short_label.as_str(),
+            ]);
+        }
+        req
+    }
+
+    fn sync_widget_fonts(&mut self) {
+        let request = self.current_font_request();
+        if let Some(active) = &mut self.active {
+            let _ = active.renderer.sync_fonts(request);
+        }
     }
 
     fn edit_display(&mut self, revision: u64, edit: &DisplayEdit) {
@@ -635,7 +684,7 @@ impl App {
         let startup = web::Startup {
             api_version: web::API_VERSION,
             page,
-            language: if i18n::english() { "en" } else { "zh-CN" }.into(),
+            language: self.model.prefs.language.code().into(),
             width: self.model.prefs.dashboard_w,
             height: self.model.prefs.dashboard_h,
             profile: self.profile_dir.clone(),
@@ -647,6 +696,27 @@ impl App {
         Ok(())
     }
 
+    fn open_web_or_notify(&mut self, view: View) -> Result<(), String> {
+        self.open_web(view).inspect_err(|_| {
+            self.notify_webview2_unavailable();
+        })
+    }
+
+    fn notify_webview2_unavailable(&mut self) {
+        let owner = self
+            .active
+            .as_ref()
+            .map(|active| active.renderer.hwnd_raw());
+        let lang_idx = self.model.prefs.language.to_u8();
+        let (_, body) = dialog::webview2_missing_copy(lang_idx);
+        let _ = dialog::show_webview2_missing(owner, lang_idx);
+        self.model.layout_notice = Some(Notice {
+            kind: NoticeKind::Error,
+            text: body.into(),
+        });
+        self.redraw();
+    }
+
     fn set_widget_ball(&mut self, enabled: bool) -> Result<(), String> {
         if self.model.appearance.widget.compact_ball != enabled {
             let mut appearance = self.model.appearance.clone();
@@ -656,38 +726,9 @@ impl App {
         Ok(())
     }
 
-    fn show_widget_or_guide(&mut self, event_loop: &ActiveEventLoop) -> Result<View, String> {
-        if self.model.prefs.widget_guide_dismissed || self.widget_guide_seen {
-            self.show(event_loop, View::Widget)?;
-            return Ok(View::Widget);
-        }
-        let parent = self.active.as_ref().map(|window| window.view)
-            .filter(|view| view.is_main()).unwrap_or(View::Dashboard);
-        self.show(event_loop, parent)?;
-        self.model.widget_guide = Some(true);
-        Ok(parent)
-    }
-
-    fn show(&mut self, event_loop: &ActiveEventLoop, view: View) -> Result<(), String> {
-        let entering = self.active.as_ref().is_none_or(|current| current.view != view);
-        if entering {
-            if view == View::Dashboard {
-                self.load_usage_history();
-            } else if self.web.is_none() {
-                self.model.usage_history = None;
-            }
-            if view == View::Accounts {
-                self.model.audit_events = self.storage.audit_events().unwrap_or_default();
-            } else {
-                self.model.audit_events.clear();
-            }
+    fn show_widget(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        if self.active.is_none() {
             self.model.system_reduced_motion = quota_win::window::reduce_motion();
-            self.model.studio_preview = studio(view).then(|| Preview {
-                start: Instant::now(),
-                playback: Playback::Automatic,
-            });
-            self.model.studio_theme_preview = None;
-            self.model.studio_preview_rect = None;
             self.model.hud_return_at = None;
         }
         self.save_widget_size();
@@ -698,69 +739,26 @@ impl App {
         let initial_passthrough =
             self.model.prefs.effective_widget_input_mode() != WidgetInputMode::Interactive;
         let widget_pos = self.widget_pos();
-        let dashboard_size = (self.model.prefs.dashboard_w, self.model.prefs.dashboard_h);
         if let Some(active) = &mut self.active {
-            let changed_shape = active.view.is_main() != view.is_main();
-            if changed_shape {
-                if active.view == View::Widget {
-                    if let Some((x, y)) = active.renderer.window_origin() {
-                        self.model.prefs.widget_x = Some(x);
-                        self.model.prefs.widget_y = Some(y);
-                    }
-                } else if active.view.is_main() && !active.renderer.window.is_maximized() {
-                    let size = active.renderer.window.inner_size();
-                    let scale = active.renderer.window.scale_factor().max(1.0);
-                    self.model.prefs.dashboard_w = ((size.width as f64) / scale).round() as u32;
-                    self.model.prefs.dashboard_h = ((size.height as f64) / scale).round() as u32;
-                }
-                let updated_widget_pos = self.model.prefs.widget_x.zip(self.model.prefs.widget_y);
-                if view != View::Widget {
-                    self.model.click_through = false;
-                }
-                active.renderer.configure(
-                    view,
-                    self.model.pinned,
-                    updated_widget_pos,
-                    (self.model.prefs.dashboard_w, self.model.prefs.dashboard_h),
-                    &widget,
-                    true,
-                    initial_passthrough,
-                );
-            } else {
-                if view == View::Widget
-                    && !active.renderer.expand_widget(&widget, !initial_passthrough)
-                {
-                    return Err(crate::i18n::tr("无法展开悬浮窗。").into());
-                }
-                active.renderer.set_title(view);
+            if !active.renderer.expand_widget(&widget, !initial_passthrough) {
+                return Err(crate::i18n::tr("无法展开悬浮窗。").into());
             }
-            if active.view != view {
-                active.renderer.stop_theme_wipe();
-                active.burn_visible = false;
-                active.pointer = None;
-                active.occluded = false;
-                self.widget_input = WidgetInput::default();
-            }
-            active.view = view;
+            active.renderer.set_title();
             active.renderer.window.set_minimized(false);
-            if view != View::Widget {
-                active.renderer.window.focus_window();
-            }
         } else {
             self.model.click_through = false;
             let opening = Instant::now();
+            let font_request = self.current_font_request();
             let renderer = Renderer::new(
                 event_loop,
-                view,
                 self.model.pinned,
                 widget_pos,
-                dashboard_size,
                 &widget,
                 initial_passthrough,
+                font_request,
             )?;
             self.active = Some(ActiveWindow {
                 renderer,
-                view,
                 opening: Some(opening),
                 burn_visible: false,
                 pointer: None,
@@ -769,17 +767,12 @@ impl App {
             self.recreate_count += 1;
             self.first_frame_ms = None;
         }
-        if let Some(active) = self
-            .active
-            .as_mut()
-            .filter(|active| active.view == View::Widget)
-        {
+        if let Some(active) = &mut self.active {
             active
                 .renderer
                 .size_widget(&widget, columns.min_width(), false);
         }
-        self.last_view = view;
-        self.model.prefs.last_view = view_pref_str(view).into();
+        self.model.prefs.last_view = "widget".into();
         let _ = self.storage.save_window_prefs(&self.model.prefs);
         self.update_widget_input(Instant::now());
         self.redraw();
@@ -835,28 +828,6 @@ impl App {
         self.apply_widget_input(prefs, false)
     }
 
-    fn finish_widget_guide(&mut self, event_loop: &ActiveEventLoop, never_again: bool) {
-        let Some(open_widget) = self.model.widget_guide else { return };
-        if never_again {
-            let mut prefs = self.model.prefs.clone();
-            prefs.widget_guide_dismissed = true;
-            if let Err(text) = self.storage.save_window_prefs(&prefs) {
-                self.model.layout_notice = Some(Notice { kind: NoticeKind::Error, text });
-                self.model.widget_guide = None;
-                self.redraw();
-                return;
-            }
-            self.model.prefs = prefs;
-        }
-        self.widget_guide_seen = true;
-        self.model.widget_guide = None;
-        if open_widget {
-            self.enqueue(event_loop, Command::Show(View::Widget));
-        } else {
-            self.redraw();
-        }
-    }
-
     fn change_widget_input(&mut self, mode: WidgetInputMode, key_wake: bool) {
         if let Err(text) = self.set_widget_input(mode, key_wake) {
             self.model.layout_notice = Some(Notice {
@@ -868,11 +839,7 @@ impl App {
     }
 
     fn update_widget_input(&mut self, now: Instant) {
-        let Some(active) = self
-            .active
-            .as_ref()
-            .filter(|window| window.view == View::Widget)
-        else {
+        let Some(active) = self.active.as_ref() else {
             self.widget_input = WidgetInput::default();
             self.model.click_through = false;
             self.model.widget_toolbar = false;
@@ -960,16 +927,9 @@ impl App {
     fn close(&mut self, event_loop: &ActiveEventLoop) {
         self.save_widget_size();
         if let Some(active) = &self.active {
-            if active.view == View::Widget {
-                if let Some((x, y)) = active.renderer.window_origin() {
-                    self.model.prefs.widget_x = Some(x);
-                    self.model.prefs.widget_y = Some(y);
-                }
-            } else if active.view.is_main() && !active.renderer.window.is_maximized() {
-                let size = active.renderer.window.inner_size();
-                let scale = active.renderer.window.scale_factor().max(1.0);
-                self.model.prefs.dashboard_w = ((size.width as f64) / scale).round() as u32;
-                self.model.prefs.dashboard_h = ((size.height as f64) / scale).round() as u32;
+            if let Some((x, y)) = active.renderer.window_origin() {
+                self.model.prefs.widget_x = Some(x);
+                self.model.prefs.widget_y = Some(y);
             }
             let _ = self.storage.save_window_prefs(&self.model.prefs);
         }
@@ -979,14 +939,10 @@ impl App {
         self.widget_input = WidgetInput::default();
         self.widget_drag = None;
         self.active = None;
-        self.model.audit_events.clear();
         if self.web.is_none() {
             self.model.usage_history = None;
         }
         self.repaint_at = None;
-        self.model.studio_preview = None;
-        self.model.studio_theme_preview = None;
-        self.model.studio_preview_rect = None;
         event_loop.set_control_flow(ControlFlow::Wait);
         if self.pending_frame.take().is_some() {
             self.finish_request(Err(
@@ -1035,12 +991,10 @@ impl App {
         self.model.prefs = prefs;
         let colors_changed = StudioColors::from(&self.model.theme) != StudioColors::from(&theme);
         if animate && colors_changed {
-            self.theme_wipe(None);
+            self.theme_wipe();
         }
         self.model.theme = theme;
         self.model.pinned = self.model.prefs.pinned;
-        self.model.theme_draft = ThemeDraft::from_state(&self.model.theme, &self.model.prefs);
-        self.model.studio_theme_preview = None;
         self.update_rotation_deadline();
         self.redraw();
         Ok(())
@@ -1055,22 +1009,13 @@ impl App {
         self.commit_theme(theme, prefs, true)
     }
 
-    fn theme_wipe(&mut self, rect: Option<egui::Rect>) {
+    fn theme_wipe(&mut self) {
         if !self.model.reduce_motion() {
             if let Some(active) = self.active.as_mut().filter(|active| {
                 !active.occluded && active.renderer.window.is_minimized() != Some(true)
             }) {
-                active.renderer.start_theme_wipe(rect);
+                active.renderer.start_theme_wipe();
             }
-        }
-    }
-
-    fn preview_theme(&mut self, preset: StudioPreset) {
-        if let Some(rect) = self.model.studio_preview_rect {
-            self.theme_wipe(Some(rect));
-            self.model.studio_theme_preview =
-                (self.model.studio_theme_preview != Some(preset)).then_some(preset);
-            self.redraw();
         }
     }
 
@@ -1092,7 +1037,6 @@ impl App {
         if self.model.reduce_motion() {
             if let Some(active) = &mut self.active {
                 active.renderer.stop_theme_wipe();
-                active.renderer.finish_main_entrance();
             }
         }
         self.update_rotation_deadline();
@@ -1111,7 +1055,10 @@ impl App {
     }
 
     fn theme_result(&mut self, result: Result<(), String>) {
-        self.model.theme_notice = result.err().map(|text| Notice {kind: NoticeKind::Error, text});
+        self.model.layout_notice = result.err().map(|text| Notice {
+            kind: NoticeKind::Error,
+            text,
+        });
         self.redraw();
     }
 
@@ -1123,9 +1070,7 @@ impl App {
 
     fn widget_menu(&mut self, event_loop: &ActiveEventLoop) {
         let Some(active) = self.active.as_ref().filter(|active| {
-            active.view == View::Widget
-                && active.renderer.docked_edge().is_none()
-                && !self.model.click_through
+            active.renderer.docked_edge().is_none() && !self.model.click_through
         }) else {
             return;
         };
@@ -1250,28 +1195,8 @@ impl App {
         }
     }
 
-    fn toggle_widget_appearance(&mut self, event_loop: &ActiveEventLoop) {
-        let next = match self.active.as_ref().map(|active| active.view) {
-            Some(View::Widget) => View::WidgetSettings,
-            Some(View::WidgetSettings | View::Theme) => View::Widget,
-            _ => return,
-        };
-        if next == View::WidgetSettings && self.open_web(next).is_ok() {
-            return;
-        }
-        if let Err(text) = self.show(event_loop, next) {
-            self.model.layout_notice = Some(Notice { kind: NoticeKind::Error, text });
-            self.redraw();
-            return;
-        }
-        if !self.model.reduce_motion() {
-            if next == View::Widget {
-                self.model.hud_return_at = Some(Instant::now());
-            } else if let Some(active) = &mut self.active {
-                active.renderer.start_main_entrance();
-            }
-            self.redraw();
-        }
+    fn toggle_widget_appearance(&mut self) {
+        let _ = self.open_web_or_notify(View::WidgetSettings);
     }
 
     fn finish_widget_drag(&mut self) {
@@ -1279,11 +1204,7 @@ impl App {
             return;
         };
         self.save_widget_size();
-        let Some(active) = self
-            .active
-            .as_mut()
-            .filter(|active| active.view == View::Widget)
-        else {
+        let Some(active) = self.active.as_mut() else {
             return;
         };
         if active.renderer.window_origin() == Some(drag.window) {
@@ -1310,7 +1231,6 @@ impl App {
                 self.finish_request(Ok(()));
                 continue;
             };
-            let local_request = request.reply.is_none();
             let result = match command {
                 Command::Tray => Ok(()),
                 Command::WebDashboard | Command::WebPage(_) => {
@@ -1318,17 +1238,12 @@ impl App {
                         Command::WebPage(view) => view,
                         _ => View::Dashboard,
                     };
-                    self.open_web(view).or_else(|_| {
-                        self.show(event_loop, view).map(|()| {
-                            self.pending_frame = Some(Command::Show(view));
-                        })
-                    })
+                    self.open_web_or_notify(view)
                 }
-                Command::Show(View::Widget) if local_request => self.show_widget_or_guide(event_loop)
-                    .map(|view| self.pending_frame = Some(Command::Show(view))),
-                Command::Show(view) => self.show(event_loop, view).map(|()| {
-                    self.pending_frame = Some(Command::Show(view));
+                Command::Show(View::Widget) => self.show_widget(event_loop).map(|()| {
+                    self.pending_frame = Some(Command::Show(View::Widget));
                 }),
+                Command::Show(view) => self.open_web_or_notify(view),
                 Command::CloseWindow => {
                     self.close(event_loop);
                     Ok(())
@@ -1339,8 +1254,12 @@ impl App {
                     Ok(())
                 }
                 Command::ConnectLocal => self.connect_local_accounts().map(|_| self.redraw()),
-                Command::ReloadDisplay => self.reload_display().map(|()| self.redraw()),
+                Command::ReloadDisplay => self.reload_display().map(|()| {
+                    self.sync_widget_fonts();
+                    self.redraw();
+                }),
                 Command::ReloadAccounts => self.reload_accounts(),
+                Command::ReloadCredits => self.reload_credits(),
                 Command::ConnectAntigravity => {
                     self.start_antigravity_probe(false).map(|()| self.redraw())
                 }
@@ -1361,11 +1280,9 @@ impl App {
                     self.toggle_burn_snooze();
                     Ok(())
                 }
-                Command::SetEnglish(english) => self.set_language(if english {
-                    Language::English
-                } else {
-                    Language::Chinese
-                }),
+                Command::SetLanguage(code) => Language::parse(&code)
+                    .ok_or_else(|| format!("Unsupported language `{code}`"))
+                    .and_then(|language| self.set_language(language)),
                 Command::SetReducedMotion(reduced) => {
                     let mut rotation = self.model.prefs.theme_rotation.clone();
                     rotation.reduce_motion = reduced;
@@ -1386,7 +1303,7 @@ impl App {
                     .set_widget_input(WidgetInputMode::AutoDodge, self.model.prefs.widget_key_wake),
                 Command::LockClickThrough => self
                     .set_widget_input(WidgetInputMode::PassThrough, false)
-                    .and_then(|()| self.show(event_loop, View::Widget)),
+                    .and_then(|()| self.show_widget(event_loop)),
                 Command::DisableClickThrough => self.recover_widget_input(),
                 Command::ImportTheme(path) => self.import_theme_path(&path).map(|()| {
                     self.redraw();
@@ -1413,7 +1330,7 @@ impl App {
                             self.redraw();
                             Ok(())
                         } else {
-                            self.show(event_loop, self.last_view)
+                            self.show_widget(event_loop)
                         };
                         result.map(|()| self.pending_frame = Some(command))
                     }
@@ -1427,18 +1344,15 @@ impl App {
     }
 
     fn preview_burn(&mut self) {
-        let preview = Preview { start: Instant::now(), playback: Playback::Once(Level::Blaze) };
-        if self.active.as_ref().is_some_and(|active| studio(active.view)) {
-            self.model.studio_preview = Some(preview);
-        } else {
-            self.model.preview_burn = Some(preview);
-        }
+        self.model.preview_burn = Some(Preview {
+            start: Instant::now(),
+            playback: Playback::Once(Level::Blaze),
+        });
         self.redraw();
     }
 
     fn stop_preview(&mut self) {
         self.model.preview_burn = None;
-        self.model.studio_preview = None;
         self.redraw();
     }
 
@@ -1450,12 +1364,14 @@ impl App {
         self.model.prefs = prefs;
         i18n::set(language);
         if changed {
-            self.model.theme_notice = None;
             self.model.layout_notice = None;
         }
-        self.tray_english.store(i18n::english(), Ordering::Relaxed);
+        self.tray_language
+            .store(language.to_u8(), Ordering::Relaxed);
+        self.refresh_credit_pools();
+        self.sync_widget_fonts();
         if let Some(active) = &self.active {
-            active.renderer.set_title(active.view);
+            active.renderer.set_title();
         }
         self.redraw();
         Ok(())
@@ -1557,11 +1473,10 @@ impl App {
             playback: Playback::Automatic,
         });
         self.model.display_notice = None;
-        self.model.selected = None;
-        self.model.account_filter = crate::model::AccountFilter::All;
         self.model.heat.clear();
         self.burn_samples.clear();
         self.sync_scheduler();
+        self.sync_widget_fonts();
         self.redraw();
     }
 
@@ -1587,7 +1502,7 @@ impl App {
     }
 
     fn check_release(&mut self) {
-        if matches!(self.model.updates.status, updates::Status::Checking) {
+        if self.model.updates.status.is_busy() {
             return;
         }
         let repo = updates::release_repository();
@@ -1599,27 +1514,156 @@ impl App {
                 let result = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|_| crate::i18n::tr("无法启动版本检查。"))
+                    .map_err(|_| quota_adapters::releases::CheckError::ClientInit)
                     .and_then(|runtime| {
-                        runtime.block_on(quota_adapters::releases::latest(&repo, updates::VERSION))
+                        runtime.block_on(quota_adapters::releases::latest_checked(
+                            &repo,
+                            updates::VERSION,
+                        ))
                     });
                 let _ = proxy.send_event(Event::ReleaseChecked(result));
             })
             .is_err()
         {
-            self.model.updates.status =
-                updates::Status::Error(crate::i18n::tr("无法启动版本检查。"));
+            self.model.updates.status = updates::Status::Error {
+                release: None,
+                error: updates::UpdateError::StartCheck,
+            };
         }
         self.redraw();
     }
 
-    fn set_update_on_startup(&mut self, check_on_startup: bool) {
-        let settings = updates::Settings { check_on_startup };
-        match settings.save(&self.profile_dir) {
-            Ok(()) => self.model.updates.settings = settings,
-            Err(message) => self.model.updates.status = updates::Status::Error(message),
+    pub(super) fn download_update(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), String> {
+        if let Some((release, installer)) = self.model.updates.ready_installer() {
+            return self.launch_update_installer(event_loop, release, installer);
+        }
+        let (generation, release, cancel) = self
+            .model
+            .updates
+            .begin_download()
+            .map_err(|err| err.message(self.model.prefs.language).to_owned())?;
+        let repo = updates::release_repository();
+        let tag = release.tag.clone();
+        let dest_dir = self.profile_dir.join("updates");
+        let proxy = self.proxy.clone();
+        let spawned = thread::Builder::new()
+            .name("quota-update-download".into())
+            .spawn(move || {
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| quota_adapters::releases::DownloadError::Io)
+                    .and_then(|runtime| {
+                        let progress_proxy = proxy.clone();
+                        runtime.block_on(
+                            quota_adapters::releases::download_windows_installer_with_events(
+                                &repo,
+                                &tag,
+                                &dest_dir,
+                                cancel,
+                                move |event| match event {
+                                    quota_adapters::releases::DownloadEvent::Progress {
+                                        downloaded,
+                                        total,
+                                    } => {
+                                        let _ = progress_proxy.send_event(Event::UpdateProgress(
+                                            generation, downloaded, total,
+                                        ));
+                                    }
+                                    quota_adapters::releases::DownloadEvent::Verifying => {
+                                        let _ = progress_proxy
+                                            .send_event(Event::UpdateVerifying(generation));
+                                    }
+                                },
+                            ),
+                        )
+                    });
+                let _ = proxy.send_event(Event::UpdateDownloaded(generation, result));
+            });
+        if spawned.is_err() {
+            let err = quota_adapters::releases::DownloadError::Io;
+            self.model.updates.finish_download_err(generation, err);
+            self.redraw();
+            return Err(err.message_lang(self.model.prefs.language).to_owned());
         }
         self.redraw();
+        Ok(())
+    }
+
+    pub(super) fn cancel_update(&mut self) {
+        if self.model.updates.cancel_download() {
+            self.redraw();
+        }
+    }
+
+    pub(super) fn install_update(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+    ) -> Result<(), String> {
+        let Some((release, installer)) = self.model.updates.ready_installer() else {
+            return Err(i18n::text(
+                "安装包尚未就绪，请先下载更新。",
+                "The verified installer is not ready yet. Download the update first.",
+            )
+            .to_owned());
+        };
+        self.launch_update_installer(event_loop, release, installer)
+    }
+
+    fn close_web_dashboard(&mut self) {
+        if let Some(dashboard) = self.web.take() {
+            let _ = dashboard.send(web::Reply::Close);
+            drop(dashboard);
+        }
+        self.end_web_account_editor();
+    }
+
+    fn launch_update_installer(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        release: quota_adapters::releases::Release,
+        installer: PathBuf,
+    ) -> Result<(), String> {
+        if !installer.is_file() {
+            self.model.updates.status = updates::Status::Checked(release);
+            self.redraw();
+            return Err(i18n::text(
+                "已下载的安装包不存在，请重新下载。",
+                "The downloaded installer is missing. Please download it again.",
+            )
+            .to_owned());
+        }
+        let main_window_open = self.web.is_some();
+        let args = updates::installer_args(main_window_open);
+        let mut cmd = std::process::Command::new(&installer);
+        cmd.args(args)
+            .current_dir(env::temp_dir())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(0x0000_0200); // CREATE_NEW_PROCESS_GROUP
+        if cmd.spawn().is_err() {
+            self.model.updates.status = updates::Status::Ready { release, installer };
+            self.redraw();
+            return Err(i18n::text(
+                "无法启动更新安装程序。可重试点击「立即安装」或前往发布页手动安装。",
+                "Could not launch the update installer. Retry Install now or download from Releases.",
+            )
+            .to_owned());
+        }
+        self.model.updates.status = updates::Status::Installing(release);
+        self.close_web_dashboard();
+        self.scheduler = None;
+        for rt in self.grants.runtimes.values_mut() {
+            rt.generation = rt.generation.wrapping_add(1);
+            rt.job = None;
+        }
+        self.close(event_loop);
+        event_loop.exit();
+        Ok(())
     }
 
     fn apply_appearance(
@@ -1682,9 +1726,11 @@ impl App {
         if self.model.appearance.widget.compact_ball {
             return;
         }
-        let Some(active) = self.active.as_ref().filter(|active| {
-            active.view == View::Widget && active.renderer.docked_edge().is_none()
-        }) else {
+        let Some(active) = self
+            .active
+            .as_ref()
+            .filter(|active| active.renderer.docked_edge().is_none())
+        else {
             return;
         };
         let window = &active.renderer.window;
@@ -1717,11 +1763,7 @@ impl App {
         self.model.widget_columns = columns;
         if resize {
             self.widget_resize_at = None;
-            if let Some(active) = self
-                .active
-                .as_mut()
-                .filter(|active| active.view == View::Widget)
-            {
+            if let Some(active) = &mut self.active {
                 active.renderer.size_widget(
                     &columns.sized(&self.model.appearance.widget),
                     columns.min_width(),
@@ -1742,14 +1784,6 @@ impl App {
         rotation.colors.insert(StudioPreset::Personal, StudioColors::from(&theme));
         rotation.restart(Utc::now());
         self.commit_theme(theme, prefs, true)?;
-        self.model.theme_notice = Some(Notice {
-            kind: NoticeKind::Success,
-            text: crate::i18n::format!(
-                "已导入并应用主题 JSON（{}）。",
-                "Theme imported and applied ({}).",
-                path.display()
-            ),
-        });
         Ok(())
     }
 
@@ -1836,13 +1870,10 @@ impl App {
         let state = State {
             pid: std::process::id(),
             visible: self.active.is_some(),
-            view: match self.active.as_ref().map(|active| active.view) {
-                None => "tray",
-                Some(View::Dashboard) => "dashboard",
-                Some(View::Widget) => "widget",
-                Some(View::WidgetSettings) => "widget-settings",
-                Some(View::Theme) => "theme",
-                Some(View::Accounts) => "accounts",
+            view: if self.active.is_some() {
+                "widget"
+            } else {
+                "tray"
             },
             recreate_count: self.recreate_count,
             frame_count: self.frame_count,
@@ -1866,29 +1897,19 @@ impl App {
             widget_width: self.model.appearance.widget.width,
             widget_ball: self.model.appearance.widget.compact_ball,
             widget_height: self.model.appearance.widget.height,
-            widget_client_width: self
-                .active
-                .as_ref()
-                .filter(|active| active.view == View::Widget)
-                .map(|active| {
-                    active
-                        .renderer
-                        .window
-                        .inner_size()
-                        .to_logical::<u32>(active.renderer.window.scale_factor())
-                        .width
-                }),
+            widget_client_width: self.active.as_ref().map(|active| {
+                active
+                    .renderer
+                    .window
+                    .inner_size()
+                    .to_logical::<u32>(active.renderer.window.scale_factor())
+                    .width
+            }),
             widget_monthly_available: self.model.widget_columns.has_month,
             widget_opacity: self.model.appearance.widget.opacity,
             show_monthly: self.model.appearance.widget.show_monthly,
             account_colors: self.model.appearance.account_colors.len(),
-            update_status: match &self.model.updates.status {
-                updates::Status::Idle => "idle",
-                updates::Status::Checking => "checking",
-                updates::Status::Checked(release) if release.update_available => "available",
-                updates::Status::Checked(_) => "current",
-                updates::Status::Error(_) => "error",
-            },
+            update_status: self.model.updates.status.state_label(),
             background_loaded: self.model.background.is_some(),
             burn_active: self
                 .active
@@ -1912,9 +1933,10 @@ impl App {
             } else {
                 "none"
             },
-            click_through: self.active.as_ref().is_some_and(|active| {
-                active.view == View::Widget && widget_click_through(active.renderer.hwnd_raw())
-            }),
+            click_through: self
+                .active
+                .as_ref()
+                .is_some_and(|active| widget_click_through(active.renderer.hwnd_raw())),
             widget_input_mode: self.model.prefs.effective_widget_input_mode(),
             widget_preferred_input_mode: self.model.prefs.widget_input_mode,
             widget_input_suspended: self.model.prefs.widget_input_suspended,
@@ -1950,13 +1972,11 @@ impl App {
             _ => None,
         };
         let theme = self.model.theme.clone();
-        let view = active.view;
         let dock_frame = active.renderer.advance_dock_motion(Instant::now());
         let dock = active.renderer.docked_edge();
         let mut actions = Vec::new();
         let mut burn_visible = false;
-        let collect_spill = view == View::Widget
-            && dock.is_none()
+        let collect_spill = dock.is_none()
             && dock_frame.is_none()
             && !active.occluded
             && self.model.appearance.effects.intensity == EffectPreset::MAX_INTENSITY;
@@ -1968,7 +1988,7 @@ impl App {
             } else if let Some(edge) = dock {
                 ui::draw_docked_model(ctx, edge, &self.model, &mut actions);
             } else {
-                ui::draw(ctx, view, &mut self.model, &mut actions);
+                ui::draw(ctx, View::Widget, &mut self.model, &mut actions);
                 burn_visible = ui::burn::was_visible(ctx);
             }
         });
@@ -2002,12 +2022,7 @@ impl App {
                     self.repaint_at = None;
                     self.redraw();
                 } else {
-                    let idle = idle_repaint_delay_for(
-                        view,
-                        &self.model,
-                        logical_width,
-                        Utc::now(),
-                    );
+                    let idle = idle_repaint_delay_for(&self.model, logical_width, Utc::now());
                     let next_delay = [
                         (delay != Duration::MAX).then_some(delay),
                         idle,
@@ -2039,9 +2054,7 @@ impl App {
     fn handle_actions(&mut self, event_loop: &ActiveEventLoop, actions: Vec<ui::Action>) {
         for action in actions {
             match action {
-                ui::Action::Show(view) if view.is_main()
-                    && (self.web.is_some() || self.active.as_ref().is_some_and(|window| window.view == View::Widget)) =>
-                {
+                ui::Action::Show(view) if view.is_main() => {
                     self.enqueue(event_loop, Command::WebPage(view));
                 }
                 ui::Action::Show(view) => self.enqueue(event_loop, Command::Show(view)),
@@ -2054,12 +2067,9 @@ impl App {
                 ui::Action::TogglePin => {
                     self.model.pinned = !self.model.pinned;
                     self.model.prefs.pinned = self.model.pinned;
-                    self.model.theme_draft.pinned_default = self.model.pinned;
                     let _ = self.storage.save_window_prefs(&self.model.prefs);
                     if let Some(active) = &self.active {
-                        active
-                            .renderer
-                            .set_pin(active.view == View::Widget && self.model.pinned);
+                        active.renderer.set_pin(self.model.pinned);
                     }
                     self.redraw();
                 }
@@ -2077,83 +2087,27 @@ impl App {
                 ui::Action::SetWidgetInput(mode, key_wake) => {
                     self.change_widget_input(mode, key_wake)
                 }
-                ui::Action::ShowWidgetGuide => {
-                    self.model.widget_guide = Some(false);
-                    self.redraw();
-                }
-                ui::Action::FinishWidgetGuide { never_again } => {
-                    self.finish_widget_guide(event_loop, never_again);
-                }
-                ui::Action::SetEdgeAutoHide(enabled) => {
-                    let mut prefs = self.model.prefs.clone();
-                    prefs.keep_expanded_at_edge = !enabled;
-                    match self.storage.save_window_prefs(&prefs) {
-                        Ok(()) => {
-                            self.model.prefs = prefs;
-                            self.model.layout_notice = None;
-                        }
-                        Err(text) => {
-                            self.model.layout_notice = Some(Notice {
-                                kind: NoticeKind::Error,
-                                text,
-                            });
-                        }
-                    }
-                    self.redraw();
-                }
+                ui::Action::ShowWidgetGuide
+                | ui::Action::FinishWidgetGuide { .. }
+                | ui::Action::SetEdgeAutoHide(_) => {}
                 ui::Action::Drag => {
                     if let Some(active) = &self.active {
                         let _ = active.renderer.window.drag_window();
-                    }
-                }
-                ui::Action::Minimize => {
-                    if let Some(active) = &self.active {
-                        active.renderer.window.set_minimized(true);
-                    }
-                }
-                ui::Action::ToggleMaximize => {
-                    if let Some(active) = &self.active {
-                        let window = &active.renderer.window;
-                        window.set_maximized(!window.is_maximized());
                     }
                 }
                 ui::Action::Resize(direction) => {
                     if let Some(active) = &self.active {
                         let window = &active.renderer.window;
                         if !window.is_maximized() {
-                            if active.view == View::Widget {
-                                self.widget_resize_at =
-                                    Some(Instant::now() + Duration::from_millis(220));
-                            }
+                            self.widget_resize_at =
+                                Some(Instant::now() + Duration::from_millis(220));
                             let _ = window.drag_resize_window(direction);
                         }
                     }
                 }
-                ui::Action::ManageAccount(id) => {
-                    self.model.provider_filter = None;
-                    self.model.account_selection = Some(id);
-                    self.model.account_selection_expanded = true;
-                    self.model.account_form.open = false;
-                    self.enqueue(event_loop, Command::Show(View::Accounts));
-                }
-                ui::Action::RefreshAll => {
-                    self.refresh_all();
-                    self.redraw();
-                }
-                ui::Action::RefreshAccount(id) => {
-                    if let Some(scheduler) = &self.scheduler {
-                        scheduler.refresh_one(id, true);
-                    }
-                    self.redraw();
-                }
                 ui::Action::RefreshWidget(account) => self.refresh_widget(account),
                 ui::Action::ApplyThemePreset(preset) => {
                     let result = self.apply_theme_preset(preset);
-                    self.theme_result(result);
-                }
-                ui::Action::PreviewTheme(preset) => self.preview_theme(preset),
-                ui::Action::SetThemeRotation(rotation) => {
-                    let result = self.set_theme_rotation(rotation);
                     self.theme_result(result);
                 }
                 ui::Action::RotateTheme => {
@@ -2161,7 +2115,7 @@ impl App {
                     self.theme_result(result);
                 }
                 ui::Action::ToggleBurnSnooze => self.toggle_burn_snooze(),
-                ui::Action::ToggleWidgetAppearance => self.toggle_widget_appearance(event_loop),
+                ui::Action::ToggleWidgetAppearance => self.toggle_widget_appearance(),
                 ui::Action::CycleTheme => {
                     let active = self.model.prefs.theme_rotation.active;
                     let next = ui::PRESETS
@@ -2171,71 +2125,6 @@ impl App {
                     let result = self.apply_theme_preset(ui::PRESETS[next].0);
                     self.theme_result(result);
                 }
-                ui::Action::Select(id) => {
-                    self.model.selected = id;
-                    self.redraw();
-                }
-                ui::Action::SaveAndApplyTheme {
-                    theme,
-                    snap_enabled,
-                    pinned_default,
-                } => {
-                    let mut prefs = self.model.prefs.clone();
-                    prefs.snap_enabled = snap_enabled;
-                    prefs.pinned = pinned_default;
-                    let colors = StudioColors::from(&theme);
-                    if colors != StudioColors::from(&self.model.theme) {
-                        let rotation = &mut prefs.theme_rotation;
-                        let preset = rotation.active.unwrap_or(StudioPreset::Personal);
-                        rotation.colors.insert(preset, colors);
-                        rotation.active = Some(preset);
-                        rotation.restart(Utc::now());
-                    }
-                    let result = self.commit_theme(theme, prefs, false);
-                    self.theme_result(result);
-                }
-                ui::Action::ImportThemeDialog => {
-                    let owner = self.active.as_ref().map(|a| a.renderer.hwnd_raw());
-                    if let Some(path) = dialog::open_json_file(owner) {
-                        if let Err(err) = self.import_theme_path(&path) {
-                            self.model.theme_notice = Some(Notice {
-                                kind: NoticeKind::Error,
-                                text: crate::i18n::format!(
-                                    "导入失败，已保留原主题：{err}",
-                                    "Import failed. The original theme is still active. {err}"
-                                ),
-                            });
-                        }
-                        self.redraw();
-                    }
-                }
-                ui::Action::ExportThemeDialog => {
-                    let owner = self.active.as_ref().map(|a| a.renderer.hwnd_raw());
-                    if let Some(path) = dialog::save_json_file(owner, "quota-theme.json") {
-                        match self.export_theme_path(&path) {
-                            Ok(()) => {
-                                self.model.theme_notice = Some(Notice {
-                                    kind: NoticeKind::Success,
-                                    text: crate::i18n::format!(
-                                        "主题 JSON 已导出至 {}。",
-                                        "Theme JSON exported to {}.",
-                                        path.display()
-                                    ),
-                                });
-                            }
-                            Err(err) => {
-                                self.model.theme_notice = Some(Notice {
-                                    kind: NoticeKind::Error,
-                                    text: crate::i18n::format!(
-                                        "导出失败：{err}",
-                                        "Export failed. {err}"
-                                    ),
-                                });
-                            }
-                        }
-                        self.redraw();
-                    }
-                }
                 ui::Action::UpdateAppearance(appearance) => {
                     self.change_appearance(appearance);
                 }
@@ -2244,251 +2133,7 @@ impl App {
                     layout.widget.show_monthly = !layout.widget.show_monthly;
                     self.change_appearance(layout);
                 }
-                ui::Action::ToggleDashboardMonthly => {
-                    let mut layout = self.model.appearance.clone();
-                    layout.show_monthly = !layout.show_monthly;
-                    self.change_appearance(layout);
-                }
-                ui::Action::SetAccountColor { account_id, color } => {
-                    let mut layout = self.model.appearance.clone();
-                    match color {
-                        Some(color) => {
-                            layout.account_colors.insert(account_id, color);
-                        }
-                        None => {
-                            layout.account_colors.remove(&account_id);
-                        }
-                    }
-                    self.change_appearance(layout);
-                }
-                ui::Action::CheckRelease => self.check_release(),
-                ui::Action::SetUpdateOnStartup(enabled) => self.set_update_on_startup(enabled),
-                ui::Action::OpenProject => {
-                    let owner = self
-                        .active
-                        .as_ref()
-                        .map(|active| active.renderer.hwnd_raw());
-                    let url = format!("https://github.com/{}", updates::release_repository());
-                    if !dialog::open_https_page(owner, &url) {
-                        self.model.updates.status =
-                            updates::Status::Error(crate::i18n::tr("无法打开 GitHub 项目页。"));
-                        self.redraw();
-                    }
-                }
-                ui::Action::OpenReleasePage => {
-                    if let updates::Status::Checked(release) = &self.model.updates.status {
-                        let owner = self
-                            .active
-                            .as_ref()
-                            .map(|window| window.renderer.hwnd_raw());
-                        if release.update_available && !dialog::open_https_page(owner, &release.url)
-                        {
-                            self.model.updates.status = updates::Status::Error(crate::i18n::tr(
-                                "无法打开默认浏览器，可从 GitHub 仓库进入发布页。",
-                            ));
-                            self.redraw();
-                        }
-                    }
-                }
                 ui::Action::EditDisplay { revision, edit } => self.edit_display(revision, &edit),
-                ui::Action::PreviewBurn => {
-                    self.model.studio_preview = Some(Preview {start: Instant::now(), playback: Playback::Automatic});
-                    self.redraw();
-                }
-                ui::Action::AuditionBurn(level) => {
-                    let playing = self.model.studio_preview.is_some_and(|preview| {
-                        matches!(preview.playback, Playback::Once(active) if level == active)
-                            && preview.sample(Instant::now()).is_some()
-                    });
-                    self.model.studio_preview = (!playing).then(|| Preview {
-                        start: Instant::now(),
-                        playback: Playback::Once(level),
-                    });
-                    self.redraw();
-                }
-                ui::Action::StopPreview => {
-                    self.model.studio_preview = None;
-                    self.redraw();
-                }
-                ui::Action::ScrubBurn(rate) => {
-                    let now = Instant::now();
-                    let previous = self.model.studio_preview;
-                    self.model.studio_preview = Some(Preview::scrub(previous, now, rate));
-                    if !previous.is_some_and(|preview| {
-                        matches!(preview.playback, Playback::Manual { rate: old, .. } if old == rate)
-                            && preview.sample(now).is_some()
-                    }) {
-                        self.redraw();
-                    }
-                }
-                ui::Action::SetLanguage(language) => {
-                    if let Err(text) = self.set_language(language) {
-                        self.model.layout_notice = Some(Notice {
-                            kind: NoticeKind::Error,
-                            text,
-                        });
-                        self.redraw();
-                    }
-                }
-                ui::Action::ImportEffectsDialog | ui::Action::ExportEffectsDialog => {
-                    let owner = self.active.as_ref().map(|a| a.renderer.hwnd_raw());
-                    let importing = matches!(action, ui::Action::ImportEffectsDialog);
-                    let destination = if importing {
-                        dialog::open_json_file(owner)
-                    } else {
-                        dialog::save_json_file(owner, "quota-effect.json")
-                    };
-                    if let Some(path) = destination {
-                        let result = if importing {
-                            self.import_effects(&path)
-                        } else {
-                            self.model.appearance.effects.write(&path)
-                        };
-                        self.model.layout_notice = Some(match result {
-                            Ok(()) => Notice {
-                                kind: NoticeKind::Success,
-                                text: i18n::text("特效预设已保存。", "Effect preset saved.").into(),
-                            },
-                            Err(text) => Notice {
-                                kind: NoticeKind::Error,
-                                text,
-                            },
-                        });
-                        self.redraw();
-                    }
-                }
-                ui::Action::ImportLayoutDialog => {
-                    let owner = self.active.as_ref().map(|a| a.renderer.hwnd_raw());
-                    if let Some(path) = dialog::open_json_file(owner) {
-                        if let Err(text) = self.import_layout_path(&path) {
-                            self.model.layout_notice = Some(Notice {
-                                kind: NoticeKind::Error,
-                                text,
-                            });
-                        }
-                        self.redraw();
-                    }
-                }
-                ui::Action::ChooseBackground => {
-                    let owner = self.active.as_ref().map(|a| a.renderer.hwnd_raw());
-                    if let Some(png) = dialog::open_png_file(owner) {
-                        let mut layout = self.model.appearance.clone();
-                        let opacity = layout.background.as_ref().map_or(18, |bg| bg.opacity);
-                        layout.background = Some(Background { png, opacity });
-                        self.model.layout_notice =
-                            self.apply_appearance(layout, true)
-                                .err()
-                                .map(|text| Notice {
-                                    kind: NoticeKind::Error,
-                                    text,
-                                });
-                        self.redraw();
-                    }
-                }
-                ui::Action::SetDemo(enabled) => self.set_demo(enabled),
-                ui::Action::ConnectLocal => {
-                    self.model.account_notice = Some(match self.connect_local_accounts() {
-                        Ok(0) if self.antigravity_probe.is_some() => Notice {
-                            kind: NoticeKind::Info,
-                            text: i18n::text("正在验证本机 Antigravity 额度…", "Checking local Antigravity usage…").into(),
-                        },
-                        Ok(0) => Notice {
-                            kind: NoticeKind::Info,
-                            text: crate::i18n::tr(
-                                "账号已显示在列表中。要连接其他账号，请选择平台或自定义来源。",
-                            )
-                            .into(),
-                        },
-                        Ok(count) => Notice {
-                            kind: NoticeKind::Success,
-                            text: crate::i18n::format!(
-                                "已接入 {count} 个本机账号，正在读取用量。",
-                                "Connected {count} local accounts. Reading quotas."
-                            ),
-                        },
-                        Err(text) => Notice {
-                            kind: NoticeKind::Error,
-                            text,
-                        },
-                    });
-                    self.redraw();
-                }
-                ui::Action::ConnectAntigravity => {
-                    if let Err(text) = self.start_antigravity_probe(true) {
-                        self.model.account_notice = Some(Notice {
-                            kind: NoticeKind::Error,
-                            text,
-                        });
-                        self.redraw();
-                    }
-                }
-                ui::Action::OpenAntigravity => {
-                    let path = if self.model.account_form.open {
-                        self.model.account_form.tool_path()
-                    } else {
-                        self.model
-                            .configured_configs
-                            .iter()
-                            .find(|config| {
-                                Some(config.account.id.as_str())
-                                    == self.model.account_selection.as_deref()
-                            })
-                            .and_then(|config| config.cli_path.as_deref())
-                    };
-                    let result = self.open_antigravity_login(path);
-                    if let Err(text) = result {
-                        self.model.account_notice = Some(Notice {
-                            kind: NoticeKind::Error,
-                            text,
-                        });
-                        self.redraw();
-                    }
-                }
-                ui::Action::OpenCodexLogin => {
-                    if let Err(text) = self.open_codex_login() {
-                        self.model.account_notice = Some(Notice {
-                            kind: NoticeKind::Error,
-                            text,
-                        });
-                        self.redraw();
-                    }
-                }
-                ui::Action::StartOpenDesignLogin => self.start_opendesign_login(),
-                ui::Action::ReopenOpenDesignApproval => self.open_opendesign_approval(),
-                ui::Action::OpenHelp(url) => {
-                    let owner = self
-                        .active
-                        .as_ref()
-                        .map(|active| active.renderer.hwnd_raw());
-                    if !dialog::open_https_page(owner, url) {
-                        self.model.account_notice = Some(Notice {
-                            kind: NoticeKind::Error,
-                            text: crate::i18n::tr("无法打开帮助网页。").into(),
-                        });
-                        self.redraw();
-                    }
-                }
-                ui::Action::BrowseAccountFile(field) => self.browse_account_file(field),
-                ui::Action::PasteAgentSource => {
-                    if let Some(text) = self.active.as_mut().and_then(|window| window.renderer.input.clipboard_text()) {
-                        self.set_agent_source(text);
-                    }
-                    self.redraw();
-                }
-                ui::Action::SaveAccountForm => {
-                    self.save_account_form();
-                    self.redraw();
-                }
-                ui::Action::ToggleAccountEnabled { id, enabled } => {
-                    if let Err(text) = self.change_account_enabled(&id, enabled) {
-                        self.account_error(text);
-                    }
-                    self.redraw();
-                }
-                ui::Action::DeleteAccount(id) => {
-                    self.delete_account(&id);
-                    self.redraw();
-                }
             }
         }
     }
@@ -2504,7 +2149,6 @@ impl App {
         if count > 0 {
             self.reload_accounts()?;
         }
-        self.model.provider_filter = None;
         // Installation is not proof of a usable login. Probe before adding,
         // and leave disabled accounts, already-healthy accounts, and explicit CLI profiles alone.
         let agy = configs.iter().find(|c| c.account.provider == antigravity::PROVIDER && c.harness.is_none());
@@ -2577,11 +2221,16 @@ impl App {
             crate::model::antigravity_connection(&persisted, None, None)?
         };
         if !from_form && antigravity::locate_binary(config.cli_path.as_deref()).is_none() {
-            return Err("请先安装或选择 Antigravity CLI，再登录 Google 账号。".into());
+            return Err(i18n::tr("请先安装或选择 Antigravity CLI，再登录 Google 账号。").into());
         }
         let previous = persisted
             .into_iter()
             .find(|old| old.account.id == config.account.id);
+        let short_names = if from_form {
+            crate::model::ShortNameEdits::from_form(&self.model.account_form, &config.account.id)?
+        } else {
+            crate::model::ShortNameEdits::default()
+        };
         self.antigravity_probe_serial = self.antigravity_probe_serial.wrapping_add(1);
         let token = self.antigravity_probe_serial;
         if from_form {
@@ -2610,13 +2259,18 @@ impl App {
                 self.model.account_form.antigravity_pending = None;
                 self.model.account_form.antigravity_error = Some("probe_unavailable".into());
             }
-            return Err("无法启动 Antigravity 验证。请重启应用后重试。".into());
+            return Err(i18n::text(
+                "无法启动 Antigravity 验证。请重启应用后重试。",
+                "Could not start Antigravity verification. Restart the app and retry.",
+            )
+            .into());
         }
         self.antigravity_probe = Some(PendingAntigravity {
             token,
             from_form,
             config,
             previous,
+            short_names,
         });
         self.redraw();
         Ok(())
@@ -2653,6 +2307,7 @@ impl App {
                     &pending.config,
                     pending.previous.as_ref(),
                     &observation,
+                    &pending.short_names,
                 ) {
                     Ok(alias) => {
                         if pending.from_form {
@@ -2696,6 +2351,7 @@ impl App {
         config: &AccountConfig,
         previous: Option<&AccountConfig>,
         observation: &QuotaSnapshot,
+        short_names: &crate::model::ShortNameEdits,
     ) -> Result<String, &'static str> {
         let display = self
             .storage
@@ -2703,6 +2359,7 @@ impl App {
             .map_err(|_| "storage_unavailable")?
             .unwrap_or_default();
         let catalog = quota_adapters::display::catalog(std::slice::from_ref(observation), &display);
+        let display_edits = short_names.to_display_edits(&config.account.id, &catalog);
         self.scheduler = None;
         let edited = self
             .storage
@@ -2713,6 +2370,7 @@ impl App {
                     candidate: config,
                     observation: Some(observation),
                     catalog: &catalog,
+                    display_edits: &display_edits,
                     reset_history: previous.is_none_or(|old| {
                         old.credential != config.credential
                             || old.cli_path != config.cli_path
@@ -2750,9 +2408,6 @@ impl App {
         self.model.heat.remove(&config.account.id);
         self.burn_samples.remove(&config.account.id);
         self.sync_display();
-        self.model.account_selection = Some(config.account.id.clone());
-        self.model.account_selection_expanded = true;
-        self.model.provider_filter = None;
         if self.model.is_demo() {
             self.set_demo(false);
         } else {
@@ -2783,11 +2438,6 @@ impl App {
             command.env("CODEX_HOME", path);
         }
         start_local_login(&mut command)
-    }
-
-    fn browse_account_file(&mut self, field: ui::AccountFile) {
-        let owner = self.active.as_ref().map(|active| active.renderer.hwnd_raw());
-        self.browse_account_file_at(field, owner);
     }
 
     fn browse_account_file_at(&mut self, field: ui::AccountFile, owner: Option<*mut std::ffi::c_void>) -> bool {
@@ -2955,9 +2605,24 @@ impl App {
             }
             return;
         }
+        let short_names = match crate::model::ShortNameEdits::from_form(
+            &self.model.account_form,
+            &config.account.id,
+        ) {
+            Ok(edits) => edits,
+            Err(err) => {
+                self.account_error(err);
+                return;
+            }
+        };
         let previous = self.model.configured_configs.iter()
             .find(|old| old.account.id == config.account.id).cloned();
-        let attempt = AccountProbe { config, previous, key: secret.map(credentials::SecretString::new) };
+        let attempt = AccountProbe {
+            config,
+            previous,
+            key: secret.map(credentials::SecretString::new),
+            short_names,
+        };
         if !attempt.config.enabled || !attempt.rebind() {
             self.persist_account(attempt, None);
             return;
@@ -2982,7 +2647,22 @@ impl App {
                 "This account ID already exists. Choose another ID or open the existing account.",
             ).into());
         }
-        self.start_account_probe(AccountProbe { config, previous, key: None }, true);
+        let short_names = match crate::model::ShortNameEdits::from_form(
+            &self.model.account_form,
+            &config.account.id,
+        ) {
+            Ok(edits) => edits,
+            Err(message) => return self.account_error(message),
+        };
+        self.start_account_probe(
+            AccountProbe {
+                config,
+                previous,
+                key: None,
+                short_names,
+            },
+            true,
+        );
     }
 
     fn open_opendesign_approval(&mut self) {
@@ -3056,7 +2736,12 @@ impl App {
 
     fn persist_account(&mut self, attempt: AccountProbe, observation: Option<QuotaSnapshot>) {
         let reset_observation = attempt.rebind();
-        let AccountProbe { config, previous, key } = attempt;
+        let AccountProbe {
+            config,
+            previous,
+            key,
+            short_names,
+        } = attempt;
         let credential_update = match (&config.credential, key.as_ref()) {
             (CredentialRef::WindowsCredential { target }, Some(key)) => Some((target, key)),
             _ => None,
@@ -3081,8 +2766,15 @@ impl App {
         let cached = (!reset_observation).then(|| self.model.configured_snapshots.get(&config.account.id)).flatten();
         let snapshot = config.display_snapshot(observation.as_ref().or(cached), Utc::now());
         let catalog = quota_adapters::display::catalog(&[snapshot], &self.model.display_config);
-        let edit = AccountEdit { previous: previous.as_ref(), candidate: &config,
-            observation: observation.as_ref(), catalog: &catalog, reset_history: reset_observation };
+        let display_edits = short_names.to_display_edits(&config.account.id, &catalog);
+        let edit = AccountEdit {
+            previous: previous.as_ref(),
+            candidate: &config,
+            observation: observation.as_ref(),
+            catalog: &catalog,
+            display_edits: &display_edits,
+            reset_history: reset_observation,
+        };
         match self.storage.edit_account_and_display(None, edit, false) {
             Ok((display, _)) => self.model.display_config = display,
             Err(error) => {
@@ -3120,9 +2812,6 @@ impl App {
         } else {
             self.model.configured_configs.push(config.clone());
         }
-        self.model.account_selection = Some(config.account.id.clone());
-        self.model.account_selection_expanded = true;
-        self.model.provider_filter = None;
         self.model.account_form.open = false;
         self.model.account_form.cred_secret_input.clear();
         if self.model.is_demo() {
@@ -3205,15 +2894,6 @@ impl App {
             self.model.heat.remove(id);
             self.burn_samples.remove(id);
             self.model.balance_debits.remove(id);
-            if self
-                .model
-                .selected
-                .as_deref()
-                .and_then(|selected| selected.parse::<DisplayItemId>().ok())
-                .is_some_and(|selected| selected.account_id() == id)
-            {
-                self.model.selected = None;
-            }
             self.sync_scheduler();
             self.model.account_notice = Some(Notice {
                 kind: NoticeKind::Info,
@@ -3294,6 +2974,11 @@ impl ApplicationHandler<Event> for App {
                     self.finish_pool_sync(&pool_id, outcome);
                 }
             }
+            Event::CreditHarness(pool_id, id, outcome) => {
+                if self.grants.matches_generation(&pool_id, id) {
+                    self.finish_harness_pool_sync(&pool_id, outcome);
+                }
+            }
             Event::WebRequest(generation, message) => {
                 let Some(dashboard) = self.web.as_mut().filter(|web| web.generation == generation) else {
                     return;
@@ -3336,10 +3021,9 @@ impl ApplicationHandler<Event> for App {
                         let failed_to_start = !dashboard.ready;
                         self.web = None;
                         self.end_web_account_editor();
+                        self.model.usage_history = None;
                         if failed_to_start {
-                            let _ = self.show(event_loop, View::Dashboard);
-                        } else if !self.active.as_ref().is_some_and(|active| active.view == View::Dashboard) {
-                            self.model.usage_history = None;
+                            self.notify_webview2_unavailable();
                         }
                     }
                 }
@@ -3385,13 +3069,7 @@ impl ApplicationHandler<Event> for App {
                 } else {
                     self.sync_widget_size(false);
                 }
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.view == View::Accounts)
-                {
-                    self.model.audit_events = self.storage.audit_events().unwrap_or_default();
-                }
+                self.sync_widget_fonts();
                 self.redraw();
             }
             Event::SnapshotUpdated(_, _) => {}
@@ -3426,12 +3104,55 @@ impl ApplicationHandler<Event> for App {
                 self.finish_antigravity_probe(token, outcome)
             }
             Event::ReleaseChecked(result) => {
-                self.model.updates.status = match result {
-                    Ok(release) => updates::Status::Checked(release),
-                    Err(message) => updates::Status::Error(message),
-                };
-                self.redraw();
+                if !matches!(
+                    self.model.updates.status,
+                    updates::Status::Downloading { .. }
+                        | updates::Status::Verifying(_)
+                        | updates::Status::Installing(_)
+                ) {
+                    self.model.updates.status = match result {
+                        Ok(release) => updates::Status::Checked(release),
+                        Err(err) => updates::Status::Error {
+                            release: self
+                                .model
+                                .updates
+                                .status
+                                .release()
+                                .map(updates::clone_release),
+                            error: updates::UpdateError::Check(err),
+                        },
+                    };
+                    self.redraw();
+                }
             }
+            Event::UpdateProgress(generation, downloaded, total) => {
+                if self
+                    .model
+                    .updates
+                    .apply_progress(generation, downloaded, total)
+                {
+                    self.redraw();
+                }
+            }
+            Event::UpdateVerifying(generation) => {
+                if self.model.updates.mark_verifying(generation) {
+                    self.redraw();
+                }
+            }
+            Event::UpdateDownloaded(generation, result) => match result {
+                Ok(installer) => {
+                    if let Some((release, path)) =
+                        self.model.updates.finish_download_ok(generation, installer)
+                    {
+                        let _ = self.launch_update_installer(event_loop, release, path);
+                    }
+                }
+                Err(err) => {
+                    if self.model.updates.finish_download_err(generation, err) {
+                        self.redraw();
+                    }
+                }
+            },
             Event::QuitAcknowledged => event_loop.exit(),
         }
     }
@@ -3450,8 +3171,7 @@ impl ApplicationHandler<Event> for App {
             WindowEvent::Occluded(occluded) => active.occluded = *occluded,
             _ => {}
         }
-        let passive_pointer = active.view == View::Widget
-            && self.model.click_through
+        let passive_pointer = self.model.click_through
             && matches!(
                 &event,
                 WindowEvent::CursorMoved { .. }
@@ -3470,7 +3190,6 @@ impl ApplicationHandler<Event> for App {
         };
         let window = &active.renderer.window;
         if primary == Some(ElementState::Pressed)
-            && active.view == View::Widget
             && active.renderer.docked_edge().is_none()
             && !self.model.click_through
             && (self.model.widget_toolbar || self.model.appearance.widget.compact_ball)
@@ -3479,9 +3198,10 @@ impl ApplicationHandler<Event> for App {
                 let scale =
                     window.scale_factor() * f64::from(self.model.appearance.widget.scale) / 100.0;
                 let logical = point.to_logical::<f32>(scale);
-                let width = window.inner_size().to_logical::<f32>(scale).width;
+                let size = window.inner_size().to_logical::<f32>(scale);
                 if self.model.appearance.widget.compact_ball
-                    || ui::widget_drag_area(width).contains(egui::pos2(logical.x, logical.y))
+                    || ui::widget_drag_area_for_model(size.width, size.height, &self.model)
+                        .contains(egui::pos2(logical.x, logical.y))
                 {
                     self.widget_drag = active.renderer.window_origin().map(|origin| WidgetDrag {
                         window: origin,
@@ -3538,17 +3258,13 @@ impl ApplicationHandler<Event> for App {
                 active.burn_visible = false;
                 active.renderer.end_spark_spill();
                 active.renderer.stop_theme_wipe();
-                active.renderer.finish_main_entrance();
                 if !active.renderer.dock_animating() {
                     self.repaint_at = None;
                 }
             }
             WindowEvent::Occluded(false) => self.redraw(),
             _ => {
-                if active.view == View::Widget
-                    && matches!(event, WindowEvent::Resized(_))
-                    && self.widget_resize_at.is_some()
-                {
+                if matches!(event, WindowEvent::Resized(_)) && self.widget_resize_at.is_some() {
                     self.widget_resize_at = Some(Instant::now() + Duration::from_millis(220));
                 }
                 let renderer = &mut active.renderer;
@@ -3557,7 +3273,7 @@ impl ApplicationHandler<Event> for App {
                     event,
                     WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
                 );
-                if active.view == View::Widget && window_geometry_changed {
+                if window_geometry_changed {
                     renderer.invalidate_widget_effects();
                     renderer.sync_window_region();
                 }
@@ -3662,47 +3378,16 @@ fn widget_shows_expanded_status_line(model: &Model, logical_width: f32) -> bool 
 }
 
 fn idle_repaint_delay_for(
-    view: View,
     model: &Model,
     logical_width: f32,
     now: chrono::DateTime<Utc>,
 ) -> Option<Duration> {
-    match view {
-        View::Widget => {
-            if model.appearance.widget.compact_ball {
-                return None;
-            }
-            let shows_clock = model.appearance.widget.show_reset
-                || widget_shows_expanded_status_line(model, logical_width);
-            shows_clock.then(|| duration_to_next_minute(now))
-        }
-        View::Dashboard => Some(duration_to_next_minute(now)),
-        View::Accounts | View::Theme | View::WidgetSettings => None,
+    if model.appearance.widget.compact_ball {
+        return None;
     }
-}
-
-fn studio(view: View) -> bool {
-    matches!(view, View::Theme | View::WidgetSettings)
-}
-
-fn view_from_pref(pref: &str) -> View {
-    match pref {
-        "widget" => View::Widget,
-        "widget-settings" => View::WidgetSettings,
-        "theme" => View::Theme,
-        "accounts" => View::Accounts,
-        _ => View::Dashboard,
-    }
-}
-
-fn view_pref_str(view: View) -> &'static str {
-    match view {
-        View::Widget => "widget",
-        View::WidgetSettings => "widget-settings",
-        View::Dashboard => "dashboard",
-        View::Theme => "theme",
-        View::Accounts => "accounts",
-    }
+    let shows_clock = model.appearance.widget.show_reset
+        || widget_shows_expanded_status_line(model, logical_width);
+    shows_clock.then(|| duration_to_next_minute(now))
 }
 
 fn ms(duration: Duration) -> f64 {
@@ -3711,6 +3396,8 @@ fn ms(duration: Duration) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use quota_core::display::DisplayItemId;
+
     use super::*;
 
     #[test]
@@ -3743,24 +3430,17 @@ mod tests {
         model.demo_open = false;
         model.appearance.widget.compact_ball = true;
         model.appearance.widget.show_reset = true;
-        assert_eq!(idle_repaint_delay_for(View::Widget, &model, 56.0, now), None);
+        assert_eq!(idle_repaint_delay_for(&model, 56.0, now), None);
 
         model.appearance.widget.compact_ball = false;
         model.appearance.widget.show_reset = false;
         // Narrow 2-column widget without reset countdown needs no idle wakeup.
-        assert_eq!(idle_repaint_delay_for(View::Widget, &model, 252.0, now), None);
+        assert_eq!(idle_repaint_delay_for(&model, 252.0, now), None);
         // Expanded widget displays status_line ("60s · X ago") so it wakes at the minute boundary.
-        assert_eq!(
-            idle_repaint_delay_for(View::Widget, &model, 344.0, now),
-            Some(next)
-        );
+        assert_eq!(idle_repaint_delay_for(&model, 344.0, now), Some(next));
         // Narrow widget with show_reset enabled wakes at the minute boundary.
         model.appearance.widget.show_reset = true;
-        assert_eq!(
-            idle_repaint_delay_for(View::Widget, &model, 252.0, now),
-            Some(next)
-        );
-        assert_eq!(idle_repaint_delay_for(View::Accounts, &model, 900.0, now), None);
+        assert_eq!(idle_repaint_delay_for(&model, 252.0, now), Some(next));
     }
 
     #[test]
@@ -3776,9 +3456,15 @@ mod tests {
         let add_form = crate::model::AccountForm::for_add(antigravity::PROVIDER, &[]);
         assert!(needs_antigravity_probe(&add_form, &[], &snapshots));
 
-        // Alias-only rename on an already-healthy AGY account does NOT probe.
+        // Alias-only or group-short-name-only rename on an already-healthy AGY account does NOT probe.
         let mut edit_form = crate::model::AccountForm::from_config(&config);
         edit_form.alias = "Work AGY".into();
+        edit_form.group_short_names = vec![crate::model::GroupShortName {
+            id: DisplayItemId::group(&config.account.id, "gemini"),
+            label: "Antigravity · Gemini".into(),
+            short_name: "Gem".into(),
+            default_short: "Agy-G".into(),
+        }];
         assert!(!needs_antigravity_probe(
             &edit_form,
             std::slice::from_ref(&config),

@@ -2,7 +2,7 @@ use std::{
     io::{self, Cursor},
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc, Arc,
     },
     thread,
@@ -29,6 +29,150 @@ use crate::{
 };
 
 const CALLBACK: u32 = WM_APP + 1;
+const FALLBACK_LANG_IDX: usize = 2; // English
+
+/// Menu item labels indexed by `Language::to_u8()`:
+/// `0=zh-CN, 1=zh-TW, 2=en, 3=ja, 4=ko, 5=ru, 6=de, 7=fr, 8=es, 9=pt-BR`.
+const MENU_LABELS: [[&str; 10]; 10] = [
+    // 0: zh-CN
+    [
+        "打开额度总览",
+        "打开悬浮窗",
+        "外观与设置",
+        "立即换主题",
+        "暂停或恢复动效",
+        "账号与数据源",
+        "悬浮窗纯显示 · 禁止按键唤醒",
+        "解除点击穿透",
+        "关闭窗口 · 回到托盘",
+        "退出 QuotaMochi",
+    ],
+    // 1: zh-TW
+    [
+        "開啟額度總覽",
+        "開啟懸浮窗",
+        "外觀與設定",
+        "立即切換主題",
+        "暫停或恢復動效",
+        "帳號與資料來源",
+        "懸浮窗純顯示 · 停用按鍵喚醒",
+        "解除點擊穿透",
+        "關閉視窗 · 收至系統匣",
+        "結束 QuotaMochi",
+    ],
+    // 2: en
+    [
+        "Open dashboard",
+        "Open widget",
+        "Appearance & settings",
+        "Rotate theme now",
+        "Pause or resume effects",
+        "Accounts & connections",
+        "Display only · Disable key wake",
+        "Disable click-through",
+        "Hide to tray",
+        "Quit QuotaMochi",
+    ],
+    // 3: ja
+    [
+        "ダッシュボードを開く",
+        "ウィジェットを開く",
+        "外観と設定",
+        "今すぐテーマを切り替え",
+        "エフェクトを一時停止 / 再開",
+        "アカウントと接続",
+        "表示専用 · キー復帰を無効化",
+        "クリックスルーを解除",
+        "トレイに格納",
+        "QuotaMochi を終了",
+    ],
+    // 4: ko
+    [
+        "대시보드 열기",
+        "위젯 열기",
+        "외관 및 설정",
+        "지금 테마 전환",
+        "효과 일시 중지 / 재개",
+        "계정 및 연결",
+        "표시 전용 · 키 깨우기 비활성화",
+        "클릭 통과 해제",
+        "트레이로 숨기기",
+        "QuotaMochi 종료",
+    ],
+    // 5: ru
+    [
+        "Открыть обзор квот",
+        "Открыть виджет",
+        "Внешний вид и настройки",
+        "Сменить тему сейчас",
+        "Пауза / возобновить эффекты",
+        "Аккаунты и источники",
+        "Только показ · без пробуждения",
+        "Отключить сквозные клики",
+        "Свернуть в трей",
+        "Выйти из QuotaMochi",
+    ],
+    // 6: de
+    [
+        "Übersicht öffnen",
+        "Widget öffnen",
+        "Darstellung & Einstellungen",
+        "Design jetzt wechseln",
+        "Effekte pausieren / fortsetzen",
+        "Konten & Verbindungen",
+        "Nur Anzeige · Tasten-Wecken aus",
+        "Klick-Durchlass deaktivieren",
+        "In den Infobereich minimieren",
+        "QuotaMochi beenden",
+    ],
+    // 7: fr
+    [
+        "Ouvrir le tableau de bord",
+        "Ouvrir le widget",
+        "Apparence et paramètres",
+        "Changer de thème maintenant",
+        "Suspendre ou reprendre les effets",
+        "Comptes et connexions",
+        "Affichage seul · Désactiver l'éveil",
+        "Désactiver le clic traversant",
+        "Réduire dans la zone de notification",
+        "Quitter QuotaMochi",
+    ],
+    // 8: es
+    [
+        "Abrir panel de cuotas",
+        "Abrir widget",
+        "Apariencia y ajustes",
+        "Cambiar tema ahora",
+        "Pausar o reanudar efectos",
+        "Cuentas y conexiones",
+        "Solo lectura · Sin activación por tecla",
+        "Desactivar clic transparente",
+        "Ocultar en la bandeja",
+        "Salir de QuotaMochi",
+    ],
+    // 9: pt-BR
+    [
+        "Abrir painel de cotas",
+        "Abrir widget",
+        "Aparência e configurações",
+        "Trocar tema agora",
+        "Pausar ou retomar efeitos",
+        "Contas e conexões",
+        "Somente exibição · Sem atalho",
+        "Desativar clique transparente",
+        "Ocultar na bandeja",
+        "Sair do QuotaMochi",
+    ],
+];
+
+/// Returns the 10 localized tray menu labels for `lang_idx` (`0..=9`),
+/// falling back cleanly to English (`2`) if out of range.
+pub fn menu_labels(lang_idx: u8) -> &'static [&'static str; 10] {
+    MENU_LABELS
+        .get(usize::from(lang_idx))
+        .unwrap_or(&MENU_LABELS[FALLBACK_LANG_IDX])
+}
 
 pub struct Tray {
     hwnd: HWND,
@@ -37,8 +181,12 @@ pub struct Tray {
 }
 
 impl Tray {
+    /// Starts the Windows notification-area tray icon thread.
+    ///
+    /// `language` holds the active `Language::to_u8()` index (`0=zh-CN .. 9=pt-BR`)
+    /// so language changes take effect immediately on the next right-click menu.
     pub fn start(
-        english: Arc<AtomicBool>,
+        language: Arc<AtomicU8>,
         send: impl Fn(Command) + Send + 'static,
     ) -> io::Result<Self> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(0);
@@ -47,7 +195,7 @@ impl Tray {
         let thread = thread::Builder::new()
             .name("quota-tray".into())
             .spawn(move || {
-                if let Err(error) = run_tray(&ready_tx, thread_attached, english, Box::new(send)) {
+                if let Err(error) = run_tray(&ready_tx, thread_attached, language, Box::new(send)) {
                     let _ = ready_tx.send(Err(error));
                 }
             })?;
@@ -85,13 +233,13 @@ struct TrayState {
     taskbar_created: u32,
     data: NOTIFYICONDATAW,
     attached: Arc<AtomicBool>,
-    english: Arc<AtomicBool>,
+    language: Arc<AtomicU8>,
 }
 
 fn run_tray(
     ready: &mpsc::SyncSender<io::Result<usize>>,
     attached: Arc<AtomicBool>,
-    english: Arc<AtomicBool>,
+    language: Arc<AtomicU8>,
     send: Box<dyn Fn(Command) + Send>,
 ) -> io::Result<()> {
     unsafe {
@@ -145,7 +293,7 @@ fn run_tray(
             taskbar_created,
             data,
             attached,
-            english,
+            language,
         };
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw mut state) as isize);
         if Shell_NotifyIconW(NIM_ADD, &state.data) != 0 {
@@ -192,7 +340,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             if let Some(state) = state.as_ref() {
                 let command = match l as u32 {
                     WM_LBUTTONUP => Some(Command::WebDashboard),
-                    WM_RBUTTONUP => popup(hwnd, state.english.load(Ordering::Relaxed)),
+                    WM_RBUTTONUP => popup(hwnd, state.language.load(Ordering::Relaxed)),
                     _ => None,
                 };
                 if let Some(command) = command {
@@ -205,53 +353,31 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
     }
 }
 
-unsafe fn popup(hwnd: HWND, english: bool) -> Option<Command> {
+unsafe fn popup(hwnd: HWND, lang_idx: u8) -> Option<Command> {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return None;
     }
-    let items = [
-        (
-            "打开额度总览",
-            "Open dashboard",
-            Command::WebDashboard,
-        ),
-        ("打开悬浮窗", "Open widget", Command::Show(View::Widget)),
-        (
-            "外观与设置",
-            "Appearance & settings",
-            Command::WebPage(View::WidgetSettings),
-        ),
-        ("立即换主题", "Rotate theme now", Command::RotateTheme),
-        ("暂停或恢复动效", "Pause or resume effects", Command::SnoozeBurn),
-        (
-            "账号与数据源",
-            "Accounts & connections",
-            Command::WebPage(View::Accounts),
-        ),
-        (
-            "悬浮窗纯显示 · 禁止按键唤醒",
-            "Display only · Disable key wake",
-            Command::LockClickThrough,
-        ),
-        (
-            "解除点击穿透",
-            "Disable click-through",
-            Command::DisableClickThrough,
-        ),
-        ("关闭窗口 · 回到托盘", "Hide to tray", Command::CloseWindow),
-        ("退出 QuotaMochi", "Quit QuotaMochi", Command::Quit),
+    let commands = [
+        Command::WebDashboard,
+        Command::Show(View::Widget),
+        Command::WebPage(View::WidgetSettings),
+        Command::RotateTheme,
+        Command::SnoozeBurn,
+        Command::WebPage(View::Accounts),
+        Command::LockClickThrough,
+        Command::DisableClickThrough,
+        Command::CloseWindow,
+        Command::Quit,
     ];
-    for (index, (zh, en, command)) in items.iter().enumerate() {
+    let labels = menu_labels(lang_idx);
+    for (index, (label, command)) in labels.iter().zip(&commands).enumerate() {
         if matches!(command, Command::Quit) {
             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
         }
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            index + 1,
-            wide(if english { en } else { zh }).as_ptr(),
-        );
+        // Escape `&` so Win32 AppendMenuW renders literal ampersands instead of mnemonics.
+        let escaped = label.replace('&', "&&");
+        AppendMenuW(menu, MF_STRING, index + 1, wide(escaped).as_ptr());
     }
     let mut cursor = POINT::default();
     GetCursorPos(&mut cursor);
@@ -266,10 +392,7 @@ unsafe fn popup(hwnd: HWND, english: bool) -> Option<Command> {
     );
     PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(menu);
-    items
-        .into_iter()
-        .nth((id as usize).wrapping_sub(1))
-        .map(|(_, _, command)| command)
+    commands.into_iter().nth((id as usize).wrapping_sub(1))
 }
 
 struct TrayIcon(HICON);
@@ -355,5 +478,40 @@ fn create_icon() -> io::Result<HICON> {
         };
         DeleteObject(color);
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_ten_tray_locales_are_populated_clean_and_fall_back_to_english() {
+        for idx in 0..10u8 {
+            let labels = menu_labels(idx);
+            assert!(
+                labels.iter().all(|label| !label.trim().is_empty()),
+                "empty label in lang {idx}"
+            );
+            assert!(labels[9].contains("QuotaMochi"), "missing app name in lang {idx}");
+        }
+        // Out-of-range index falls back to English (2).
+        assert_eq!(menu_labels(10), menu_labels(2));
+        assert_eq!(menu_labels(255), menu_labels(2));
+
+        // Zero CJK/Han leaks in non-CJK locales, and zero Han leaks in Korean.
+        for idx in [2u8, 5, 6, 7, 8, 9] {
+            for label in menu_labels(idx) {
+                let (han, kana, hangul) = crate::fonts::scan_scripts(label);
+                assert!(
+                    !han && !kana && !hangul,
+                    "unexpected CJK char in lang {idx}: {label}"
+                );
+            }
+        }
+        for label in menu_labels(4) {
+            let (han, kana, _) = crate::fonts::scan_scripts(label);
+            assert!(!han && !kana, "unexpected Han/Kana in ko: {label}");
+        }
     }
 }

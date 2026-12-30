@@ -95,6 +95,59 @@ fn min_time<T: Ord>(current: Option<T>, candidate: T) -> Option<T> {
     })
 }
 
+fn next_harness_delay(
+    poll_seconds: u64,
+    status: PoolSyncStatus,
+    failures: u8,
+    recorded_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    startup: bool,
+) -> Option<Duration> {
+    if status == PoolSyncStatus::AuthRequired {
+        return None;
+    }
+    let interval = poll_seconds.max(credits::MIN_CUSTOM_POOL_POLL_SECONDS);
+    if startup {
+        if let Some(at) = recorded_at {
+            let age = now.signed_duration_since(at).num_seconds();
+            if (0..interval as i64).contains(&age) {
+                let wait = ((interval as i64 - age) as u64).clamp(5, interval);
+                return Some(Duration::from_secs(wait));
+            }
+        }
+        return Some(Duration::from_secs(5));
+    }
+    match status {
+        PoolSyncStatus::AuthRequired => None,
+        PoolSyncStatus::Offline | PoolSyncStatus::ParseError => {
+            let shift = u32::from(failures.saturating_sub(1).min(2));
+            let cap = 3600u64.max(interval);
+            let secs = interval.saturating_mul(1u64 << shift).min(cap);
+            Some(Duration::from_secs(secs))
+        }
+        PoolSyncStatus::Idle | PoolSyncStatus::Synced | PoolSyncStatus::Cancelled => {
+            Some(Duration::from_secs(interval))
+        }
+    }
+}
+
+fn next_delay_for_spec(
+    spec: &credits::ResolvedPoolSpec,
+    status: PoolSyncStatus,
+    failures: u8,
+    recorded_at: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    startup: bool,
+) -> Option<Duration> {
+    if spec.harness.is_some() {
+        next_harness_delay(spec.poll_seconds, status, failures, recorded_at, now, startup)
+    } else if spec.supports_web_sync {
+        credits::next_sync_delay(status, failures, recorded_at, now, startup)
+    } else {
+        None
+    }
+}
+
 fn save_store(dir: &Path, store: &CreditPoolStore) -> Result<(), String> {
     write_atomic(&dir.join(STORE_FILE), |file| {
         serde_json::to_writer_pretty(file, store).map_err(io::Error::other)
@@ -192,11 +245,13 @@ impl Sync {
 
         let mut runtimes = BTreeMap::new();
         for (pool_id, stored) in &store.pools {
-            if stored.config.enabled
-                && credits::pool_descriptor(pool_id).is_some_and(|desc| desc.supports_web_sync)
-            {
+            let Some(spec) = credits::resolve_pool_spec(pool_id, &store) else {
+                continue;
+            };
+            if stored.config.enabled && (spec.supports_web_sync || spec.harness.is_some()) {
                 let recorded_at = stored.snapshot.as_ref().map(|snap| snap.recorded_at);
-                let next = credits::next_sync_delay(
+                let next = next_delay_for_spec(
+                    &spec,
                     PoolSyncStatus::Idle,
                     0,
                     recorded_at,
@@ -275,7 +330,9 @@ impl Sync {
         }
 
         for id in self.store.pools.keys() {
-            if !ids.iter().any(|existing| existing == id) {
+            if !ids.iter().any(|existing| existing == id)
+                && credits::resolve_pool_spec(id, &self.store).is_some()
+            {
                 ids.push(id.clone());
             }
         }
@@ -286,7 +343,8 @@ impl Sync {
         let default_state = PoolSyncState::default();
         self.ordered_pool_ids()
             .into_iter()
-            .map(|pool_id| {
+            .filter_map(|pool_id| {
+                let spec = credits::resolve_pool_spec(&pool_id, &self.store)?;
                 let stored = self.store.pools.get(&pool_id);
                 let config = stored
                     .map(|entry| entry.config.clone())
@@ -297,9 +355,14 @@ impl Sync {
                     .get(&pool_id)
                     .map(|rt| &rt.state)
                     .unwrap_or(&default_state);
-                let evaluated =
-                    credits::evaluate_pool(&pool_id, snapshot, Some(sync_state), now, local_today);
-                CreditPoolView::from_parts(evaluated, &config, sync_state)
+                let evaluated = credits::evaluate_pool_with_spec(
+                    &spec,
+                    snapshot,
+                    Some(sync_state),
+                    now,
+                    local_today,
+                );
+                Some(CreditPoolView::from_spec(&spec, evaluated, &config, sync_state))
             })
             .collect()
     }
@@ -345,7 +408,7 @@ impl Sync {
     ) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
         for rt in self.runtimes.values() {
-            if rt.job.is_some() || (has_visible_window && !is_demo) {
+            if rt.job.is_some() || rt.state.pending || (has_visible_window && !is_demo) {
                 if let Some(at) = rt.next {
                     earliest = min_time(earliest, at);
                 }
@@ -371,12 +434,16 @@ impl Sync {
         let mut earliest: Option<DateTime<Utc>> = None;
         let mut has_date_expiry = false;
 
-        for stored in self.store.pools.values() {
+        for (pool_id, stored) in &self.store.pools {
             let Some(snap) = &stored.snapshot else {
                 continue;
             };
             if snap.automatic {
-                let stale_at = snap.recorded_at + TimeDelta::seconds(CREDIT_STALE_AGE_SECS + 1);
+                let ttl_secs = credits::resolve_pool_spec(pool_id, &self.store)
+                    .and_then(|spec| i64::try_from(spec.ttl_seconds).ok())
+                    .filter(|&secs| secs > 0)
+                    .unwrap_or(CREDIT_STALE_AGE_SECS);
+                let stale_at = snap.recorded_at + TimeDelta::seconds(ttl_secs + 1);
                 if stale_at > now {
                     earliest = min_time(earliest, stale_at);
                 }
@@ -476,7 +543,10 @@ impl Sync {
                     remaining_minor,
                     lots,
                 };
-                match credits::aggregate_reader_ok(pool_id, &data, now) {
+                let aggregated = credits::resolve_pool_spec(pool_id, &self.store)
+                    .ok_or("UNKNOWN_CREDIT_POOL")
+                    .and_then(|spec| credits::aggregate_reader_ok_for(&spec, &data, now));
+                match aggregated {
                     Ok(snapshot) => {
                         let entry = self
                             .store
@@ -484,6 +554,7 @@ impl Sync {
                             .entry(pool_id.to_owned())
                             .or_insert_with(|| StoredCreditPool {
                                 config: default_config_for(pool_id),
+                                definition: None,
                                 snapshot: None,
                             });
                         let previous_snap = entry.snapshot.clone();
@@ -691,6 +762,196 @@ impl Sync {
         self.refresh_model(model, now, local_today);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn apply_harness_outcome(
+        &mut self,
+        dir: &Path,
+        model: &mut Model,
+        pool_id: &str,
+        outcome: Result<CreditPoolSnapshot, &'static str>,
+        now: DateTime<Utc>,
+        local_today: NaiveDate,
+        now_inst: Instant,
+    ) {
+        let Some(spec) = credits::resolve_pool_spec(pool_id, &self.store) else {
+            return;
+        };
+        let enabled = self.pool_enabled(pool_id);
+        if let Some(rt) = self.runtimes.get_mut(pool_id) {
+            rt.job = None;
+            rt.state.pending = false;
+            rt.prior_status = None;
+        }
+
+        match outcome {
+            Ok(snapshot) if snapshot.valid() && snapshot.pool_id == pool_id => {
+                let previous_snap = self
+                    .store
+                    .pools
+                    .get(pool_id)
+                    .and_then(|entry| entry.snapshot.clone());
+                let entry = self
+                    .store
+                    .pools
+                    .entry(pool_id.to_owned())
+                    .or_insert_with(|| StoredCreditPool {
+                        config: default_config_for(pool_id),
+                        definition: None,
+                        snapshot: None,
+                    });
+                entry.snapshot = Some(snapshot);
+
+                match save_store(dir, &self.store) {
+                    Ok(()) => {
+                        let rt = self.runtime_mut(pool_id);
+                        rt.state.status = PoolSyncStatus::Synced;
+                        rt.state.consecutive_failures = 0;
+                        rt.state.error = None;
+                        rt.state.last_attempt_at = Some(now);
+                        rt.next = enabled
+                            .then(|| {
+                                next_delay_for_spec(
+                                    &spec,
+                                    PoolSyncStatus::Synced,
+                                    0,
+                                    Some(now),
+                                    now,
+                                    false,
+                                )
+                            })
+                            .flatten()
+                            .map(|delay| now_inst + delay);
+                    }
+                    Err(err) => {
+                        if let Some(entry) = self.store.pools.get_mut(pool_id) {
+                            entry.snapshot = previous_snap;
+                        }
+                        let recorded_at = self.pool_recorded_at(pool_id);
+                        let rt = self.runtime_mut(pool_id);
+                        rt.state.status = PoolSyncStatus::Offline;
+                        rt.state.consecutive_failures =
+                            rt.state.consecutive_failures.saturating_add(1);
+                        rt.state.error = Some(err);
+                        rt.state.last_attempt_at = Some(now);
+                        let failures = rt.state.consecutive_failures;
+                        rt.next = enabled
+                            .then(|| {
+                                next_delay_for_spec(
+                                    &spec,
+                                    PoolSyncStatus::Offline,
+                                    failures,
+                                    recorded_at,
+                                    now,
+                                    false,
+                                )
+                            })
+                            .flatten()
+                            .map(|delay| now_inst + delay);
+                    }
+                }
+            }
+            Ok(_) | Err("invalid_response") => {
+                let recorded_at = self.pool_recorded_at(pool_id);
+                let rt = self.runtime_mut(pool_id);
+                rt.state.status = PoolSyncStatus::ParseError;
+                rt.state.consecutive_failures = rt.state.consecutive_failures.saturating_add(1);
+                rt.state.error = Some(
+                    i18n::text(
+                        "Harness 返回的积分数据格式无效，已保留上次记录。",
+                        "Custom harness returned invalid credit pool data. Keeping the last reading.",
+                    )
+                    .to_owned(),
+                );
+                rt.state.last_attempt_at = Some(now);
+                let failures = rt.state.consecutive_failures;
+                rt.next = enabled
+                    .then(|| {
+                        next_delay_for_spec(
+                            &spec,
+                            PoolSyncStatus::ParseError,
+                            failures,
+                            recorded_at,
+                            now,
+                            false,
+                        )
+                    })
+                    .flatten()
+                    .map(|delay| now_inst + delay);
+            }
+            Err("auth_required" | "credential_missing" | "credential_unavailable" | "forbidden") => {
+                let rt = self.runtime_mut(pool_id);
+                rt.state.status = PoolSyncStatus::AuthRequired;
+                rt.state.error = Some(
+                    i18n::text(
+                        "认证失效或缺少凭据，自动同步已暂停。",
+                        "Authentication failed or credentials are missing. Automatic sync is paused.",
+                    )
+                    .to_owned(),
+                );
+                rt.state.last_attempt_at = Some(now);
+                rt.next = None;
+            }
+            Err("timeout") => {
+                let recorded_at = self.pool_recorded_at(pool_id);
+                let rt = self.runtime_mut(pool_id);
+                rt.state.status = PoolSyncStatus::Offline;
+                rt.state.consecutive_failures = rt.state.consecutive_failures.saturating_add(1);
+                rt.state.error = Some(
+                    i18n::text(
+                        "读取超时，已保留上次记录，稍后将自动重试。",
+                        "Credit sync timed out. Keeping the last reading and will retry later.",
+                    )
+                    .to_owned(),
+                );
+                rt.state.last_attempt_at = Some(now);
+                let failures = rt.state.consecutive_failures;
+                rt.next = enabled
+                    .then(|| {
+                        next_delay_for_spec(
+                            &spec,
+                            PoolSyncStatus::Offline,
+                            failures,
+                            recorded_at,
+                            now,
+                            false,
+                        )
+                    })
+                    .flatten()
+                    .map(|delay| now_inst + delay);
+            }
+            Err(_) => {
+                let recorded_at = self.pool_recorded_at(pool_id);
+                let rt = self.runtime_mut(pool_id);
+                rt.state.status = PoolSyncStatus::Offline;
+                rt.state.consecutive_failures = rt.state.consecutive_failures.saturating_add(1);
+                rt.state.error = Some(
+                    i18n::text(
+                        "Harness 积分采集失败，已保留上次记录，稍后将自动重试。",
+                        "Custom harness credit sync failed. Keeping the last reading and will retry later.",
+                    )
+                    .to_owned(),
+                );
+                rt.state.last_attempt_at = Some(now);
+                let failures = rt.state.consecutive_failures;
+                rt.next = enabled
+                    .then(|| {
+                        next_delay_for_spec(
+                            &spec,
+                            PoolSyncStatus::Offline,
+                            failures,
+                            recorded_at,
+                            now,
+                            false,
+                        )
+                    })
+                    .flatten()
+                    .map(|delay| now_inst + delay);
+            }
+        }
+
+        self.refresh_model(model, now, local_today);
+    }
+
     fn cancel_sync_at(
         &mut self,
         model: &mut Model,
@@ -702,9 +963,7 @@ impl Sync {
         if model.is_demo() {
             return Err(demo_blocked_error());
         }
-        if credits::pool_descriptor(pool_id).is_none() && !self.store.pools.contains_key(pool_id) {
-            return Err(unknown_pool_error());
-        }
+        let spec = credits::resolve_pool_spec(pool_id, &self.store).ok_or_else(unknown_pool_error)?;
         let enabled = self.pool_enabled(pool_id);
         let recorded_at = self.pool_recorded_at(pool_id);
         let rt = self.runtime_mut(pool_id);
@@ -717,7 +976,8 @@ impl Sync {
             rt.state.status = PoolSyncStatus::Cancelled;
             rt.next = (enabled && !was_auth)
                 .then(|| {
-                    credits::next_sync_delay(
+                    next_delay_for_spec(
+                        &spec,
                         PoolSyncStatus::Cancelled,
                         rt.state.consecutive_failures,
                         recorded_at,
@@ -747,8 +1007,9 @@ impl Sync {
         if model.is_demo() {
             return Err(demo_blocked_error());
         }
-        let desc = credits::pool_descriptor(pool_id).ok_or_else(unknown_pool_error)?;
-        if enabled && !desc.supports_web_sync {
+        let spec = credits::resolve_pool_spec(pool_id, &self.store).ok_or_else(unknown_pool_error)?;
+        let supports_auto = spec.supports_web_sync || spec.harness.is_some();
+        if enabled && !supports_auto {
             return Err(i18n::text(
                 "此积分池仅支持手动记录，无需开启自动同步。",
                 "This credit pool uses manual recording and does not support automatic sync.",
@@ -756,8 +1017,8 @@ impl Sync {
             .to_owned());
         }
         let current_enabled = self.pool_enabled(pool_id);
-        if enabled && !current_enabled {
-            let has_session = resolve_owned_browser_dir(dir, desc.browser_dir)
+        if enabled && !current_enabled && spec.supports_web_sync {
+            let has_session = resolve_owned_browser_dir(dir, &spec.browser_dir)
                 .is_ok_and(|path| path.is_dir())
                 || self
                     .store
@@ -780,6 +1041,7 @@ impl Sync {
             .entry(pool_id.to_owned())
             .or_insert_with(|| StoredCreditPool {
                 config: default_config_for(pool_id),
+                definition: None,
                 snapshot: None,
             });
         let previous_cfg = entry.config.clone();
@@ -804,12 +1066,13 @@ impl Sync {
             rt.state.status = PoolSyncStatus::Idle;
             rt.state.consecutive_failures = 0;
         } else if !current_enabled {
-            rt.next = credits::next_sync_delay(
+            rt.next = next_delay_for_spec(
+                &spec,
                 PoolSyncStatus::Idle,
                 0,
                 recorded_at,
                 now,
-                false,
+                spec.harness.is_some(),
             )
             .map(|delay| now_inst + delay);
         }
@@ -834,7 +1097,7 @@ impl Sync {
         if model.is_demo() {
             return Err(demo_blocked_error());
         }
-        let desc = credits::pool_descriptor(pool_id).ok_or_else(unknown_pool_error)?;
+        let spec = credits::resolve_pool_spec(pool_id, &self.store).ok_or_else(unknown_pool_error)?;
         if self
             .runtimes
             .get(pool_id)
@@ -854,6 +1117,7 @@ impl Sync {
                 .entry(pool_id.to_owned())
                 .or_insert_with(|| StoredCreditPool {
                     config: default_config_for(pool_id),
+                    definition: None,
                     snapshot: None,
                 });
             let previous_snap = entry.snapshot.clone();
@@ -873,7 +1137,7 @@ impl Sync {
             return Ok(());
         }
 
-        if desc.supports_web_sync && self.pool_enabled(pool_id) {
+        if (spec.supports_web_sync || spec.harness.is_some()) && self.pool_enabled(pool_id) {
             return Err(i18n::text(
                 "自动同步已开启。如需手动记录，请先暂停自动同步。",
                 "Automatic sync is active. Pause automatic sync before saving a manual record.",
@@ -890,8 +1154,8 @@ impl Sync {
             );
         }
 
-        let snapshot = credits::build_manual_snapshot(
-            pool_id,
+        let snapshot = credits::build_manual_snapshot_for(
+            &spec,
             total_minor,
             remaining_minor,
             credit_lots,
@@ -979,6 +1243,7 @@ impl Sync {
             .entry(pool_id.to_owned())
             .or_insert_with(|| StoredCreditPool {
                 config: default_config_for(pool_id),
+                definition: None,
                 snapshot: None,
             });
         let previous_snap = entry.snapshot.clone();
@@ -1009,11 +1274,11 @@ impl Sync {
         if model.is_demo() {
             return Err(demo_blocked_error());
         }
-        let desc = credits::pool_descriptor(pool_id).ok_or_else(unknown_pool_error)?;
+        let spec = credits::resolve_pool_spec(pool_id, &self.store).ok_or_else(unknown_pool_error)?;
 
         let had_active_job = {
             let rt = self.runtime_mut(pool_id);
-            let active = rt.job.is_some() || rt.state.pending;
+            let active = rt.job.is_some();
             rt.generation = rt.generation.wrapping_add(1);
             rt.job = None;
             rt.next = None;
@@ -1027,7 +1292,7 @@ impl Sync {
             thread::sleep(Duration::from_millis(120));
         }
 
-        remove_owned_browser_dir(dir, desc.browser_dir)?;
+        remove_owned_browser_dir(dir, &spec.browser_dir)?;
 
         let entry = self
             .store
@@ -1035,6 +1300,7 @@ impl Sync {
             .entry(pool_id.to_owned())
             .or_insert_with(|| StoredCreditPool {
                 config: default_config_for(pool_id),
+                definition: None,
                 snapshot: None,
             });
         let previous = entry.clone();
@@ -1061,12 +1327,12 @@ impl Sync {
         model: &Model,
         pool_id: &str,
         interactive: bool,
-    ) -> Result<&'static credits::CreditPoolDescriptor, String> {
+    ) -> Result<credits::ResolvedPoolSpec, String> {
         if model.is_demo() {
             return Err(demo_blocked_error());
         }
-        let desc = credits::pool_descriptor(pool_id).ok_or_else(unknown_pool_error)?;
-        if !desc.supports_web_sync {
+        let spec = credits::resolve_pool_spec(pool_id, &self.store).ok_or_else(unknown_pool_error)?;
+        if !spec.supports_web_sync && spec.harness.is_none() {
             return Err(i18n::text(
                 "此积分池暂不支持网页自动同步，请使用手动记录。",
                 "This credit pool does not support automatic web sync yet. Use manual recording instead.",
@@ -1091,7 +1357,7 @@ impl Sync {
             )
             .to_owned());
         }
-        Ok(desc)
+        Ok(spec)
     }
 }
 
@@ -1336,9 +1602,52 @@ impl App {
     }
 
     pub(super) fn start_pool_sync(&mut self, pool_id: &str, interactive: bool) -> Result<(), String> {
-        let desc = self
+        let spec = self
             .grants
             .validate_start_sync(&self.model, pool_id, interactive)?;
+        if let Some(harness) = spec.harness.clone() {
+            let generation = {
+                let rt = self.grants.runtime_mut(&spec.pool_id);
+                rt.generation = rt.generation.wrapping_add(1);
+                rt.generation
+            };
+            let proxy = self.proxy.clone();
+            let pool_id_thread = spec.pool_id.clone();
+            let spec_thread = spec.clone();
+            thread::Builder::new()
+                .name("credit-harness".into())
+                .spawn(move || {
+                    let outcome = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|_| "runtime_unavailable")
+                        .and_then(|runtime| {
+                            runtime.block_on(quota_adapters::harness::fetch_credit_pool(
+                                &spec_thread,
+                                &harness,
+                                Utc::now(),
+                            ))
+                        });
+                    let _ =
+                        proxy.send_event(Event::CreditHarness(pool_id_thread, generation, outcome));
+                })
+                .map_err(|e| e.to_string())?;
+
+            let now_inst = Instant::now();
+            {
+                let rt = self.grants.runtime_mut(&spec.pool_id);
+                rt.prior_status = Some(rt.state.status);
+                rt.state.pending = true;
+                rt.state.error = None;
+                rt.job = None;
+                rt.next = Some(now_inst + Duration::from_secs(35));
+            }
+            self.grants
+                .refresh_model(&mut self.model, Utc::now(), Local::now().date_naive());
+            self.redraw();
+            return Ok(());
+        }
+
         let mut exe = std::env::current_exe().map_err(|e| e.to_string())?;
         exe.set_file_name(pipe::HOST_EXE);
         let mut command = crate::web_dashboard::host_command(exe);
@@ -1353,18 +1662,18 @@ impl App {
         })?;
         let request = CreditReaderRequest {
             profile_dir: self.profile_dir.clone(),
-            pool_id: desc.pool_id.to_owned(),
-            browser_dir: desc.browser_dir.to_owned(),
-            url: desc.console_url.to_owned(),
+            pool_id: spec.pool_id.clone(),
+            browser_dir: spec.browser_dir.clone(),
+            url: spec.console_url.clone(),
             interactive,
-            reader_id: desc.pool_id.to_owned(),
+            reader_id: spec.pool_id.clone(),
         };
         pipe::write_json(&mut child.stdin.take().unwrap(), &request).map_err(|e| e.to_string())?;
         let stdout = child.stdout.take().unwrap();
         let proxy = self.proxy.clone();
-        let pool_id_thread = desc.pool_id.to_owned();
+        let pool_id_thread = spec.pool_id.clone();
         let generation = {
-            let rt = self.grants.runtime_mut(desc.pool_id);
+            let rt = self.grants.runtime_mut(&spec.pool_id);
             rt.generation = rt.generation.wrapping_add(1);
             rt.generation
         };
@@ -1392,7 +1701,7 @@ impl App {
 
         let now_inst = Instant::now();
         {
-            let rt = self.grants.runtime_mut(desc.pool_id);
+            let rt = self.grants.runtime_mut(&spec.pool_id);
             rt.prior_status = Some(rt.state.status);
             rt.state.pending = true;
             rt.state.error = None;
@@ -1490,6 +1799,26 @@ impl App {
             Instant::now(),
         );
         self.sync_widget_size(false);
+        self.sync_widget_fonts();
+        self.redraw();
+    }
+
+    pub(super) fn finish_harness_pool_sync(
+        &mut self,
+        pool_id: &str,
+        outcome: Result<CreditPoolSnapshot, &'static str>,
+    ) {
+        self.grants.apply_harness_outcome(
+            &self.profile_dir,
+            &mut self.model,
+            pool_id,
+            outcome,
+            Utc::now(),
+            Local::now().date_naive(),
+            Instant::now(),
+        );
+        self.sync_widget_size(false);
+        self.sync_widget_fonts();
         self.redraw();
     }
 
@@ -1504,7 +1833,7 @@ impl App {
         let mut due_silent = Vec::new();
         for (pool_id, rt) in &self.grants.runtimes {
             if rt.next.is_some_and(|at| now_inst >= at) {
-                if rt.job.is_some() {
+                if rt.job.is_some() || rt.state.pending {
                     timed_out.push(pool_id.clone());
                 } else if visible && !demo {
                     due_silent.push(pool_id.clone());
@@ -1516,17 +1845,29 @@ impl App {
             if let Some(rt) = self.grants.runtimes.get_mut(&pool_id) {
                 rt.generation = rt.generation.wrapping_add(1);
             }
-            self.finish_pool_sync(&pool_id, CreditReaderOutcome::Timeout);
+            let is_harness = credits::resolve_pool_spec(&pool_id, &self.grants.store)
+                .is_some_and(|spec| spec.harness.is_some());
+            if is_harness {
+                self.finish_harness_pool_sync(&pool_id, Err("timeout"));
+            } else {
+                self.finish_pool_sync(&pool_id, CreditReaderOutcome::Timeout);
+            }
         }
 
         for pool_id in due_silent {
             if let Err(detail) = self.start_pool_sync(&pool_id, false) {
-                self.finish_pool_sync(
-                    &pool_id,
-                    CreditReaderOutcome::NetworkError {
-                        detail: Some(detail),
-                    },
-                );
+                let is_harness = credits::resolve_pool_spec(&pool_id, &self.grants.store)
+                    .is_some_and(|spec| spec.harness.is_some());
+                if is_harness {
+                    self.finish_harness_pool_sync(&pool_id, Err("harness_error"));
+                } else {
+                    self.finish_pool_sync(
+                        &pool_id,
+                        CreditReaderOutcome::NetworkError {
+                            detail: Some(detail),
+                        },
+                    );
+                }
             }
         }
 
@@ -2090,6 +2431,206 @@ mod tests {
             )
             .unwrap();
         assert!(reloaded_model.widget_credit_pools().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_credit_pool_with_file_harness_syncs_evaluates_and_preserves_cache_on_error() {
+        use quota_core::{
+            config::HarnessConfig,
+            credits::CustomCreditPoolDefinition,
+            Unit,
+        };
+
+        let dir = temp_profile("custom-harness-pool");
+        let now: DateTime<Utc> = "2026-12-29T12:00:00Z".parse().unwrap();
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let now_inst = Instant::now();
+
+        let harness_file = dir.join("acme-pool.json");
+        fs::write(
+            &harness_file,
+            serde_json::to_vec(&serde_json::json!({
+                "organization": "Acme Labs",
+                "lots": [
+                    {
+                        "lotId": "lot-1",
+                        "source": "grant",
+                        "totalMinor": 10000,
+                        "remainingMinor": 6400,
+                        "receivedOn": "2026-12-01",
+                        "expiresOn": "2027-01-15"
+                    }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let def = CustomCreditPoolDefinition {
+            pool_id: "acme-credits".into(),
+            provider: "acme".into(),
+            label: "Acme Credits".into(),
+            short_label: "AC".into(),
+            unit: Unit::Credit,
+            scale: 2,
+            console_url: Some("https://acme.example.com/billing".into()),
+            deduction_order: Some("Soonest expiry first".into()),
+            harness: Some(HarnessConfig::File {
+                path: harness_file.clone(),
+            }),
+            poll_seconds: 120,
+            ttl_seconds: 600,
+        };
+        let mut initial_store = CreditPoolStore::default();
+        initial_store.pools.insert(
+            "acme-credits".into(),
+            StoredCreditPool {
+                config: PoolSyncConfig {
+                    enabled: true,
+                    widget: true,
+                    region: None,
+                },
+                definition: Some(def.clone()),
+                snapshot: None,
+            },
+        );
+        save_store(&dir, &initial_store).unwrap();
+
+        let mut model = test_model();
+        let mut sync = Sync::load_at(&dir, &mut model, true, now, today, now_inst);
+
+        // Loaded custom pool exposes custom=true & has_harness=true and schedules 5s cold-start.
+        let view = model
+            .credit_pools
+            .iter()
+            .find(|p| p.pool_id == "acme-credits")
+            .unwrap();
+        assert!(view.custom);
+        assert!(view.has_harness);
+        assert!(view.enabled);
+        assert_eq!(
+            sync.runtimes["acme-credits"].next.unwrap().duration_since(now_inst),
+            Duration::from_secs(5)
+        );
+
+        // Fetch via real quota_adapters::harness::fetch_credit_pool and apply outcome.
+        let spec = sync.validate_start_sync(&model, "acme-credits", false).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let fetched = rt.block_on(quota_adapters::harness::fetch_credit_pool(
+            &spec,
+            spec.harness.as_ref().unwrap(),
+            now,
+        ));
+        sync.apply_harness_outcome(&dir, &mut model, "acme-credits", fetched, now, today, now_inst);
+
+        let view = model
+            .credit_pools
+            .iter()
+            .find(|p| p.pool_id == "acme-credits")
+            .unwrap();
+        assert_eq!(view.sync_status, PoolSyncStatus::Synced);
+        assert_eq!(view.remaining_minor, Some(6_400));
+        assert_eq!(view.remaining_text_en.as_deref(), Some("64 credits"));
+        assert_eq!(view.organization.as_deref(), Some("Acme Labs"));
+        assert_eq!(view.freshness, PoolFreshness::Fresh);
+        assert_eq!(model.widget_credit_pools().len(), 1);
+        assert_eq!(
+            sync.runtimes["acme-credits"].next.unwrap().duration_since(now_inst),
+            Duration::from_secs(120)
+        );
+
+        // Parse error preserves cached snapshot and applies exponential backoff (120s -> 240s).
+        let t1 = now_inst + Duration::from_secs(10);
+        sync.apply_harness_outcome(
+            &dir,
+            &mut model,
+            "acme-credits",
+            Err("invalid_response"),
+            now,
+            today,
+            t1,
+        );
+        let view = model
+            .credit_pools
+            .iter()
+            .find(|p| p.pool_id == "acme-credits")
+            .unwrap();
+        assert_eq!(view.sync_status, PoolSyncStatus::ParseError);
+        assert_eq!(view.remaining_minor, Some(6_400));
+        assert!(view.error.is_some());
+        assert_eq!(
+            sync.runtimes["acme-credits"].next.unwrap().duration_since(t1),
+            Duration::from_secs(120)
+        );
+
+        sync.apply_harness_outcome(
+            &dir,
+            &mut model,
+            "acme-credits",
+            Err("file_unavailable"),
+            now,
+            today,
+            t1,
+        );
+        assert_eq!(
+            sync.runtimes["acme-credits"].next.unwrap().duration_since(t1),
+            Duration::from_secs(240)
+        );
+
+        // AuthRequired pauses automatic polling (`next == None`) while preserving cached snapshot.
+        sync.apply_harness_outcome(
+            &dir,
+            &mut model,
+            "acme-credits",
+            Err("auth_required"),
+            now,
+            today,
+            t1,
+        );
+        assert_eq!(sync.runtimes["acme-credits"].next, None);
+        let view = model
+            .credit_pools
+            .iter()
+            .find(|p| p.pool_id == "acme-credits")
+            .unwrap();
+        assert_eq!(view.sync_status, PoolSyncStatus::AuthRequired);
+        assert_eq!(view.remaining_minor, Some(6_400));
+
+        // Disabling automatic sync allows manual recording, and disconnect keeps definition intact.
+        sync.configure_at(&dir, &mut model, "acme-credits", false, true, now, today, t1)
+            .unwrap();
+        sync.save_manual_at(
+            &dir,
+            &mut model,
+            "acme-credits",
+            Some(10_000),
+            Some(5_000),
+            Vec::new(),
+            false,
+            now,
+            today,
+        )
+        .unwrap();
+        let view = model
+            .credit_pools
+            .iter()
+            .find(|p| p.pool_id == "acme-credits")
+            .unwrap();
+        assert_eq!(view.remaining_minor, Some(5_000));
+        assert!(view.custom);
+
+        sync.disconnect_at(&dir, &mut model, "acme-credits", true, now, today)
+            .unwrap();
+        assert_eq!(
+            sync.store.pools["acme-credits"].definition.as_ref(),
+            Some(&def)
+        );
+        assert!(sync.store.pools["acme-credits"].snapshot.is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

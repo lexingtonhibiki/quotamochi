@@ -26,6 +26,15 @@ use windows_sys::Win32::{
     },
 };
 
+pub use crate::overlay::{present_layered_bgra, present_layered_bgra_in_place};
+
+const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+const DWMWA_BORDER_COLOR: u32 = 34;
+const DWMWCP_DONOTROUND: i32 = 1;
+const DWMWCP_ROUND: i32 = 2;
+const DWMWA_COLOR_NONE: i32 = 0xFFFF_FFFE_u32 as i32;
+const DWMWA_COLOR_DEFAULT: i32 = 0xFFFF_FFFF_u32 as i32;
+
 pub fn application_icon_rgba() -> Option<(Vec<u8>, u32, u32)> {
     let png = include_bytes!("../../../assets/icon.png");
     let mut decoder = png::Decoder::new(io::Cursor::new(png.as_slice()));
@@ -214,8 +223,94 @@ pub fn widget_menu(hwnd: HWND, entries: &[(&str, bool)]) -> Option<usize> {
     }
 }
 
+/// Switches `hwnd` cleanly between `UpdateLayeredWindow` per-pixel alpha mode
+/// (`per_pixel == true`) and standard `SetLayeredWindowAttributes` / GDI mode
+/// (`per_pixel == false`).
+///
+/// Windows forbids mixing `SetLayeredWindowAttributes` and `UpdateLayeredWindow`
+/// within the same `WS_EX_LAYERED` lifecycle, so this helper always strips
+/// `WS_EX_LAYERED` first to reset Win32's internal layered state before
+/// re-applying it for per-pixel alpha mode.
+pub fn set_layered_per_pixel_mode(hwnd: HWND, per_pixel: bool) -> bool {
+    let layered = WS_EX_LAYERED as isize;
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let stripped = old & !layered;
+        if (old & layered) != 0 {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, stripped);
+        }
+        let target = if per_pixel {
+            stripped | layered
+        } else {
+            stripped
+        };
+        if per_pixel {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, target);
+            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & layered) != layered {
+                return false;
+            }
+        } else if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & layered) != 0 {
+            return false;
+        }
+        SetWindowPos(
+            hwnd,
+            ptr::null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        true
+    }
+}
+
+/// Updates only `WS_EX_TRANSPARENT` on a `WS_EX_LAYERED` per-pixel window without
+/// calling `SetLayeredWindowAttributes` (which would break `UpdateLayeredWindow`).
+pub fn set_layered_click_through(hwnd: HWND, click_through: bool) -> bool {
+    let layered = WS_EX_LAYERED as isize;
+    let transparent = WS_EX_TRANSPARENT as isize;
+    unsafe {
+        let old = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let new = if click_through {
+            old | layered | transparent
+        } else {
+            (old | layered) & !transparent
+        };
+        if new != old {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new);
+            if (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & (layered | transparent))
+                != (new & (layered | transparent))
+            {
+                return false;
+            }
+            SetWindowPos(
+                hwnd,
+                ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED,
+            );
+        }
+        true
+    }
+}
+
 pub fn set_rounded_corners(hwnd: HWND) {
-    dwm_attribute(hwnd, 33, 2);
+    dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    dwm_attribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+}
+
+/// Disables Windows 11 DWM rounded corners & grey window border and clears any
+/// 1-bit `SetWindowRgn` clip so a per-pixel alpha Floating Orb renders cleanly.
+pub fn disable_rounded_corners(hwnd: HWND) {
+    dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND);
+    dwm_attribute(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE);
+    unsafe {
+        SetWindowRgn(hwnd, ptr::null_mut(), 1);
+    }
 }
 
 fn dwm_attribute(hwnd: HWND, attribute: u32, value: i32) {
@@ -446,6 +541,48 @@ pub fn write_bgra_top_down_png(
     })
 }
 
+/// Writes top-down premultiplied BGRA pixels to an alpha-preserving RGBA PNG.
+///
+/// Unpremultiplies RGB channels (`0 < a < 255`) into straight RGBA per the PNG
+/// specification so semi-transparent edges and shadows never gain dark fringes.
+pub fn write_bgra_alpha_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    bgra: &[u32],
+) -> io::Result<()> {
+    use std::io::Write;
+
+    validate_bgra(width, height, bgra)?;
+    write_atomic(path, |file| {
+        let mut encoder = png::Encoder::new(file, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().map_err(io::Error::other)?;
+        let mut stream = writer.stream_writer().map_err(io::Error::other)?;
+        let mut rgba = Vec::with_capacity(width as usize * 4);
+        for row in bgra.chunks_exact(width as usize) {
+            rgba.clear();
+            for pixel in row {
+                let [b, g, r, a] = pixel.to_le_bytes();
+                let unpremul = |c: u8| {
+                    if a == 0 {
+                        0
+                    } else if a == 255 {
+                        c
+                    } else {
+                        ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8
+                    }
+                };
+                rgba.extend_from_slice(&[unpremul(r), unpremul(g), unpremul(b), a]);
+            }
+            stream.write_all(&rgba)?;
+        }
+        stream.finish().map_err(io::Error::other)?;
+        writer.finish().map_err(io::Error::other)
+    })
+}
+
 fn validate_bgra(width: u32, height: u32, bgra: &[u32]) -> io::Result<()> {
     if !(1..=i32::MAX as u32).contains(&width)
         || !(1..=i32::MAX as u32).contains(&height)
@@ -533,5 +670,87 @@ mod tests {
         let mut rgba = [0; 8];
         reader.next_frame(&mut rgba).unwrap();
         assert_eq!(rgba, [0x12, 0x34, 0x56, 255, 0xab, 0xcd, 0xef, 255]);
+    }
+
+    #[test]
+    fn bgra_alpha_png_preserves_alpha_and_unpremultiplies_straight_rgba() {
+        let id = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "ai-quota-bgra-alpha-{}-{id}.png",
+            std::process::id()
+        ));
+        // Transparent pixel, 50%-alpha white premultiplied (128,128,128,128), opaque coral (240,96,64,255).
+        let pixels = [
+            u32::from_le_bytes([0, 0, 0, 0]),
+            u32::from_le_bytes([128, 128, 128, 128]),
+            u32::from_le_bytes([64, 96, 240, 255]),
+        ];
+        write_bgra_alpha_png(&path, 3, 1, &pixels).unwrap();
+        let png = fs::read(&path).unwrap();
+        fs::remove_file(path).unwrap();
+
+        let mut reader = png::Decoder::new(Cursor::new(png)).read_info().unwrap();
+        let mut rgba = [0; 12];
+        reader.next_frame(&mut rgba).unwrap();
+        assert_eq!(
+            rgba,
+            [0, 0, 0, 0, 255, 255, 255, 128, 240, 96, 64, 255]
+        );
+    }
+
+    #[test]
+    fn layered_per_pixel_mode_toggles_cleanly_between_lwa_and_ulw() {
+        struct TestWindow(HWND);
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let class = crate::wide("STATIC");
+        let window = TestWindow(unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                class.as_ptr(),
+                ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                72,
+                72,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null(),
+            )
+        });
+        assert!(!window.0.is_null());
+
+        // Start in rectangular LWA mode.
+        assert!(set_widget_input(window.0, false, 200));
+
+        // Transition to circular per-pixel alpha ULW mode.
+        disable_rounded_corners(window.0);
+        assert!(set_layered_per_pixel_mode(window.0, true));
+        let pixels = vec![u32::from_le_bytes([32, 64, 128, 192]); 72 * 72];
+        present_layered_bgra(window.0, 10, 10, 72, 72, &pixels, 230).unwrap();
+
+        // Click-through toggle in per-pixel mode must keep ULW working.
+        assert!(set_layered_click_through(window.0, true));
+        assert!(widget_click_through(window.0));
+        present_layered_bgra_in_place(window.0, 72, 72, &pixels, 120).unwrap();
+        assert!(set_layered_click_through(window.0, false));
+        assert!(!widget_click_through(window.0));
+
+        // Transition back to rectangular LWA mode.
+        assert!(set_layered_per_pixel_mode(window.0, false));
+        set_rounded_corners(window.0);
+        assert!(set_widget_input(window.0, false, 180));
+
+        // Transition to per-pixel ULW mode a second time (verifying no latched LWA glitch).
+        assert!(set_layered_per_pixel_mode(window.0, true));
+        present_layered_bgra(window.0, 20, 20, 72, 72, &pixels, 255).unwrap();
     }
 }

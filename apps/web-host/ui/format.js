@@ -18,6 +18,28 @@
   var DAY = 86400000;
   var MINUS = '\u2212';
 
+  function isZhLang(lang) {
+    if (!lang) return true;
+    var s = String(lang).trim().replace(/_/g, '-').toLowerCase();
+    return s === 'zh' || s === 'zh-cn' || s === 'zh-tw' || s === 'zh-hk' ||
+      s === 'zh-hans' || s === 'zh-hant';
+  }
+
+  function lookupT(key, lang, fallbackZh, fallbackEn) {
+    if (typeof window !== 'undefined' && window.QM && (window.QM.i18n || window.QM.I18N)) {
+      var QM = window.QM;
+      var code = QM.normalizeLang
+        ? QM.normalizeLang(lang != null ? lang : (QM.S && QM.S.lang))
+        : (lang || 'zh-CN');
+      var tbl = (QM.i18n && QM.i18n[code]) || (QM.I18N && QM.I18N[code]) ||
+        (code === 'zh-CN' && QM.i18n ? QM.i18n.zh : null);
+      if (tbl && tbl[key] != null) return tbl[key];
+      var enTbl = (QM.i18n && QM.i18n.en) || (QM.I18N && QM.I18N.en);
+      if (enTbl && enTbl[key] != null) return enTbl[key];
+    }
+    return isZhLang(lang) ? fallbackZh : fallbackEn;
+  }
+
   /* ---------- 时间 ---------- */
 
   /** 固定格式：<1h → 43m，<24h → 1h23m，≥24h → 6d15h。不显示秒。 */
@@ -36,26 +58,32 @@
     return d + 'd' + hh + 'h';
   }
 
-  /** 恢复时间：↻ 前缀；已到点显示「待刷新」。 */
+  /** 恢复时间：↻ 前缀；已到点使用 time.duePrefix（10 语种本地化）。 */
   function resetText(iso, now, lang) {
     if (!iso) return null;
     var at = Date.parse(iso);
     if (!isFinite(at)) return null;
     var left = at - now;
-    if (left <= 0) return lang === 'en' ? 'Due' : '待刷新';
+    if (left <= 0) return lookupT('time.duePrefix', lang, '到期', 'Due');
     return span(left);
   }
 
-  /** 绝对时间：悬停或聚焦时显示。 */
+  /** 绝对时间：悬停或聚焦时显示（10 语种星期名来自 time.weekdaysShort）。 */
   function absolute(iso, lang) {
     if (!iso) return '';
     var at = Date.parse(iso);
     if (!isFinite(at)) return '';
     var d = new Date(at);
-    var days = lang === 'en'
-      ? ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat']
-      : ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
-    return days[d.getDay()] + ' ' + clock(at) + (lang === 'en' ? ' reset' : ' 恢复');
+    var rawDays = lookupT(
+      'time.weekdaysShort',
+      lang,
+      '周日,周一,周二,周三,周四,周五,周六',
+      'Sun,Mon,Tue,Wed,Thu,Fri,Sat'
+    );
+    var days = String(rawDays).split(',');
+    var dayName = days[d.getDay()] || String(d.getDay());
+    var resetWord = lookupT('ledger.reset', lang, '恢复', 'Reset');
+    return dayName + ' ' + clock(at) + ' ' + resetWord;
   }
 
   function clock(ms) {
@@ -150,42 +178,65 @@
   /* 元信息行文案；为空时也保留占位（行高不塌）。 */
   function metaOf(input) {
     var state = input.state;
-    var w = input.window;
-    var lang = input.lang === 'en' ? 'en' : 'zh';
-    var t = function (zh, en) { return lang === 'en' ? en : zh; };
+    var lang = input.lang;
     var reset = input.resetText;
     var at = input.resetAt;
     switch (state) {
       case 'none':
-        return { text: t('无 ' + (input.key || ''), 'No ' + (input.key || '')), tone: 'muted' };
+        return {
+          text: lookupT('ledger.windowNone', lang, '无 {w}', 'No {w}').replace('{w}', input.key || ''),
+          tone: 'muted'
+        };
       case 'pending':
-        return { text: t('等待首次采样', 'Waiting for the first sample'), tone: 'muted' };
+        return { text: lookupT('state.pending', lang, '等待首次采样', 'Waiting for the first sample'), tone: 'muted' };
       case 'missing':
-        return { text: t('本次未返回', 'Not returned this time'), tone: 'muted' };
+        return { text: lookupT('state.missing', lang, '本次未返回', 'Not returned this time'), tone: 'muted' };
       case 'cached':
-        return { text: t('缓存 · ', 'Cached · ') + input.agoText, tone: 'muted' };
+        return { text: lookupT('state.cached', lang, '缓存', 'Cached') + ' · ' + input.agoText, tone: 'muted' };
       case 'stale':
-        return { text: t('数据过期 · ', 'Stale · ') + input.agoText, tone: 'muted' };
+        return { text: lookupT('state.stale', lang, '数据过期', 'Stale') + ' · ' + input.agoText, tone: 'muted' };
       case 'auth':
-        return { text: input.reason || t('需要重新授权', 'Re-authorization needed'), tone: 'critical' };
+        return {
+          text: input.reason || lookupT('state.auth', lang, '需要重新授权', 'Re-authorization needed'),
+          tone: 'critical'
+        };
       case 'exhausted':
-        return { text: t('已用尽', 'Used up') + (reset ? ' · ↻' + reset : ''), tone: 'critical' };
+        return {
+          text: lookupT('state.exhausted', lang, '已用尽', 'Used up') + (reset ? ' · ↻' + reset : ''),
+          tone: 'critical'
+        };
       default:
         break;
     }
-    if (!at && !reset) return { text: t('恢复时间未知', 'Reset time unknown'), tone: 'muted' };
+    if (!at && !reset) {
+      return { text: lookupT('state.unknownReset', lang, '恢复时间未知', 'Reset time unknown'), tone: 'muted' };
+    }
     if (input.forecastMin != null && input.resetMin != null && input.forecastMin < input.resetMin) {
-      return { text: '≈' + span(input.forecastMin * MIN) + ' ' + t('用尽', 'left'), tone: 'low' };
+      return {
+        text: '≈' + span(input.forecastMin * MIN) + ' · ' +
+          lookupT('ledger.forecastEarly', lang, '早于恢复', 'Before reset'),
+        tone: 'low'
+      };
     }
     return { text: '', tone: '' };
   }
 
   /** 账号错误原因（宿主只给 status，不给 problem 文本时不编造细节）。 */
   function accountReason(status, lang) {
-    var zh = { auth_expired: '登录失效', adapter_error: '采集失败', rate_limited: '请求限流' };
-    var en = { auth_expired: 'Sign-in expired', adapter_error: 'Collection failed', rate_limited: 'Rate limited' };
-    var table = lang === 'en' ? en : zh;
-    return table[status] || '';
+    if (status === 'auth_expired') {
+      return lookupT('acc.needAuth', lang, '登录失效', 'Sign-in expired');
+    }
+    if (status === 'adapter_error') {
+      return lookupT('acc.testFailed', lang, '采集失败', 'Collection failed');
+    }
+    if (status === 'rate_limited') {
+      var code = typeof window !== 'undefined' && window.QM && window.QM.normalizeLang
+        ? window.QM.normalizeLang(lang) : (isZhLang(lang) ? 'zh-CN' : 'en');
+      if (code === 'zh-CN') return '请求限流';
+      if (code === 'zh-TW') return '請求限流';
+      return 'Rate limited';
+    }
+    return '';
   }
 
   /**

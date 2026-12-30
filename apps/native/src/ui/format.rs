@@ -303,10 +303,7 @@ pub struct MetaInput<'a> {
 pub fn meta_of(input: MetaInput<'_>) -> Meta {
     use crate::i18n::text;
     match input.state {
-        WindowState::None => Meta::new(
-            crate::i18n::format!("无 {}", "No {}", input.window),
-            Tone::Muted,
-        ),
+        WindowState::None => Meta::new(crate::i18n::no_window(input.window), Tone::Muted),
         WindowState::Pending => Meta::new(
             text("等待首次采样", "Waiting for the first sample").to_owned(),
             Tone::Muted,
@@ -316,11 +313,11 @@ pub fn meta_of(input: MetaInput<'_>) -> Meta {
             Tone::Muted,
         ),
         WindowState::Cached => Meta::new(
-            crate::i18n::format!("缓存 · {}", "Cached · {}", input.ago.unwrap_or("—")),
+            crate::i18n::cached_ago(input.ago.unwrap_or("—")),
             Tone::Muted,
         ),
         WindowState::Stale => Meta::new(
-            crate::i18n::format!("数据过期 · {}", "Stale · {}", input.ago.unwrap_or("—")),
+            crate::i18n::stale_ago(input.ago.unwrap_or("—")),
             Tone::Muted,
         ),
         WindowState::Auth => Meta::new(
@@ -362,10 +359,7 @@ pub fn meta_of(input: MetaInput<'_>) -> Meta {
             if let (Some(forecast), Some(reset)) = (input.forecast_secs, input.reset_secs) {
                 if forecast > 0 && forecast < reset {
                     let left = span(forecast);
-                    return Meta::new(
-                        crate::i18n::format!("{APPROX}{left} 用尽", "{APPROX}{left} left"),
-                        Tone::Low,
-                    );
+                    return Meta::new(crate::i18n::approx_left(APPROX, &left), Tone::Low);
                 }
             }
             Meta::empty()
@@ -523,7 +517,7 @@ mod tests {
         let meter = ratio_meter(90.0, 3600, now);
         for status in [Status::AuthExpired, Status::AdapterError, Status::RateLimited] {
             account.status = status;
-            assert_eq!(account_reason(status).is_some(), true);
+            assert!(account_reason(status).is_some());
         }
         // The two that say nothing about the reading keep the placeholder.
         for status in [Status::AuthExpired, Status::AdapterError] {

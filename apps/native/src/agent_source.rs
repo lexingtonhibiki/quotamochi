@@ -7,22 +7,13 @@ use crate::{
 };
 
 pub const MAX_BYTES: usize = 32 * 1024;
-pub const EXAMPLE: &str = r#"{
+#[cfg(test)]
+const EXAMPLE: &str = r#"{
   "type": "quotamochi.source",
   "schemaVersion": 1,
   "account": {"id": "my-tool", "name": "My Agent", "provider": "my-tool"},
   "harness": {"kind": "file", "path": "C:/Tools/my-tool/usage.json"}
 }"#;
-
-pub fn instructions() -> String {
-    format!("{}\n\n{EXAMPLE}\n\n{}", i18n::text(
-        "请为 QuotaMochi 接入这个工具的用量。输出一份可粘贴的 JSON 配置，遵循下面示例。工具返回的数据须符合 QuotaSnapshot v1，且 account.id 和 account.provider 必须与配置一致。请用实际可访问的位置替换示例路径。",
-        "Connect this tool's usage to QuotaMochi. Return one pasteable JSON configuration using the example. The tool must return QuotaSnapshot v1, with account.id and account.provider matching this configuration. Replace the example path with an accessible location.",
-    ), i18n::text(
-        r#"也支持 {"kind":"http","url":"https://…","authHeaderEnv":"OPTIONAL_ENV_NAME"} 或 {"kind":"cli","executable":"C:/Tools/quota.exe","args":["--usage"]}。密钥留在系统或环境变量中。快照格式可通过 aqd source templates --json 查看。"#,
-        r#"Also supported: {"kind":"http","url":"https://…","authHeaderEnv":"OPTIONAL_ENV_NAME"} or {"kind":"cli","executable":"C:/Tools/quota.exe","args":["--usage"]}. Keep keys in system storage or environment variables. Use aqd source templates --json for the snapshot format."#,
-    ))
-}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

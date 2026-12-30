@@ -17,7 +17,6 @@ pub(crate) struct UsageTrend {
     pub points: Vec<(DateTime<Utc>, f64)>,
     pub recent_used: f64,
     pub recent_seconds: i64,
-    pub reset_at: Option<DateTime<Utc>>,
     pub exhaust_at: Option<DateTime<Utc>>,
     /// A projected endpoint before or at the reset, expressed as percent used.
     pub forecast: Option<(DateTime<Utc>, f64)>,
@@ -155,7 +154,6 @@ impl UsageHistory {
             points,
             recent_used,
             recent_seconds,
-            reset_at,
             exhaust_at,
             forecast,
         })

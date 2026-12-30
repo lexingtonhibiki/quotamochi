@@ -474,6 +474,7 @@ async fn command_code_reads_scoped_subscription_and_pay_as_you_go_credits() {
         candidate: &config,
         observation: Some(&observed),
         catalog: &catalog,
+        display_edits: &[],
         reset_history: true,
     };
     let (_, saved) = storage.edit_account_and_display(None, edit, false).unwrap();

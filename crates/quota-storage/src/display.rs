@@ -19,6 +19,7 @@ pub struct AccountEdit<'a> {
     pub candidate: &'a AccountConfig,
     pub observation: Option<&'a QuotaSnapshot>,
     pub catalog: &'a DisplayCatalog,
+    pub display_edits: &'a [DisplayEdit],
     pub reset_history: bool,
 }
 
@@ -69,7 +70,10 @@ impl Storage {
         }
         let candidate_json = encode(edit.candidate)?;
         let account_changed = stored_json.as_deref() != Some(candidate_json.as_str());
-        let display_changed = display.reconcile(edit.catalog);
+        let mut display_changed = display.reconcile(edit.catalog);
+        for display_edit in edit.display_edits {
+            display_changed |= display.apply(display_edit)?;
+        }
         let changed = account_changed || display_changed || edit.observation.is_some() || edit.reset_history;
         if changed {
             display.next_revision()?;
@@ -428,5 +432,101 @@ mod tests {
             .unwrap_err();
         assert_eq!(error, "quota database error (ConstraintViolation)");
         assert_eq!(storage.display_config().unwrap(), Some(original));
+    }
+
+    #[test]
+    fn account_edit_applies_short_alias_atomically_and_rolls_back_invalid_edit() {
+        use quota_core::{config::CredentialRef, Account};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut storage = Storage::open(dir.path()).unwrap();
+        let candidate = AccountConfig {
+            account: Account {
+                id: "cx".into(),
+                alias: "Work Codex".into(),
+                name: "Work Codex".into(),
+                provider: "codex".into(),
+            },
+            enabled: true,
+            credential: CredentialRef::LocalCodex,
+            harness: None,
+            base_url: None,
+            cli_path: None,
+            poll_seconds: 60,
+            ttl_seconds: 600,
+        };
+        let cat = DisplayCatalog::new(vec![group("cx", "main")]);
+        let item_id = DisplayItemId::group("cx", "main");
+        let set_short = [DisplayEdit::SetShortAlias {
+            item: item_id.clone(),
+            short_alias: Some("CX-Work".into()),
+        }];
+
+        let (display, changed) = storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous: None,
+                    candidate: &candidate,
+                    observation: None,
+                    catalog: &cat,
+                    display_edits: &set_short,
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(display.revision, 2);
+        assert_eq!(display.items[0].short_alias.as_deref(), Some("CX-Work"));
+        assert_eq!(storage.display_config().unwrap(), Some(display.clone()));
+
+        // Invalid short alias rolls back BOTH account change and display change atomically.
+        let mut renamed = candidate.clone();
+        renamed.account.alias = "Renamed Codex".into();
+        let invalid_short = [DisplayEdit::SetShortAlias {
+            item: item_id.clone(),
+            short_alias: Some("x".repeat(21)),
+        }];
+        let err = storage
+            .edit_account_and_display(
+                Some(display.revision),
+                AccountEdit {
+                    previous: Some(&candidate),
+                    candidate: &renamed,
+                    observation: None,
+                    catalog: &cat,
+                    display_edits: &invalid_short,
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap_err();
+        assert_eq!(err, "DISPLAY_SHORT_ALIAS_INVALID");
+        assert_eq!(storage.account_configs().unwrap()[0].account.alias, "Work Codex");
+        assert_eq!(storage.display_config().unwrap(), Some(display.clone()));
+
+        // Clearing short_alias without changing account commits cleanly in one revision bump.
+        let clear_short = [DisplayEdit::SetShortAlias {
+            item: item_id,
+            short_alias: Some("".into()),
+        }];
+        let (cleared, changed) = storage
+            .edit_account_and_display(
+                Some(display.revision),
+                AccountEdit {
+                    previous: Some(&candidate),
+                    candidate: &candidate,
+                    observation: None,
+                    catalog: &cat,
+                    display_edits: &clear_short,
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap();
+        assert!(changed);
+        assert_eq!(cleared.revision, display.revision + 1);
+        assert_eq!(cleared.items[0].short_alias, None);
     }
 }

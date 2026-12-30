@@ -1,0 +1,385 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to publish (e.g. v1.5.0); defaults to v<Cargo.toml version>'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Resolve Release Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract and validate version
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          version="$(python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
+          if not m:
+              raise SystemExit("Could not find [workspace.package] version in Cargo.toml")
+          print(m.group(1))
+          PY
+          )"
+          if [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+            if [ "$tag" != "v${version}" ]; then
+              echo "ERROR: git tag '$tag' does not match Cargo.toml version 'v${version}'" >&2
+              exit 1
+            fi
+          elif [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="v${version}"
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version=${version} tag=${tag}"
+
+  build-windows:
+    name: Package Windows x86_64
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.92.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows release binaries
+        run: cargo build --workspace --release --locked
+
+      - name: Package NSIS installer and portable zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & "$PWD\target\release\aqd.exe" --version
+          New-Item -ItemType Directory -Force -Path "$PWD\dist" | Out-Null
+
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            foreach ($cand in @(
+              'C:\Program Files (x86)\NSIS\makensis.exe',
+              'C:\Program Files\NSIS\makensis.exe'
+            )) {
+              if (Test-Path -LiteralPath $cand) { $makensis = $cand; break }
+            }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+
+          $setupOut = "$PWD\dist\QuotaMochi-$env:VERSION-windows-x86_64-setup.exe"
+          & $makensis /V3 /WX "/DOUTPUT_FILE=$setupOut" "$PWD\installer\ai-quota-native.nsi"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $stageName = "QuotaMochi-$env:VERSION-windows-x86_64-portable"
+          $stageDir = Join-Path "$PWD\dist" $stageName
+          if (Test-Path -LiteralPath $stageDir) { Remove-Item -Recurse -Force -LiteralPath $stageDir }
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -LiteralPath "$PWD\target\release\ai-quota-native.exe" -Destination $stageDir
+          Copy-Item -LiteralPath "$PWD\target\release\quotamochi-web-host.exe" -Destination $stageDir
+          Copy-Item -LiteralPath "$PWD\target\release\aqd.exe" -Destination $stageDir
+          Copy-Item -LiteralPath "$PWD\assets\icon.ico" -Destination $stageDir
+          Copy-Item -LiteralPath "$PWD\LICENSE" -Destination $stageDir
+          Copy-Item -LiteralPath "$PWD\NOTICE" -Destination $stageDir
+          Copy-Item -LiteralPath "$PWD\THIRD-PARTY-NOTICES.txt" -Destination $stageDir
+
+          $zipOut = "$PWD\dist\$stageName.zip"
+          if (Test-Path -LiteralPath $zipOut) { Remove-Item -Force -LiteralPath $zipOut }
+          Compress-Archive -Path $stageDir -DestinationPath $zipOut -CompressionLevel Optimal
+          Remove-Item -Recurse -Force -LiteralPath $stageDir
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: |
+            dist/QuotaMochi-${{ needs.prepare.outputs.version }}-windows-x86_64-setup.exe
+            dist/QuotaMochi-${{ needs.prepare.outputs.version }}-windows-x86_64-portable.zip
+          if-no-files-found: error
+
+  build-macos:
+    name: Package macOS (${{ matrix.arch_label }})
+    needs: prepare
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch_label: arm64
+          - target: x86_64-apple-darwin
+            arch_label: x86_64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.92.0 (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.target }}
+
+      - name: Build macOS desktop GUI and CLI
+        run: cargo build --release --locked --target ${{ matrix.target }} -p quotamochi-web-host -p aqd
+
+      - name: Package QuotaMochi.app and aqd CLI
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCH_LABEL: ${{ matrix.arch_label }}
+        run: |
+          set -euo pipefail
+          pkg_name="QuotaMochi-${VERSION}-macos-${ARCH_LABEL}"
+          stage="dist/${pkg_name}"
+          app="${stage}/QuotaMochi.app"
+          rm -rf "$stage" "dist/${pkg_name}.tar.gz"
+          mkdir -p "${app}/Contents/MacOS" "${app}/Contents/Resources"
+
+          cp "target/${TARGET}/release/quotamochi-web-host" "${app}/Contents/MacOS/QuotaMochi"
+          chmod 755 "${app}/Contents/MacOS/QuotaMochi"
+
+          icon_plist_entry=""
+          if command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && [ -f assets/icon.png ]; then
+            iconset="$(mktemp -d)/AppIcon.iconset"
+            mkdir -p "$iconset"
+            for sz in 16 32 128 256 512; do
+              sips -z "$sz" "$sz" assets/icon.png --out "${iconset}/icon_${sz}x${sz}.png" >/dev/null 2>&1 || true
+              sz2=$((sz * 2))
+              sips -z "$sz2" "$sz2" assets/icon.png --out "${iconset}/icon_${sz}x${sz}@2x.png" >/dev/null 2>&1 || true
+            done
+            if iconutil -c icns "$iconset" -o "${app}/Contents/Resources/AppIcon.icns" >/dev/null 2>&1; then
+              icon_plist_entry="$(printf '  <key>CFBundleIconFile</key>\n  <string>AppIcon</string>')"
+            fi
+          fi
+
+          cat > "${app}/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>QuotaMochi</string>
+            <key>CFBundleDisplayName</key>
+            <string>QuotaMochi</string>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.lexingtonhibiki.quotamochi</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleExecutable</key>
+            <string>QuotaMochi</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>11.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          ${icon_plist_entry}
+          </dict>
+          </plist>
+          EOF
+
+          cp "target/${TARGET}/release/aqd" "${stage}/aqd"
+          chmod 755 "${stage}/aqd"
+          cp LICENSE NOTICE THIRD-PARTY-NOTICES.txt "${stage}/"
+
+          cat > "${stage}/README.txt" <<EOF
+          QuotaMochi ${VERSION} for macOS (${ARCH_LABEL})
+          Drag QuotaMochi.app to /Applications to launch the desktop app.
+          Run ./aqd --help (or copy ./aqd to /usr/local/bin) for CLI & AI agent quota queries.
+          https://github.com/lexingtonhibiki/quotamochi
+          EOF
+
+          codesign --force --deep --sign - "${app}"
+          codesign --force --sign - "${stage}/aqd"
+
+          COPYFILE_DISABLE=1 tar --no-xattrs -C dist -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+          rm -rf "$stage"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.arch_label }}
+          path: dist/QuotaMochi-${{ needs.prepare.outputs.version }}-macos-${{ matrix.arch_label }}.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Package Linux x86_64
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK3 and WebKitGTK 4.1 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev
+
+      - name: Install Rust 1.92.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Linux desktop GUI and CLI
+        run: cargo build --release --locked -p quotamochi-web-host -p aqd
+
+      - name: Package Linux GUI, CLI, desktop entry, and install.sh
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ./target/release/aqd --version
+          pkg_name="QuotaMochi-${VERSION}-linux-x86_64"
+          stage="dist/${pkg_name}"
+          rm -rf "$stage" "dist/${pkg_name}.tar.gz"
+          mkdir -p "$stage"
+
+          cp target/release/quotamochi-web-host "${stage}/quotamochi"
+          cp target/release/aqd "${stage}/aqd"
+          chmod 755 "${stage}/quotamochi" "${stage}/aqd"
+          cp assets/icon.png "${stage}/icon.png"
+          cp LICENSE NOTICE THIRD-PARTY-NOTICES.txt "${stage}/"
+
+          cat > "${stage}/quotamochi.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=QuotaMochi
+          Comment=Local AI coding quota monitor and agent quota broker
+          Exec=quotamochi
+          Icon=quotamochi
+          Terminal=false
+          Categories=Development;Utility;
+          StartupNotify=true
+          EOF
+
+          cat > "${stage}/install.sh" <<'EOF'
+          #!/bin/sh
+          set -eu
+          SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+          BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+          APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+          ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/64x64/apps"
+
+          mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
+          install -m 755 "$SCRIPT_DIR/quotamochi" "$BIN_DIR/quotamochi"
+          install -m 755 "$SCRIPT_DIR/aqd" "$BIN_DIR/aqd"
+          install -m 644 "$SCRIPT_DIR/icon.png" "$ICON_DIR/quotamochi.png"
+          sed "s|^Exec=.*|Exec=$BIN_DIR/quotamochi|" "$SCRIPT_DIR/quotamochi.desktop" > "$APP_DIR/quotamochi.desktop"
+
+          echo "Installed quotamochi and aqd to $BIN_DIR"
+          echo "Ensure $BIN_DIR is in your PATH, then launch QuotaMochi or run: aqd --help"
+          EOF
+          chmod 755 "${stage}/install.sh"
+
+          cat > "${stage}/README.txt" <<EOF
+          QuotaMochi ${VERSION} for Linux x86-64
+          Run ./install.sh to install quotamochi (desktop GUI), aqd (CLI), and the desktop launcher into ~/.local.
+          Or run ./quotamochi directly (requires GTK3 + WebKitGTK 4.1) or ./aqd --help.
+          https://github.com/lexingtonhibiki/quotamochi
+          EOF
+
+          tar -C dist --owner=0 --group=0 -czf "dist/${pkg_name}.tar.gz" "${pkg_name}"
+          rm -rf "$stage"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/QuotaMochi-${{ needs.prepare.outputs.version }}-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release + SHA256SUMS
+    needs:
+      - prepare
+      - build-windows
+      - build-macos
+      - build-linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum \
+            QuotaMochi-*.exe \
+            QuotaMochi-*.zip \
+            QuotaMochi-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "QuotaMochi ${VERSION}" \
+              --generate-notes
+          fi

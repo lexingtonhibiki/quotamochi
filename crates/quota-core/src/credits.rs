@@ -8,11 +8,18 @@ use std::{
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{dashboard::OpenaiGrant, valid_id, Unit};
+use crate::{
+    config::{HarnessConfig, Language},
+    dashboard::OpenaiGrant,
+    valid_id, Unit,
+};
 
 pub const CREDIT_POOL_SCHEMA_VERSION: u8 = 1;
 pub const CREDIT_SYNC_INTERVAL_SECS: u64 = 900;
 pub const CREDIT_STALE_AGE_SECS: i64 = 30 * 60;
+pub const DEFAULT_CUSTOM_POOL_POLL_SECONDS: u64 = 300;
+pub const MIN_CUSTOM_POOL_POLL_SECONDS: u64 = 30;
+pub const DEFAULT_CUSTOM_POOL_TTL_SECONDS: u64 = 1800;
 const MAX_CLOCK_SKEW_SECS: i64 = 5 * 60;
 
 pub const OPENAI_CREDITS_POOL_ID: &str = "openai-credits";
@@ -111,6 +118,16 @@ pub fn pool_descriptor(pool_id: &str) -> Option<&'static CreditPoolDescriptor> {
 ///   (e.g. `2,450 积分` / `2,450 credits`), while preserving non-zero fractional digits
 ///   (e.g. `2,987.45 积分`).
 pub fn format_minor(minor: u64, scale: u8, unit: Unit, english: bool) -> String {
+    format_minor_lang(
+        minor,
+        scale,
+        unit,
+        if english { Language::En } else { Language::ZhCn },
+    )
+}
+
+/// Formats an exact integer minor-unit amount localized for any of the 10 supported UI languages.
+pub fn format_minor_lang(minor: u64, scale: u8, unit: Unit, lang: Language) -> String {
     let divisor = pow10(scale);
     let whole = minor / divisor;
     let frac = minor % divisor;
@@ -132,18 +149,31 @@ pub fn format_minor(minor: u64, scale: u8, unit: Unit, english: bool) -> String 
         Unit::Usd => format!("${num}"),
         Unit::Cny => format!("¥{num}"),
         Unit::Credit => {
-            if english {
-                format!("{num} credits")
-            } else {
-                format!("{num} 积分")
-            }
+            let suffix = match lang {
+                Language::ZhCn => "积分",
+                Language::ZhTw => "積分",
+                Language::En => "credits",
+                Language::Ja => "クレジット",
+                Language::Ko => "크레딧",
+                Language::Ru => "кред.",
+                Language::De => "Credits",
+                Language::Fr => "crédits",
+                Language::Es => "créditos",
+                Language::PtBr => "créditos",
+            };
+            format!("{num} {suffix}")
         }
         Unit::Request => {
-            if english {
-                format!("{num} req")
-            } else {
-                format!("{num} 次")
-            }
+            let suffix = match lang {
+                Language::ZhCn | Language::ZhTw => "次",
+                Language::En | Language::Fr | Language::PtBr => "req",
+                Language::Ja => "回",
+                Language::Ko => "회",
+                Language::Ru => "запр.",
+                Language::De => "Anfr.",
+                Language::Es => "sol.",
+            };
+            format!("{num} {suffix}")
         }
         Unit::Token => format!("{num} tokens"),
     }
@@ -473,10 +503,157 @@ pub struct EvaluatedCreditPool {
     pub lot_sum_mismatch: bool,
 }
 
+fn default_custom_pool_poll_seconds() -> u64 {
+    DEFAULT_CUSTOM_POOL_POLL_SECONDS
+}
+
+fn default_custom_pool_ttl_seconds() -> u64 {
+    DEFAULT_CUSTOM_POOL_TTL_SECONDS
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CustomCreditPoolDefinition {
+    pub pool_id: String,
+    pub provider: String,
+    pub label: String,
+    pub short_label: String,
+    pub unit: Unit,
+    pub scale: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deduction_order: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<HarnessConfig>,
+    #[serde(default = "default_custom_pool_poll_seconds")]
+    pub poll_seconds: u64,
+    #[serde(default = "default_custom_pool_ttl_seconds")]
+    pub ttl_seconds: u64,
+}
+
+impl CustomCreditPoolDefinition {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if pool_descriptor(&self.pool_id).is_some() {
+            return Err("BUILTIN_POOL_CONFLICT");
+        }
+        if !valid_id(&self.pool_id) || !valid_id(&self.provider) {
+            return Err("INVALID_CREDIT_POOL_IDENTITY");
+        }
+        if !valid_pool_text(&self.label, 96) {
+            return Err("INVALID_POOL_LABEL");
+        }
+        if !valid_pool_text(&self.short_label, 20) {
+            return Err("INVALID_POOL_SHORT_LABEL");
+        }
+        if self.scale > 9 {
+            return Err("INVALID_SCALE");
+        }
+        if let Some(url) = &self.console_url {
+            if !valid_https_url(url) {
+                return Err("INVALID_CONSOLE_URL");
+            }
+        }
+        if let Some(order) = &self.deduction_order {
+            if !valid_pool_text(order, 160) {
+                return Err("INVALID_DEDUCTION_ORDER");
+            }
+        }
+        if self.ttl_seconds == 0 {
+            return Err("INVALID_TTL_SECONDS");
+        }
+        if let Some(harness) = &self.harness {
+            if self.poll_seconds < MIN_CUSTOM_POOL_POLL_SECONDS {
+                return Err("INVALID_POLL_SECONDS");
+            }
+            validate_pool_harness(harness)?;
+        }
+        Ok(())
+    }
+
+    pub fn valid(&self) -> bool {
+        self.validate().is_ok()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPoolSpec {
+    pub pool_id: String,
+    pub provider: String,
+    pub label: String,
+    pub short_label: String,
+    pub unit: Unit,
+    pub scale: u8,
+    pub custom: bool,
+    pub supports_web_sync: bool,
+    pub browser_dir: String,
+    pub console_url: String,
+    pub deduction_order: Option<String>,
+    pub harness: Option<HarnessConfig>,
+    pub poll_seconds: u64,
+    pub ttl_seconds: u64,
+}
+
+impl From<&CreditPoolDescriptor> for ResolvedPoolSpec {
+    fn from(desc: &CreditPoolDescriptor) -> Self {
+        Self {
+            pool_id: desc.pool_id.to_owned(),
+            provider: desc.provider.to_owned(),
+            label: desc.label.to_owned(),
+            short_label: desc.short_label.to_owned(),
+            unit: desc.unit,
+            scale: desc.scale,
+            custom: false,
+            supports_web_sync: desc.supports_web_sync,
+            browser_dir: desc.browser_dir.to_owned(),
+            console_url: desc.console_url.to_owned(),
+            deduction_order: desc.deduction_order.map(str::to_owned),
+            harness: None,
+            poll_seconds: CREDIT_SYNC_INTERVAL_SECS,
+            ttl_seconds: CREDIT_STALE_AGE_SECS as u64,
+        }
+    }
+}
+
+impl From<&CustomCreditPoolDefinition> for ResolvedPoolSpec {
+    fn from(def: &CustomCreditPoolDefinition) -> Self {
+        Self {
+            pool_id: def.pool_id.clone(),
+            provider: def.provider.clone(),
+            label: def.label.clone(),
+            short_label: def.short_label.clone(),
+            unit: def.unit,
+            scale: def.scale,
+            custom: true,
+            supports_web_sync: false,
+            browser_dir: format!("credit-browsers/{}", def.pool_id),
+            console_url: def.console_url.clone().unwrap_or_default(),
+            deduction_order: def.deduction_order.clone(),
+            harness: def.harness.clone(),
+            poll_seconds: def.poll_seconds,
+            ttl_seconds: def.ttl_seconds,
+        }
+    }
+}
+
+pub fn resolve_pool_spec(pool_id: &str, store: &CreditPoolStore) -> Option<ResolvedPoolSpec> {
+    if let Some(desc) = pool_descriptor(pool_id) {
+        return Some(ResolvedPoolSpec::from(desc));
+    }
+    store
+        .pools
+        .get(pool_id)
+        .and_then(|entry| entry.definition.as_ref())
+        .filter(|def| def.pool_id == pool_id && def.valid())
+        .map(ResolvedPoolSpec::from)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct StoredCreditPool {
     pub config: PoolSyncConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<CustomCreditPoolDefinition>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<CreditPoolSnapshot>,
 }
@@ -593,9 +770,14 @@ pub fn hydrate_legacy_openai(
         }
     });
 
-    store
-        .pools
-        .insert(OPENAI_CREDITS_POOL_ID.into(), StoredCreditPool { config, snapshot });
+    store.pools.insert(
+        OPENAI_CREDITS_POOL_ID.into(),
+        StoredCreditPool {
+            config,
+            definition: None,
+            snapshot,
+        },
+    );
     true
 }
 
@@ -741,14 +923,25 @@ impl CreditReaderOutcome {
     }
 }
 
-/// Validates and aggregates a `CreditReaderOk` payload into a `CreditPoolSnapshot`,
-/// preserving every individual lot and using overflow-safe integer arithmetic.
+/// Validates and aggregates a `CreditReaderOk` payload into a `CreditPoolSnapshot` for a
+/// built-in pool, preserving every individual lot and using overflow-safe integer arithmetic.
 pub fn aggregate_reader_ok(
     pool_id: &str,
     data: &CreditReaderOk,
     now: DateTime<Utc>,
 ) -> Result<CreditPoolSnapshot, &'static str> {
     let desc = pool_descriptor(pool_id).ok_or("UNKNOWN_CREDIT_POOL")?;
+    let spec = ResolvedPoolSpec::from(desc);
+    aggregate_reader_ok_for(&spec, data, now)
+}
+
+/// Validates and aggregates a `CreditReaderOk` payload into a `CreditPoolSnapshot` for any
+/// resolved built-in or custom credit pool specification.
+pub fn aggregate_reader_ok_for(
+    spec: &ResolvedPoolSpec,
+    data: &CreditReaderOk,
+    now: DateTime<Utc>,
+) -> Result<CreditPoolSnapshot, &'static str> {
     let mut lots = Vec::with_capacity(data.lots.len());
     let mut sum_remaining: u64 = 0;
     let mut sum_total: Option<u64> = Some(0);
@@ -817,18 +1010,18 @@ pub fn aggregate_reader_ok(
 
     let snapshot = CreditPoolSnapshot {
         schema_version: CREDIT_POOL_SCHEMA_VERSION,
-        pool_id: desc.pool_id.into(),
-        provider: desc.provider.into(),
-        label: desc.label.into(),
-        short_label: desc.short_label.into(),
+        pool_id: spec.pool_id.clone(),
+        provider: spec.provider.clone(),
+        label: spec.label.clone(),
+        short_label: spec.short_label.clone(),
         organization: sanitize_text(data.organization.as_deref(), 64),
-        unit: desc.unit,
-        scale: desc.scale,
+        unit: spec.unit,
+        scale: spec.scale,
         automatic: true,
         total_minor,
         remaining_minor,
         lots,
-        deduction_order: desc.deduction_order.map(str::to_owned),
+        deduction_order: spec.deduction_order.clone(),
         recorded_at: now,
     };
     snapshot.validate()?;
@@ -845,6 +1038,19 @@ pub fn build_manual_snapshot(
     now: DateTime<Utc>,
 ) -> Result<CreditPoolSnapshot, &'static str> {
     let desc = pool_descriptor(pool_id).ok_or("UNKNOWN_CREDIT_POOL")?;
+    let spec = ResolvedPoolSpec::from(desc);
+    build_manual_snapshot_for(&spec, total_minor, remaining_minor, lots, organization, now)
+}
+
+/// Builds a validated manual `CreditPoolSnapshot` for any resolved built-in or custom pool spec.
+pub fn build_manual_snapshot_for(
+    spec: &ResolvedPoolSpec,
+    total_minor: Option<u64>,
+    remaining_minor: Option<u64>,
+    lots: Vec<CreditLot>,
+    organization: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<CreditPoolSnapshot, &'static str> {
     if remaining_minor.is_none() && lots.is_empty() {
         return Err("MISSING_AMOUNT");
     }
@@ -858,18 +1064,18 @@ pub fn build_manual_snapshot(
     }
     let snapshot = CreditPoolSnapshot {
         schema_version: CREDIT_POOL_SCHEMA_VERSION,
-        pool_id: desc.pool_id.into(),
-        provider: desc.provider.into(),
-        label: desc.label.into(),
-        short_label: desc.short_label.into(),
+        pool_id: spec.pool_id.clone(),
+        provider: spec.provider.clone(),
+        label: spec.label.clone(),
+        short_label: spec.short_label.clone(),
         organization: sanitize_text(organization.as_deref(), 64),
-        unit: desc.unit,
-        scale: desc.scale,
+        unit: spec.unit,
+        scale: spec.scale,
         automatic: false,
         total_minor,
         remaining_minor,
         lots,
-        deduction_order: desc.deduction_order.map(str::to_owned),
+        deduction_order: spec.deduction_order.clone(),
         recorded_at: now,
     };
     snapshot.validate()?;
@@ -920,41 +1126,70 @@ pub fn evaluate_pool(
     now: DateTime<Utc>,
     local_today: NaiveDate,
 ) -> EvaluatedCreditPool {
-    let desc = pool_descriptor(pool_id);
+    let spec = pool_descriptor(pool_id)
+        .map(ResolvedPoolSpec::from)
+        .unwrap_or_else(|| ResolvedPoolSpec {
+            pool_id: pool_id.to_owned(),
+            provider: snapshot
+                .map(|s| s.provider.clone())
+                .unwrap_or_else(|| pool_id.to_owned()),
+            label: snapshot
+                .map(|s| s.label.clone())
+                .unwrap_or_else(|| pool_id.to_owned()),
+            short_label: snapshot
+                .map(|s| s.short_label.clone())
+                .unwrap_or_else(|| {
+                    pool_id
+                        .chars()
+                        .take(2)
+                        .flat_map(char::to_uppercase)
+                        .collect()
+                }),
+            unit: snapshot.map(|s| s.unit).unwrap_or(Unit::Credit),
+            scale: snapshot.map(|s| s.scale).unwrap_or(0),
+            custom: true,
+            supports_web_sync: false,
+            browser_dir: format!("credit-browsers/{pool_id}"),
+            console_url: String::new(),
+            deduction_order: snapshot.and_then(|s| s.deduction_order.clone()),
+            harness: None,
+            poll_seconds: DEFAULT_CUSTOM_POOL_POLL_SECONDS,
+            ttl_seconds: CREDIT_STALE_AGE_SECS as u64,
+        });
+    evaluate_pool_with_spec(&spec, snapshot, sync_state, now, local_today)
+}
+
+/// Evaluates any resolved built-in or custom credit pool specification at fixed
+/// `(now, local_today)` respecting `spec.ttl_seconds`.
+pub fn evaluate_pool_with_spec(
+    spec: &ResolvedPoolSpec,
+    snapshot: Option<&CreditPoolSnapshot>,
+    sync_state: Option<&PoolSyncState>,
+    now: DateTime<Utc>,
+    local_today: NaiveDate,
+) -> EvaluatedCreditPool {
+    let pool_id = spec.pool_id.as_str();
     let provider = snapshot
         .map(|s| s.provider.clone())
-        .or_else(|| desc.map(|d| d.provider.to_owned()))
-        .unwrap_or_else(|| pool_id.to_owned());
+        .unwrap_or_else(|| spec.provider.clone());
     let label = snapshot
         .map(|s| s.label.clone())
-        .or_else(|| desc.map(|d| d.label.to_owned()))
-        .unwrap_or_else(|| pool_id.to_owned());
+        .unwrap_or_else(|| spec.label.clone());
     let short_label = snapshot
         .map(|s| s.short_label.clone())
-        .or_else(|| desc.map(|d| d.short_label.to_owned()))
-        .unwrap_or_else(|| {
-            pool_id
-                .chars()
-                .take(2)
-                .flat_map(char::to_uppercase)
-                .collect()
-        });
-    let unit = snapshot
-        .map(|s| s.unit)
-        .or_else(|| desc.map(|d| d.unit))
-        .unwrap_or(Unit::Credit);
-    let scale = snapshot
-        .map(|s| s.scale)
-        .or_else(|| desc.map(|d| d.scale))
-        .unwrap_or(0);
-    let supports_web_sync = desc.is_some_and(|d| d.supports_web_sync);
-    let console_url = desc.map(|d| d.console_url.to_owned()).unwrap_or_default();
-    let browser_dir = desc
-        .map(|d| d.browser_dir.to_owned())
-        .unwrap_or_else(|| format!("credit-browsers/{pool_id}"));
+        .unwrap_or_else(|| spec.short_label.clone());
+    let unit = snapshot.map(|s| s.unit).unwrap_or(spec.unit);
+    let scale = snapshot.map(|s| s.scale).unwrap_or(spec.scale);
+    let supports_web_sync = spec.supports_web_sync;
+    let console_url = spec.console_url.clone();
+    let browser_dir = spec.browser_dir.clone();
     let deduction_order = snapshot
         .and_then(|s| s.deduction_order.clone())
-        .or_else(|| desc.and_then(|d| d.deduction_order.map(str::to_owned)));
+        .or_else(|| spec.deduction_order.clone());
+    let stale_age_secs = i64::try_from(spec.ttl_seconds)
+        .ok()
+        .filter(|&secs| secs > 0)
+        .unwrap_or(CREDIT_STALE_AGE_SECS);
 
     let sync_offline = sync_state.is_some_and(|st| {
         matches!(
@@ -966,7 +1201,7 @@ pub fn evaluate_pool(
     let Some(snap) = snapshot else {
         let freshness = if sync_offline {
             PoolFreshness::StaleOffline
-        } else if supports_web_sync {
+        } else if supports_web_sync || spec.harness.is_some() {
             PoolFreshness::Fresh
         } else {
             PoolFreshness::Manual
@@ -1093,7 +1328,7 @@ pub fn evaluate_pool(
         PoolFreshness::Manual
     } else if sync_offline {
         PoolFreshness::StaleOffline
-    } else if now.signed_duration_since(snap.recorded_at).num_seconds() >= CREDIT_STALE_AGE_SECS
+    } else if now.signed_duration_since(snap.recorded_at).num_seconds() >= stale_age_secs
         || snap.recorded_at.signed_duration_since(now).num_seconds() > MAX_CLOCK_SKEW_SECS
     {
         PoolFreshness::StaleAge
@@ -1466,6 +1701,70 @@ pub(crate) fn sanitize_text(value: Option<&str>, max_chars: usize) -> Option<Str
         .take(max_chars)
         .collect();
     (!text.is_empty()).then_some(text)
+}
+
+fn valid_pool_text(text: &str, max_chars: usize) -> bool {
+    let trimmed = text.trim();
+    (1..=max_chars).contains(&trimmed.chars().count()) && !text.chars().any(char::is_control)
+}
+
+fn valid_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains('@')
+        && url.chars().count() <= 512
+        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
+fn valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn validate_pool_harness(harness: &HarnessConfig) -> Result<(), &'static str> {
+    match harness {
+        HarnessConfig::Cli { executable, .. } => {
+            if !executable.is_absolute() {
+                return Err("INVALID_HARNESS");
+            }
+        }
+        HarnessConfig::File { path } => {
+            if !path.is_absolute() {
+                return Err("INVALID_HARNESS");
+            }
+        }
+        HarnessConfig::Http {
+            url,
+            auth_header_env,
+        } => {
+            let Some((_, rest)) = url.split_once("://") else {
+                return Err("INVALID_HARNESS");
+            };
+            let scheme = &url[..url.len() - rest.len() - 3];
+            let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
+            if !matches!(scheme, "https" | "http")
+                || authority.is_empty()
+                || authority.contains('@')
+                || url.contains('#')
+                || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                return Err("INVALID_HARNESS");
+            }
+            if auth_header_env
+                .as_deref()
+                .is_some_and(|name| !valid_env_var_name(name))
+            {
+                return Err("INVALID_HARNESS");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2095,5 +2394,141 @@ mod tests {
         assert_eq!(eval_cn.scale, 0);
         assert_eq!(eval_cn.remaining_text_zh.as_deref(), Some("3,200 积分"));
         assert_eq!(eval_cn.remaining_text_en.as_deref(), Some("3,200 credits"));
+    }
+
+    #[test]
+    fn format_minor_lang_localizes_all_ten_languages_without_cjk_leaks() {
+        for lang in Language::ALL {
+            let credit = format_minor_lang(245000, 2, Unit::Credit, lang);
+            let req = format_minor_lang(50, 0, Unit::Request, lang);
+            assert!(credit.starts_with("2,450 "), "{lang:?}: {credit}");
+            assert!(req.starts_with("50 "), "{lang:?}: {req}");
+            assert_eq!(format_minor_lang(4250, 2, Unit::Usd, lang), "$42.50");
+            assert_eq!(format_minor_lang(2460, 2, Unit::Cny, lang), "¥24.60");
+            if matches!(
+                lang,
+                Language::En | Language::Ru | Language::De | Language::Fr | Language::Es | Language::PtBr
+            ) {
+                let has_cjk = |s: &str| {
+                    s.chars()
+                        .any(|c| ('\u{3000}'..='\u{9FFF}').contains(&c) || ('\u{AC00}'..='\u{D7AF}').contains(&c))
+                };
+                assert!(!has_cjk(&credit), "CJK leak in {lang:?}: {credit}");
+                assert!(!has_cjk(&req), "CJK leak in {lang:?}: {req}");
+            }
+        }
+        assert_eq!(
+            format_minor_lang(245000, 2, Unit::Credit, Language::ZhTw),
+            "2,450 積分"
+        );
+        assert_eq!(
+            format_minor_lang(245000, 2, Unit::Credit, Language::Ja),
+            "2,450 クレジット"
+        );
+        assert_eq!(
+            format_minor_lang(245000, 2, Unit::Credit, Language::Ko),
+            "2,450 크레딧"
+        );
+    }
+
+    #[test]
+    fn custom_credit_pool_definition_validates_resolves_and_evaluates_with_custom_ttl() {
+        let now = utc("2026-12-29T12:00:00Z");
+        let today = ymd(2026, 12, 29);
+
+        let def = CustomCreditPoolDefinition {
+            pool_id: "my-cloud-credits".into(),
+            provider: "my-cloud".into(),
+            label: "My Cloud Credits".into(),
+            short_label: "MCC".into(),
+            unit: Unit::Credit,
+            scale: 2,
+            console_url: Some("https://example.com/billing".into()),
+            deduction_order: Some("Expiring first".into()),
+            harness: Some(HarnessConfig::Http {
+                url: "https://example.com/credits.json".into(),
+                auth_header_env: Some("MY_CLOUD_AUTH".into()),
+            }),
+            poll_seconds: 120,
+            ttl_seconds: 600,
+        };
+        def.validate().unwrap();
+
+        // Reject builtin ID collision, invalid poll_seconds, invalid scale, invalid short label, and invalid harness.
+        let mut bad = def.clone();
+        bad.pool_id = OPENAI_CREDITS_POOL_ID.into();
+        assert_eq!(bad.validate(), Err("BUILTIN_POOL_CONFLICT"));
+
+        let mut bad_poll = def.clone();
+        bad_poll.poll_seconds = 10;
+        assert_eq!(bad_poll.validate(), Err("INVALID_POLL_SECONDS"));
+
+        let mut bad_scale = def.clone();
+        bad_scale.scale = 10;
+        assert_eq!(bad_scale.validate(), Err("INVALID_SCALE"));
+
+        let mut bad_short = def.clone();
+        bad_short.short_label = "x".repeat(21);
+        assert_eq!(bad_short.validate(), Err("INVALID_POOL_SHORT_LABEL"));
+
+        let mut bad_harness = def.clone();
+        bad_harness.harness = Some(HarnessConfig::Http {
+            url: "https://user:pass@example.com/credits.json".into(),
+            auth_header_env: None,
+        });
+        assert_eq!(bad_harness.validate(), Err("INVALID_HARNESS"));
+
+        // Store round-trip + backward compatibility with v1 JSON omitting `definition`.
+        let mut store = CreditPoolStore::default();
+        store.pools.insert(
+            def.pool_id.clone(),
+            StoredCreditPool {
+                config: PoolSyncConfig {
+                    enabled: true,
+                    widget: true,
+                    region: None,
+                },
+                definition: Some(def.clone()),
+                snapshot: None,
+            },
+        );
+        let wire = serde_json::to_string(&store).unwrap();
+        let restored: CreditPoolStore = serde_json::from_str(&wire).unwrap();
+        assert_eq!(restored, store);
+
+        let legacy_store_json = r#"{"schemaVersion":1,"pools":{"openai-credits":{"config":{"enabled":true,"widget":true}}}}"#;
+        let legacy_store: CreditPoolStore = serde_json::from_str(legacy_store_json).unwrap();
+        assert_eq!(legacy_store.pools[OPENAI_CREDITS_POOL_ID].definition, None);
+
+        let spec = resolve_pool_spec("my-cloud-credits", &store).unwrap();
+        assert!(spec.custom);
+        assert!(spec.harness.is_some());
+        assert_eq!(spec.ttl_seconds, 600);
+
+        let manual = build_manual_snapshot_for(&spec, Some(500000), Some(245050), vec![], None, now)
+            .unwrap();
+        assert_eq!(manual.pool_id, "my-cloud-credits");
+        assert!(!manual.automatic);
+
+        let auto = aggregate_reader_ok_for(
+            &spec,
+            &CreditReaderOk {
+                organization: Some("Cloud Team".into()),
+                total_minor: Some(500000),
+                remaining_minor: Some(245050),
+                lots: vec![],
+            },
+            now - TimeDelta::seconds(601),
+        )
+        .unwrap();
+        let eval_stale = evaluate_pool_with_spec(&spec, Some(&auto), None, now, today);
+        assert_eq!(eval_stale.freshness, PoolFreshness::StaleAge);
+        assert!(eval_stale.stale);
+
+        // Verify canonical credit-pool-snapshot.v1.schema.json parses as valid JSON.
+        let schema: serde_json::Value =
+            serde_json::from_str(include_str!("../../../contracts/credit-pool-snapshot.v1.schema.json"))
+                .unwrap();
+        assert_eq!(schema["title"], "CreditPoolSnapshot v1");
     }
 }

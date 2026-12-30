@@ -21,9 +21,15 @@ pub fn catalog(snapshots: &[QuotaSnapshot], config: &DisplayConfig) -> DisplayCa
             .filter(|entry| entry.id.account_id() == account_id);
         for entry in remembered {
             if !account_items.iter().any(|item| item.id == entry.id) {
-                if let Some((kind, meter_id)) = entry.id.scalar() {
+                if let Some((ScalarKind::Balance, meter_id)) = entry.id.scalar() {
                     if snapshot.meters.iter().all(|meter| meter.id != meter_id) {
-                        account_items.push(scalar_item(snapshot, kind, meter_id, meter_id, false));
+                        account_items.push(scalar_item(
+                            snapshot,
+                            ScalarKind::Balance,
+                            meter_id,
+                            meter_id,
+                            false,
+                        ));
                     }
                 }
             }
@@ -212,5 +218,121 @@ fn stock_short_label(snapshot: &QuotaSnapshot) -> Option<&'static str> {
         ("opendesign-local", "OpenDesign") => Some("OD"),
         ("deepseek-local", "本机 DeepSeek") => Some("DS"),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use quota_core::{
+        display::{resolve_display_items, DisplayEntry},
+        Account, Limit, Meter, Reset, Status,
+    };
+
+    fn codex_monthly_snapshot() -> QuotaSnapshot {
+        let now = Utc::now();
+        QuotaSnapshot {
+            schema_version: 1,
+            revision: 2,
+            account: Account {
+                id: "codex-local".into(),
+                provider: "codex".into(),
+                alias: "本机 Codex".into(),
+                name: "本机 Codex".into(),
+            },
+            source: Source::Live,
+            status: Status::Healthy,
+            observed_at: Some(now),
+            attempted_at: Some(now),
+            retry_at: None,
+            problem: None,
+            meters: vec![
+                Meter {
+                    id: "5h".into(),
+                    label: "5h".into(),
+                    kind: MeterKind::Rolling,
+                    limit: Limit::Ratio {
+                        remaining_percent: 82.0,
+                    },
+                    reset: Reset::Unknown,
+                },
+                Meter {
+                    id: "1m".into(),
+                    label: "1m".into(),
+                    kind: MeterKind::Periodic,
+                    limit: Limit::Ratio {
+                        remaining_percent: 65.0,
+                    },
+                    reset: Reset::Unknown,
+                },
+            ],
+            model_usage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn drops_vanished_legacy_other_entry_and_binds_1m_to_month_slot() {
+        let snapshot = codex_monthly_snapshot();
+        let legacy_other = DisplayItemId::meter("codex-local", ScalarKind::Other, "43200m");
+        let remembered_balance = DisplayItemId::meter("codex-local", ScalarKind::Balance, "credits");
+        let main_group = DisplayItemId::group("codex-local", "main");
+
+        let mut config = DisplayConfig {
+            revision: 1,
+            items: vec![
+                DisplayEntry {
+                    id: main_group.clone(),
+                    enabled: true,
+                    widget_enabled: true,
+                    alias: None,
+                    short_alias: None,
+                },
+                DisplayEntry {
+                    id: legacy_other.clone(),
+                    enabled: true,
+                    widget_enabled: true,
+                    alias: None,
+                    short_alias: None,
+                },
+                DisplayEntry {
+                    id: remembered_balance.clone(),
+                    enabled: false,
+                    widget_enabled: false,
+                    alias: None,
+                    short_alias: None,
+                },
+            ],
+            ..DisplayConfig::default()
+        };
+
+        let descriptions = catalog(std::slice::from_ref(&snapshot), &config);
+        descriptions.validate().unwrap();
+
+        // Vanished ScalarKind::Other ("43200m") is NOT resurrected as a phantom row.
+        assert!(
+            descriptions.items.iter().all(|item| item.id != legacy_other),
+            "legacy codex-local:other:43200m must be dropped once absent from snapshot.meters"
+        );
+        // Remembered ScalarKind::Balance ("credits") is still preserved cleanly.
+        assert!(descriptions
+            .items
+            .iter()
+            .any(|item| item.id == remembered_balance));
+
+        // Reconcile adds nothing new; resolve_display_items drops the vanished Other entry
+        // and binds "1m" cleanly to WindowKey::Month on the main group row.
+        assert!(!config.reconcile(&descriptions));
+
+        let rows = resolve_display_items(std::slice::from_ref(&snapshot), &descriptions, &config);
+        assert!(rows.iter().all(|row| row.item.id != legacy_other));
+        assert!(rows.iter().any(|row| row.item.id == remembered_balance));
+        let main_row = rows.iter().find(|row| row.item.id == main_group).unwrap();
+        assert_eq!(main_row.windows[0].map(|m| m.id.as_str()), Some("5h"));
+        assert!(main_row.windows[1].is_none());
+        assert_eq!(main_row.windows[2].map(|m| m.id.as_str()), Some("1m"));
+        assert!(rows
+            .iter()
+            .all(|row| !matches!(row.item.metric, DisplayMetric::Other { .. })));
     }
 }

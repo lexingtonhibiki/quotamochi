@@ -1,0 +1,10 @@
+name = "quotamochi"
+version = "0.1.0"
+defaultTargets = ["QuotaMochi", "qm-oracle"]
+
+[[lean_lib]]
+name = "QuotaMochi"
+
+[[lean_exe]]
+name = "qm-oracle"
+root = "Main"

@@ -1,10 +1,10 @@
 use super::*;
-use crate::model::AccountForm;
+use crate::{appearance::Background, model::AccountForm};
 use quota_core::{
     dashboard::{
         self as api, AccountDraft, AccountEditor, Action, Connection, Preference, ThemeAsset,
     },
-    display::{DisplayMetric, Placement, WindowKey},
+    display::{DisplayMetric, DisplayScope, Placement, WindowKey},
     format::{limit_text, percentage, provider_meta},
     Limit, ValueMode,
 };
@@ -136,6 +136,7 @@ fn state(model: &Model, web_editing: bool) -> api::State {
             .collect()
     };
     let mut provider_ids = quota_adapters::local::BUILTIN_PROVIDERS.to_vec();
+    provider_ids.push(quota_adapters::local::CLAUDE_CODE_PROVIDER);
     provider_ids.push("harness");
     for row in &accounts {
         if !provider_ids.contains(&row.account.provider.as_str()) {
@@ -148,7 +149,9 @@ fn state(model: &Model, web_editing: bool) -> api::State {
             let meta = provider_meta(id);
             let method = match id {
                 "opendesign" => api::ProviderMethod::Auth,
-                "codex" | "antigravity" => api::ProviderMethod::Local,
+                "codex" | "antigravity" | quota_adapters::local::CLAUDE_CODE_PROVIDER => {
+                    api::ProviderMethod::Local
+                }
                 "opencode-go" | "deepseek" | "command-code" => api::ProviderMethod::Key,
                 _ => api::ProviderMethod::Custom,
             };
@@ -156,6 +159,7 @@ fn state(model: &Model, web_editing: bool) -> api::State {
                 id: id.into(),
                 name: meta.name,
                 code: meta.glyph,
+                color: meta.color.into(),
                 method,
                 help: provider_help(id).is_some(),
             }
@@ -263,11 +267,7 @@ fn state(model: &Model, web_editing: bool) -> api::State {
             },
         },
         prefs: api::Preferences {
-            language: if prefs.language == Language::English {
-                api::UiLanguage::English
-            } else {
-                api::UiLanguage::Chinese
-            },
+            language: prefs.language,
             pinned: prefs.pinned,
             snap_enabled: prefs.snap_enabled,
             edge_auto_hide: !prefs.keep_expanded_at_edge,
@@ -286,7 +286,27 @@ fn state(model: &Model, web_editing: bool) -> api::State {
                     api::UpdateStatus::Available(release.tag.clone())
                 }
                 updates::Status::Checked(_) => api::UpdateStatus::Current,
-                updates::Status::Error(message) => api::UpdateStatus::Error((*message).into()),
+                updates::Status::Downloading {
+                    release,
+                    downloaded,
+                    total,
+                } => api::UpdateStatus::Downloading(api::UpdateDownload {
+                    tag: release.tag.clone(),
+                    downloaded: *downloaded,
+                    total: *total,
+                }),
+                updates::Status::Verifying(release) => {
+                    api::UpdateStatus::Verifying(release.tag.clone())
+                }
+                updates::Status::Ready { release, .. } => {
+                    api::UpdateStatus::Ready(release.tag.clone())
+                }
+                updates::Status::Installing(release) => {
+                    api::UpdateStatus::Installing(release.tag.clone())
+                }
+                updates::Status::Error { error, .. } => {
+                    api::UpdateStatus::Error(error.message(prefs.language).into())
+                }
             },
         },
     }
@@ -344,6 +364,13 @@ fn account_status(
     }
 }
 
+fn release_page_url(status: &updates::Status) -> String {
+    status
+        .available_release()
+        .map(|release| release.url.clone())
+        .unwrap_or_else(|| format!("https://github.com/{}/releases", updates::release_repository()))
+}
+
 fn provider_help(provider: &str) -> Option<&'static str> {
     Some(match provider {
         "opencode-go" => "https://opencode.ai/console",
@@ -357,6 +384,9 @@ fn provider_help(provider: &str) -> Option<&'static str> {
         "deepseek" => "https://platform.deepseek.com/api_keys",
         "command-code" => "https://commandcode.ai/studio/",
         "antigravity" => "https://antigravity.google/docs/getting-started?tab=cli",
+        quota_adapters::local::CLAUDE_CODE_PROVIDER => {
+            "https://docs.anthropic.com/en/docs/claude-code/statusline"
+        }
         _ => return None,
     })
 }
@@ -367,6 +397,9 @@ fn editor(form: &AccountForm, has_saved_credential: bool) -> AccountEditor {
         id: form.id.clone(),
         alias: form.alias.clone(),
         name: form.name.clone(),
+        short_name: form.short_name.clone(),
+        short_name_default: form.short_name_default.clone(),
+        group_short_names: form.group_short_names.clone(),
         provider: form.provider.clone(),
         custom_provider: form.custom_provider.clone(),
         enabled: form.enabled,
@@ -388,7 +421,9 @@ fn editor(form: &AccountForm, has_saved_credential: bool) -> AccountEditor {
 }
 
 fn is_known_editor(provider: &str) -> bool {
-    provider == "harness" || quota_adapters::local::BUILTIN_PROVIDERS.contains(&provider)
+    provider == "harness"
+        || provider == quota_adapters::local::CLAUDE_CODE_PROVIDER
+        || quota_adapters::local::BUILTIN_PROVIDERS.contains(&provider)
 }
 
 fn response(value: impl Serialize) -> Result<Value, String> {
@@ -419,8 +454,10 @@ impl App {
     ) -> Result<AccountEditor, String> {
         if let Some(id) = account_id {
             let config = self.editor_from_id(id)?;
+            let mut form = AccountForm::from_config(config);
+            self.model.populate_editor_short_names(&mut form, Some(id));
             return Ok(editor(
-                &AccountForm::from_config(config),
+                &form,
                 matches!(config.credential, CredentialRef::WindowsCredential { .. }),
             ));
         }
@@ -431,6 +468,7 @@ impl App {
         if let Some(name) = quota_adapters::local::default_key_env(provider) {
             form.cred_env_var = name.into();
         }
+        self.model.populate_editor_short_names(&mut form, None);
         Ok(editor(&form, false))
     }
 
@@ -472,6 +510,25 @@ impl App {
         form.open = true;
         form.alias = fields.alias;
         form.name = fields.name;
+        if !fields.group_short_names.is_empty() {
+            for group in &fields.group_short_names {
+                crate::model::validate_short_name(&group.short_name)?;
+                if let Some(editing_id) = form.editing_id.as_deref() {
+                    if !group.id.is_valid() || group.id.account_id() != editing_id {
+                        return Err(i18n::text(
+                            "短名对应的分组无效。",
+                            "Invalid group identifier for short name.",
+                        )
+                        .into());
+                    }
+                }
+            }
+        } else {
+            crate::model::validate_short_name(&fields.short_name)?;
+        }
+        form.short_name = fields.short_name;
+        form.short_name_default = fields.short_name_default;
+        form.group_short_names = fields.group_short_names;
         form.enabled = fields.enabled;
         form.poll_seconds = fields.poll_seconds;
         form.ttl_seconds = fields.ttl_seconds;
@@ -525,7 +582,7 @@ impl App {
                     let rows = resolve_display_items(&snapshots, &catalog, self.model.active_display_config())
                         .into_iter().filter(|row| row.visible_in_widget()).count().min(14) as u32;
                     w.height = if layout == Narrow { 28 + rows * 22 } else { 40 + rows * 46 };
-                    w.height = w.height.clamp(88, 360);
+                    w.height = w.height.clamp(88, crate::appearance::WIDGET_MAX.1);
                 }
             }
             Preference::WidgetScale(value) => look.widget.scale = value,
@@ -551,12 +608,7 @@ impl App {
                     .ok_or_else(|| "No background configured".to_owned())?;
                 background.opacity = value;
             }
-            Preference::Language(lang) => {
-                return self.set_language(match lang {
-                    api::UiLanguage::English => Language::English,
-                    api::UiLanguage::Chinese => Language::Chinese,
-                })
-            }
+            Preference::Language(lang) => return self.set_language(lang),
             Preference::Pinned(value) => prefs.pinned = value,
             Preference::SnapEnabled(value) => prefs.snap_enabled = value,
             Preference::EdgeAutoHide(value) => prefs.keep_expanded_at_edge = !value,
@@ -570,7 +622,9 @@ impl App {
                 let settings = updates::Settings {
                     check_on_startup: value,
                 };
-                settings.save(&self.profile_dir)?;
+                settings
+                    .save(&self.profile_dir)
+                    .map_err(|err| err.message(self.model.prefs.language).to_owned())?;
                 self.model.updates.settings = settings;
                 return Ok(());
             }
@@ -603,11 +657,7 @@ impl App {
             let pinned_changed = prefs.pinned != self.model.prefs.pinned;
             self.commit_theme(self.model.theme.clone(), prefs, false)?;
             if pinned_changed {
-                if let Some(active) = self
-                    .active
-                    .as_ref()
-                    .filter(|active| active.view == View::Widget)
-                {
+                if let Some(active) = &self.active {
                     active.renderer.set_pin(self.model.pinned);
                 }
             }
@@ -750,8 +800,7 @@ impl App {
                 if let Some(ball) = ball {
                     self.set_widget_ball(ball)?;
                 }
-                self.widget_guide_seen = true;
-                self.show(event_loop, View::Widget)?;
+                self.show_widget(event_loop)?;
             }
             Action::SetDisplay {
                 id,
@@ -791,6 +840,29 @@ impl App {
                     &DisplayEdit::Move {
                         item: id,
                         anchor,
+                        placement,
+                    },
+                );
+                if let Some(error) = &self.model.display_notice {
+                    return Err(error.clone());
+                }
+            }
+            Action::MoveAccount {
+                account_id,
+                anchor_account_id,
+                before,
+                revision,
+            } => {
+                let placement = if before {
+                    Placement::Before
+                } else {
+                    Placement::After
+                };
+                self.edit_display(
+                    revision,
+                    &DisplayEdit::MoveAccount {
+                        account_id,
+                        anchor_account_id,
                         placement,
                     },
                 );
@@ -931,19 +1003,34 @@ impl App {
             }
             Action::SetDemo { enabled } => self.set_demo(enabled),
             Action::CheckRelease => self.check_release(),
+            Action::DownloadUpdate => self.download_update(event_loop)?,
+            Action::CancelUpdate => self.cancel_update(),
+            Action::InstallUpdate => self.install_update(event_loop)?,
             Action::OpenProject => self.open_dashboard_link(&format!(
                 "https://github.com/{}",
                 updates::release_repository()
             ))?,
+            Action::OpenDataDir => self.open_data_dir()?,
             Action::OpenRelease => {
-                if let updates::Status::Checked(release) = &self.model.updates.status {
-                    self.open_dashboard_link(&release.url)?;
-                }
+                let url = release_page_url(&self.model.updates.status);
+                self.open_dashboard_link(&url)?;
             }
             Action::ThemeFile { asset, export } => self.web_theme_file(asset, export)?,
         }
         self.redraw();
         Ok(Value::Null)
+    }
+
+    fn open_data_dir(&self) -> Result<(), String> {
+        dialog::open_directory(self.web_owner(), &self.profile_dir)
+            .then_some(())
+            .ok_or_else(|| {
+                i18n::text(
+                    "无法打开本机配置目录。",
+                    "Could not open the local profile folder.",
+                )
+                .into()
+            })
     }
 
     fn open_dashboard_link(&self, url: &str) -> Result<(), String> {
@@ -1099,5 +1186,232 @@ mod tests {
             provider_help("trae-cn-credits"),
             Some("https://www.trae.cn/dashboard")
         );
+    }
+
+    #[test]
+    fn state_projects_all_updater_status_variants_cleanly() {
+        let mut model = Model::for_test();
+        let release = quota_adapters::releases::Release {
+            tag: "v1.4.1".into(),
+            url: "https://github.com/example/QuotaMochi/releases/tag/v1.4.1".into(),
+            update_available: true,
+        };
+
+        model.updates.status = updates::Status::Downloading {
+            release: release.clone(),
+            downloaded: 1_048_576,
+            total: Some(3_670_016),
+        };
+        let v = serde_json::to_value(state(&model, false).updates.status).unwrap();
+        assert_eq!(
+            v,
+            json!({"kind": "downloading", "value": {"tag": "v1.4.1", "downloaded": 1_048_576, "total": 3_670_016}})
+        );
+
+        model.updates.status = updates::Status::Verifying(release.clone());
+        assert_eq!(
+            serde_json::to_value(state(&model, false).updates.status).unwrap(),
+            json!({"kind": "verifying", "value": "v1.4.1"})
+        );
+
+        model.updates.status = updates::Status::Ready {
+            release: release.clone(),
+            installer: PathBuf::from(r"C:\Temp\setup.exe"),
+        };
+        assert_eq!(
+            serde_json::to_value(state(&model, false).updates.status).unwrap(),
+            json!({"kind": "ready", "value": "v1.4.1"})
+        );
+
+        model.updates.status = updates::Status::Installing(release.clone());
+        assert_eq!(
+            serde_json::to_value(state(&model, false).updates.status).unwrap(),
+            json!({"kind": "installing", "value": "v1.4.1"})
+        );
+
+        model.updates.status = updates::Status::Error {
+            release: Some(release.clone()),
+            error: updates::UpdateError::Check(quota_adapters::releases::CheckError::Network),
+        };
+        let err_val = serde_json::to_value(state(&model, false).updates.status).unwrap();
+        assert_eq!(err_val["kind"], "error");
+        assert!(!err_val["value"].as_str().unwrap().is_empty());
+        assert_eq!(release_page_url(&model.updates.status), release.url);
+
+        // OpenRelease falls back to the repository Releases page when release is None.
+        let offline_err = updates::Status::Error {
+            release: None,
+            error: updates::UpdateError::Check(quota_adapters::releases::CheckError::Network),
+        };
+        assert_eq!(
+            release_page_url(&offline_err),
+            format!(
+                "https://github.com/{}/releases",
+                updates::release_repository()
+            )
+        );
+
+        // Dynamic 10-language switch translates CheckError, DownloadError, and UpdateError cleanly.
+        use quota_adapters::releases::{CheckError, DownloadError};
+        for lang in Language::ALL {
+            model.prefs.language = lang;
+            model.updates.status = updates::Status::Error {
+                release: None,
+                error: updates::UpdateError::Download(DownloadError::ChecksumMismatch),
+            };
+            let projected = serde_json::to_value(state(&model, false).updates.status).unwrap();
+            assert_eq!(
+                projected,
+                json!({"kind": "error", "value": DownloadError::ChecksumMismatch.message_lang(lang)})
+            );
+
+            model.updates.status = updates::Status::Error {
+                release: None,
+                error: updates::UpdateError::Check(CheckError::RateLimited),
+            };
+            let projected_check = serde_json::to_value(state(&model, false).updates.status).unwrap();
+            assert_eq!(
+                projected_check,
+                json!({"kind": "error", "value": CheckError::RateLimited.message_lang(lang)})
+            );
+        }
+        let mut idle_updates = updates::Updates::default();
+        assert_eq!(
+            idle_updates.begin_download().unwrap_err(),
+            updates::UpdateError::NoAvailableUpdate
+        );
+        idle_updates.status = updates::Status::Checking;
+        assert_eq!(
+            idle_updates.begin_download().unwrap_err(),
+            updates::UpdateError::Busy
+        );
+    }
+
+    #[test]
+    fn state_providers_include_colors_and_claude_code_editor_defaults() {
+        let model = Model::for_test();
+        let projected = state(&model, false);
+        assert!(projected.providers.iter().all(|p| p.color.starts_with('#') && p.color.len() == 7));
+
+        let claude = projected
+            .providers
+            .iter()
+            .find(|p| p.id == quota_adapters::local::CLAUDE_CODE_PROVIDER)
+            .expect("claude-code in State.providers");
+        assert_eq!(claude.name, "Claude Code");
+        assert_eq!(claude.color, "#D97757");
+        assert!(matches!(claude.method, api::ProviderMethod::Local));
+        assert!(claude.help);
+        assert_eq!(
+            provider_help(quota_adapters::local::CLAUDE_CODE_PROVIDER),
+            Some("https://docs.anthropic.com/en/docs/claude-code/statusline")
+        );
+        assert!(is_known_editor(quota_adapters::local::CLAUDE_CODE_PROVIDER));
+
+        let form = AccountForm::for_add(quota_adapters::local::CLAUDE_CODE_PROVIDER, &[]);
+        assert_eq!(form.cred_kind, crate::model::CredentialKind::None);
+        assert_eq!(form.harness_kind, crate::model::HarnessKind::File);
+        assert_eq!(form.poll_seconds, "10");
+        assert!(!form.supports_base_url());
+    }
+
+    #[test]
+    fn move_account_and_custom_harness_pool_view_project_cleanly() {
+        use quota_core::{
+            config::HarnessConfig,
+            credits::{self, CustomCreditPoolDefinition, PoolSyncConfig, PoolSyncState, ResolvedPoolSpec},
+            dashboard::CreditPoolView,
+            display::Placement,
+            Unit,
+        };
+
+        let mut model = Model::for_test();
+        let before: Vec<String> = state(&model, false)
+            .items
+            .iter()
+            .map(|item| item.account_id.clone())
+            .collect();
+        let first_acc = before[0].clone();
+        let second_acc = before.iter().find(|id| *id != &first_acc).unwrap().clone();
+        model
+            .demo_display
+            .apply(&DisplayEdit::MoveAccount {
+                account_id: second_acc.clone(),
+                anchor_account_id: first_acc.clone(),
+                placement: Placement::Before,
+            })
+            .unwrap();
+        let after = state(&model, false);
+        assert_eq!(after.items[0].account_id, second_acc);
+
+        model.demo_open = false;
+        let def = CustomCreditPoolDefinition {
+            pool_id: "acme-credits".into(),
+            provider: "acme".into(),
+            label: "Acme Credits".into(),
+            short_label: "AC".into(),
+            unit: Unit::Credit,
+            scale: 0,
+            console_url: None,
+            deduction_order: None,
+            harness: Some(HarnessConfig::File {
+                path: PathBuf::from(r"C:\Temp\acme.json"),
+            }),
+            poll_seconds: 60,
+            ttl_seconds: 600,
+        };
+        let spec = ResolvedPoolSpec::from(&def);
+        let now = Utc::now();
+        let today = chrono::Local::now().date_naive();
+        let sync_state = PoolSyncState::default();
+        let cfg = PoolSyncConfig {
+            enabled: true,
+            widget: true,
+            region: None,
+        };
+        let evaluated = credits::evaluate_pool_with_spec(&spec, None, Some(&sync_state), now, today);
+        model.set_credit_pools(vec![CreditPoolView::from_spec(&spec, evaluated, &cfg, &sync_state)]);
+        let wire = serde_json::to_value(state(&model, false)).unwrap();
+        assert_eq!(wire["creditPools"][0]["poolId"], "acme-credits");
+        assert_eq!(wire["creditPools"][0]["custom"], true);
+        assert_eq!(wire["creditPools"][0]["hasHarness"], true);
+    }
+
+    #[test]
+    fn editor_and_state_project_custom_short_names_without_altering_full_label() {
+        use quota_core::display::DisplayItemId;
+
+        let mut model = Model::for_test();
+        model.demo_open = false;
+        let codex = local_account(
+            "codex",
+            "codex-main",
+            "Work Codex",
+            60,
+            CredentialRef::LocalCodex,
+        );
+        let snap = codex.display_snapshot(None, Utc::now());
+        let catalog = quota_adapters::display::catalog(&[snap], &model.display_config);
+        model.display_config.reconcile(&catalog);
+        model
+            .display_config
+            .apply(&DisplayEdit::SetShortAlias {
+                item: DisplayItemId::group("codex-main", "main"),
+                short_alias: Some("WCX".into()),
+            })
+            .unwrap();
+        model.configured_configs = vec![codex.clone()];
+
+        let mut form = AccountForm::from_config(&codex);
+        model.populate_editor_short_names(&mut form, Some(&codex.account.id));
+        let wire = serde_json::to_value(editor(&form, false)).unwrap();
+        assert_eq!(wire["shortName"], "WCX");
+        assert_eq!(wire["shortNameDefault"], "Work Codex");
+        assert!(wire.get("groupShortNames").is_none());
+
+        let projected = state(&model, false);
+        assert_eq!(projected.items.len(), 1);
+        assert_eq!(projected.items[0].label, "Work Codex");
+        assert_eq!(projected.items[0].short, "WCX");
     }
 }

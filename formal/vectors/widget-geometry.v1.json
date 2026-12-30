@@ -1,0 +1,302 @@
+{
+  "schemaVersion": 1,
+  "oracle": "QuotaMochi.WidgetGeometry",
+  "lockedDecisions": {
+    "Q3_optionA_creditFooterHugsRows": true,
+    "hoverInvariantWidgetGrid": true
+  },
+  "hoverInvariantGridCases": [
+    {
+      "width": 140,
+      "height": 44,
+      "cols": 1,
+      "rows": 1,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "narrow",
+        "padX": 8,
+        "padTop": 2,
+        "padBottom": 3,
+        "headerH": 18,
+        "bodyTop": 20,
+        "bodyH": 21,
+        "rowH": 21,
+        "viewportH": 21,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 188,
+      "height": 60,
+      "cols": 1,
+      "rows": 2,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "narrow",
+        "padX": 8,
+        "padTop": 2,
+        "padBottom": 3,
+        "headerH": 18,
+        "bodyTop": 20,
+        "bodyH": 37,
+        "rowH": 18,
+        "viewportH": 37,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 224,
+      "height": 88,
+      "cols": 2,
+      "rows": 3,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "narrow",
+        "padX": 8,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 18,
+        "bodyTop": 22,
+        "bodyH": 60,
+        "rowH": 20,
+        "viewportH": 60,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 252,
+      "height": 84,
+      "cols": 2,
+      "rows": 3,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "narrow",
+        "padX": 8,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 18,
+        "bodyTop": 22,
+        "bodyH": 56,
+        "rowH": 18,
+        "viewportH": 56,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 312,
+      "height": 180,
+      "cols": 2,
+      "rows": 3,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "expanded",
+        "padX": 12,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 28,
+        "bodyTop": 32,
+        "bodyH": 142,
+        "rowH": 46,
+        "viewportH": 142,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 330,
+      "height": 180,
+      "cols": 2,
+      "rows": 3,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "expanded",
+        "padX": 12,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 28,
+        "bodyTop": 32,
+        "bodyH": 142,
+        "rowH": 46,
+        "viewportH": 142,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 330,
+      "height": 88,
+      "cols": 2,
+      "rows": 6,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "narrow",
+        "padX": 8,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 18,
+        "bodyTop": 22,
+        "bodyH": 60,
+        "rowH": 18,
+        "viewportH": 36,
+        "cueH": 13
+      }
+    },
+    {
+      "width": 424,
+      "height": 260,
+      "cols": 3,
+      "rows": 4,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "expanded",
+        "padX": 12,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 28,
+        "bodyTop": 32,
+        "bodyH": 222,
+        "rowH": 46,
+        "viewportH": 222,
+        "cueH": 0
+      }
+    },
+    {
+      "width": 720,
+      "height": 360,
+      "cols": 3,
+      "rows": 10,
+      "hoverInvariant": true,
+      "grid": {
+        "form": "narrow",
+        "padX": 8,
+        "padTop": 4,
+        "padBottom": 6,
+        "headerH": 18,
+        "bodyTop": 22,
+        "bodyH": 332,
+        "rowH": 22,
+        "viewportH": 332,
+        "cueH": 0
+      }
+    }
+  ],
+  "creditFooterNonChasmCases": [
+    {
+      "name": "tall_widget_2_rows_2_pools",
+      "width": 330,
+      "totalH": 260,
+      "poolCount": 2,
+      "creditH": 44,
+      "bodyTop": 32,
+      "usedH": 92,
+      "footerTop": 124,
+      "footerBottom": 168,
+      "noChasm": true,
+      "withinWindow": true
+    },
+    {
+      "name": "compact_widget_3_rows_1_pool",
+      "width": 224,
+      "totalH": 120,
+      "poolCount": 1,
+      "creditH": 22,
+      "bodyTop": 22,
+      "usedH": 66,
+      "footerTop": 88,
+      "footerBottom": 110,
+      "noChasm": true,
+      "withinWindow": true
+    },
+    {
+      "name": "overflow_6_pools_capped_at_4",
+      "width": 330,
+      "totalH": 280,
+      "poolCount": 6,
+      "creditH": 102,
+      "bodyTop": 32,
+      "usedH": 44,
+      "footerTop": 76,
+      "footerBottom": 178,
+      "noChasm": true,
+      "withinWindow": true
+    }
+  ],
+  "ballVisualSemanticUnityCases": [
+    {
+      "centerBps": 0,
+      "arcNumerator": 0,
+      "arcDenominator": 10000,
+      "arcVisible": false,
+      "arcSpanMillidegFullCircle": 0
+    },
+    {
+      "centerBps": 1,
+      "arcNumerator": 1,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 36
+    },
+    {
+      "centerBps": 50,
+      "arcNumerator": 50,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 1800
+    },
+    {
+      "centerBps": 2500,
+      "arcNumerator": 2500,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 90000
+    },
+    {
+      "centerBps": 5000,
+      "arcNumerator": 5000,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 180000
+    },
+    {
+      "centerBps": 7240,
+      "arcNumerator": 7240,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 260640
+    },
+    {
+      "centerBps": 10000,
+      "arcNumerator": 10000,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 360000
+    },
+    {
+      "centerBps": 12000,
+      "arcNumerator": 10000,
+      "arcDenominator": 10000,
+      "arcVisible": true,
+      "arcSpanMillidegFullCircle": 360000
+    }
+  ],
+  "springRestConvergenceCases": [
+    {
+      "name": "hud_settle_0_to_100px",
+      "initialEnergy": 2300000,
+      "stepsToRest": 36,
+      "settled": true,
+      "finalX": 100000,
+      "finalV": 0,
+      "idleWakeups": 0
+    },
+    {
+      "name": "interruptible_retarget_midflight_to_20px",
+      "handoffX": 31315,
+      "handoffV": 791489,
+      "velocityPreserved": true,
+      "stepsToRest": 34,
+      "settled": true,
+      "finalX": 20000,
+      "finalV": 0,
+      "idleWakeups": 0
+    }
+  ]
+}

@@ -39,6 +39,25 @@ struct QueryArgs {
 pub(crate) fn run(args: &[String]) -> Result<CommandOutput> {
     let parsed = parse_args(args)?;
     let profile = quota_storage::profile_dir().map_err(|_| "PROFILE_UNAVAILABLE")?;
+    let initial_now = Utc::now();
+
+    let refreshed_pools = if parsed.refresh || parsed.max_age.is_some() {
+        crate::credits::refresh_harness_credit_pools(
+            &profile,
+            &crate::credits::PoolRefreshRequest {
+                providers: &parsed.options.providers,
+                pools: &parsed.options.accounts,
+                targets: &parsed.options.targets,
+                include_credits: parsed.options.include_credits,
+                force: parsed.refresh,
+                max_age: parsed.max_age,
+                now: initial_now,
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+
     let now = Utc::now();
     let local_today = Local::now().date_naive();
     let credit_pools = crate::credits::load_evaluated_pools(&profile, now, local_today)?;
@@ -52,7 +71,7 @@ pub(crate) fn run(args: &[String]) -> Result<CommandOutput> {
             &parsed.options,
             now,
         );
-        return format_output(&report, &[], parsed.format);
+        return format_output(&report, &[], &refreshed_pools, parsed.format);
     };
 
     let accounts = ro_storage.account_configs().map_err(storage_error)?;
@@ -89,7 +108,7 @@ pub(crate) fn run(args: &[String]) -> Result<CommandOutput> {
             &parsed.options,
             now,
         );
-        return format_output(&report, &[], parsed.format);
+        return format_output(&report, &[], &refreshed_pools, parsed.format);
     }
 
     // Release read-only connection before performing targeted writes.
@@ -112,7 +131,7 @@ pub(crate) fn run(args: &[String]) -> Result<CommandOutput> {
             &parsed.options,
             final_now,
         );
-        return format_output(&report, &refreshed_accounts, parsed.format);
+        return format_output(&report, &refreshed_accounts, &refreshed_pools, parsed.format);
     };
 
     let final_accounts = final_storage.account_configs().map_err(storage_error)?;
@@ -135,7 +154,7 @@ pub(crate) fn run(args: &[String]) -> Result<CommandOutput> {
         &parsed.options,
         final_now,
     );
-    format_output(&report, &refreshed_accounts, parsed.format)
+    format_output(&report, &refreshed_accounts, &refreshed_pools, parsed.format)
 }
 
 fn parse_args(args: &[String]) -> Result<QueryArgs> {
@@ -592,19 +611,25 @@ fn refresh_targeted_accounts(
 fn format_output(
     report: &QuotaQueryReport,
     refreshed_accounts: &[String],
+    refreshed_pools: &[String],
     format: OutputFormat,
 ) -> Result<CommandOutput> {
     match format {
         OutputFormat::Json => {
-            build_json_response(report, refreshed_accounts).map(CommandOutput::Json)
+            build_json_response(report, refreshed_accounts, refreshed_pools).map(CommandOutput::Json)
         }
-        OutputFormat::Table => Ok(CommandOutput::Text(render_table(report, refreshed_accounts))),
+        OutputFormat::Table => Ok(CommandOutput::Text(render_table(
+            report,
+            refreshed_accounts,
+            refreshed_pools,
+        ))),
     }
 }
 
 fn build_json_response(
     report: &QuotaQueryReport,
     refreshed_accounts: &[String],
+    refreshed_pools: &[String],
 ) -> Result<Value> {
     let report_value = serde_json::to_value(report).map_err(|_| "STORAGE_UNAVAILABLE")?;
     let mut map = serde_json::Map::new();
@@ -627,10 +652,31 @@ fn build_json_response(
             ),
         );
     }
+    if !refreshed_pools.is_empty() {
+        map.insert(
+            "refreshedPools".into(),
+            Value::Array(
+                refreshed_pools
+                    .iter()
+                    .cloned()
+                    .map(Value::String)
+                    .collect(),
+            ),
+        );
+    }
     Ok(Value::Object(map))
 }
 
-fn render_table(report: &QuotaQueryReport, refreshed_accounts: &[String]) -> String {
+fn render_table(
+    report: &QuotaQueryReport,
+    refreshed_accounts: &[String],
+    refreshed_pools: &[String],
+) -> String {
+    let all_refreshed: Vec<&str> = refreshed_accounts
+        .iter()
+        .chain(refreshed_pools.iter())
+        .map(String::as_str)
+        .collect();
     if report.targets.is_empty() {
         let mut lines = vec!["No matching quota targets.".to_owned()];
         if !report.unmatched_targets.is_empty() {
@@ -639,8 +685,8 @@ fn render_table(report: &QuotaQueryReport, refreshed_accounts: &[String]) -> Str
                 report.unmatched_targets.join(", ")
             ));
         }
-        if !refreshed_accounts.is_empty() {
-            lines.push(format!("Refreshed: {}", refreshed_accounts.join(", ")));
+        if !all_refreshed.is_empty() {
+            lines.push(format!("Refreshed: {}", all_refreshed.join(", ")));
         }
         return lines.join("\n");
     }
@@ -740,8 +786,8 @@ fn render_table(report: &QuotaQueryReport, refreshed_accounts: &[String]) -> Str
             report.unmatched_targets.join(", ")
         ));
     }
-    if !refreshed_accounts.is_empty() {
-        summary_parts.push(format!("Refreshed: {}", refreshed_accounts.join(", ")));
+    if !all_refreshed.is_empty() {
+        summary_parts.push(format!("Refreshed: {}", all_refreshed.join(", ")));
     }
     out.push(String::new());
     out.push(summary_parts.join(" | "));

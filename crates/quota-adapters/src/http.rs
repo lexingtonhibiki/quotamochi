@@ -1,4 +1,7 @@
-use std::sync::OnceLock;
+use std::{
+    net::{Ipv4Addr, Ipv6Addr},
+    sync::OnceLock,
+};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use reqwest::{
@@ -22,11 +25,37 @@ pub fn client() -> Result<&'static Client, Fault> {
         .map_err(|fault| *fault)
 }
 
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_unspecified() || ip.is_link_local() || ip.is_broadcast() || ip.is_multicast()
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    let link_local = (ip.segments()[0] & 0xffc0) == 0xfe80;
+    ip.is_unspecified()
+        || link_local
+        || ip.is_multicast()
+        || ip.to_ipv4_mapped().is_some_and(is_forbidden_ipv4)
+}
+
 pub fn url(text: &str) -> Result<Url, Fault> {
     let url = Url::parse(text).map_err(|_| Fault::Adapter("invalid_url"))?;
-    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1"));
-    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
-        || url.host_str().is_none()
+    let host_str = url.host_str().ok_or(Fault::Adapter("invalid_url"))?;
+    let (loopback, forbidden) = if let Some(v6_text) = host_str
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        let ip: Ipv6Addr = v6_text.parse().map_err(|_| Fault::Adapter("invalid_url"))?;
+        (ip == Ipv6Addr::LOCALHOST, is_forbidden_ipv6(ip))
+    } else if let Ok(ip) = host_str.parse::<Ipv4Addr>() {
+        (ip == Ipv4Addr::LOCALHOST, is_forbidden_ipv4(ip))
+    } else {
+        (
+            host_str.eq_ignore_ascii_case("localhost"),
+            host_str.is_empty(),
+        )
+    };
+    if forbidden
+        || !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
         || !url.username().is_empty()
         || url.password().is_some()
         || url.fragment().is_some()
@@ -125,7 +154,43 @@ mod tests {
                 Some(now + TimeDelta::seconds(90))
             );
         }
+        headers.insert(RETRY_AFTER, "0".parse().unwrap());
+        assert_eq!(retry_after(&headers, now), Some(now));
         headers.insert(RETRY_AFTER, "not-a-time".parse().unwrap());
         assert_eq!(retry_after(&headers, now), None);
+    }
+
+    #[test]
+    fn url_allows_public_https_and_loopback_and_blocks_ssrf_targets() {
+        for allowed in [
+            "https://api.example.com/v1/quota",
+            "https://[::1]:8443/quota",
+            "http://127.0.0.1:8080/quota",
+            "http://localhost:8080/quota",
+            "http://[::1]:8080/quota",
+        ] {
+            assert!(url(allowed).is_ok(), "expected allowed url: {allowed}");
+        }
+        for blocked in [
+            "http://example.test/quota",
+            "http://169.254.169.254/latest/meta-data/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://2852039166/latest/meta-data/",
+            "https://169.254.0.1/quota",
+            "https://[fe80::1]/quota",
+            "https://[febf:ffff::1]/quota",
+            "http://[fe80::1]:8080/quota",
+            "https://0.0.0.0/quota",
+            "http://0.0.0.0:8080/quota",
+            "https://[::]/quota",
+            "http://[::]:8080/quota",
+            "https://[::ffff:169.254.169.254]/latest/meta-data/",
+            "https://[::ffff:0.0.0.0]/quota",
+            "http://[::ffff:127.0.0.1]/quota",
+            "https://user:pass@api.example.com/quota",
+            "https://api.example.com/quota#frag",
+        ] {
+            assert!(url(blocked).is_err(), "expected blocked url: {blocked}");
+        }
     }
 }

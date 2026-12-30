@@ -1,0 +1,219 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - dev
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (Rust + Node + NSIS)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.92.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Rust workspace release tests
+        run: cargo test --workspace --release --locked
+
+      - name: Build Rust release binaries
+        run: cargo build --workspace --release --locked
+
+      - name: Run Node test suites
+        shell: pwsh
+        run: |
+          $env:AQD_TEST_EXECUTABLE = "$PWD\target\release\aqd.exe"
+          & $env:AQD_TEST_EXECUTABLE --version
+          node --test apps/web-host/tests/credit_reader_test.cjs
+          node --test integrations/opencode/index.test.js
+          node --test integrations/claude-code/statusline.test.cjs
+
+      - name: Verify NSIS installer script (/WX)
+        shell: pwsh
+        run: |
+          $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
+          if (-not $makensis) {
+            foreach ($cand in @(
+              'C:\Program Files (x86)\NSIS\makensis.exe',
+              'C:\Program Files\NSIS\makensis.exe'
+            )) {
+              if (Test-Path -LiteralPath $cand) { $makensis = $cand; break }
+            }
+          }
+          if (-not $makensis) {
+            choco install nsis -y --no-progress
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          New-Item -ItemType Directory -Force -Path "$PWD\dist" | Out-Null
+          & $makensis /V3 /WX "/DOUTPUT_FILE=$PWD\dist\ci-check-setup.exe" "$PWD\installer\ai-quota-native.nsi"
+
+  macos:
+    name: macOS (Rust + WKWebView GUI + Node)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.92.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Rust workspace release tests
+        run: cargo test --workspace --release --locked
+
+      - name: Build macOS desktop GUI and CLI
+        run: cargo build --release --locked -p quotamochi-web-host -p aqd
+
+      - name: Run Node test suites
+        run: |
+          export AQD_TEST_EXECUTABLE="$PWD/target/release/aqd"
+          "$AQD_TEST_EXECUTABLE" --version
+          node --test apps/web-host/tests/credit_reader_test.cjs
+          node --test integrations/opencode/index.test.js
+          node --test integrations/claude-code/statusline.test.cjs
+
+  linux:
+    name: Linux (Rust + WebKitGTK GUI + Node)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install GTK3 and WebKitGTK 4.1 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev
+
+      - name: Install Rust 1.92.0
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.92.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run Rust workspace release tests
+        run: cargo test --workspace --release --locked
+
+      - name: Build Linux desktop GUI and CLI
+        run: cargo build --release --locked -p quotamochi-web-host -p aqd
+
+      - name: Run Node test suites
+        run: |
+          export AQD_TEST_EXECUTABLE="$PWD/target/release/aqd"
+          "$AQD_TEST_EXECUTABLE" --version
+          node --test apps/web-host/tests/credit_reader_test.cjs
+          node --test integrations/opencode/index.test.js
+          node --test integrations/claude-code/statusline.test.cjs
+
+  lean-formal:
+    name: Lean 4 Formal Verification (Axiom Audit + Golden Vectors)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache elan and Lake build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            formal/.lake
+          key: lean4-${{ hashFiles('formal/lean-toolchain', 'formal/lakefile.toml', 'formal/lake-manifest.json') }}
+          restore-keys: |
+            lean4-
+
+      - name: Install elan and Lean 4 v4.16.0
+        run: |
+          if [ ! -x "$HOME/.elan/bin/elan" ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          fi
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.16.0
+
+      - name: Build formal proofs and oracle
+        working-directory: formal
+        run: lake build
+
+      - name: Run Axiom Audit (zero sorryAx, standard kernel axioms only)
+        working-directory: formal
+        run: |
+          set -euo pipefail
+          audit_out="$(lake env lean QuotaMochi/AxiomAudit.lean)"
+          echo "$audit_out"
+          python3 - "$audit_out" <<'PY'
+          import re
+          import sys
+
+          text = sys.argv[1]
+          if "sorryAx" in text:
+              sys.exit("FAIL: sorryAx detected in AxiomAudit.lean output")
+
+          allowed = {"propext", "Classical.choice", "Quot.sound"}
+          lines = [
+              ln for ln in text.splitlines()
+              if "depends on axioms:" in ln or "does not depend on any axioms" in ln
+          ]
+          if not lines:
+              sys.exit("FAIL: no #print axioms lines were found")
+
+          for m in re.finditer(r"depends on axioms:\s*\[([^\]]*)\]", text, re.S):
+              axioms = {a.strip() for a in m.group(1).split(",") if a.strip()}
+              unexpected = axioms - allowed
+              if unexpected:
+                  sys.exit(f"FAIL: unexpected axioms {sorted(unexpected)} in: {m.group(0)}")
+
+          print(f"PASS: audited {len(lines)} theorems with 0 sorryAx and only standard Lean 4 kernel axioms.")
+          PY
+
+      - name: Verify golden vectors match qm-oracle output
+        working-directory: formal
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+          lake exe qm-oracle "$tmpdir"
+          diff -ruN vectors "$tmpdir"

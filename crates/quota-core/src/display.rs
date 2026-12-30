@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{valid_id, validation::MAX_REVISION, Meter, MeterKind, QuotaSnapshot};
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct DisplayItemId(String);
 
@@ -278,6 +278,8 @@ pub struct DisplayEntry {
     pub widget_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_alias: Option<String>,
 }
 
 pub type DisplayOrder = Vec<DisplayEntry>;
@@ -322,6 +324,11 @@ pub enum DisplayEdit {
         anchor: DisplayItemId,
         placement: Placement,
     },
+    MoveAccount {
+        account_id: String,
+        anchor_account_id: String,
+        placement: Placement,
+    },
     SetEnabled {
         item: DisplayItemId,
         scope: DisplayScope,
@@ -330,6 +337,10 @@ pub enum DisplayEdit {
     SetAlias {
         item: DisplayItemId,
         alias: Option<String>,
+    },
+    SetShortAlias {
+        item: DisplayItemId,
+        short_alias: Option<String>,
     },
 }
 
@@ -351,6 +362,13 @@ impl DisplayConfig {
             {
                 return Err("DISPLAY_ALIAS_INVALID");
             }
+            if item
+                .short_alias
+                .as_deref()
+                .is_some_and(|short_alias| !valid_label(short_alias, 20))
+            {
+                return Err("DISPLAY_SHORT_ALIAS_INVALID");
+            }
         }
         Ok(())
     }
@@ -368,6 +386,7 @@ impl DisplayConfig {
                     enabled: item.default_enabled && (!balance || self.legacy_widget.show_balances),
                     widget_enabled: self.legacy_widget.contains(item.id.account_id()),
                     alias: None,
+                    short_alias: None,
                 }
             })
             .collect();
@@ -385,10 +404,70 @@ impl DisplayConfig {
     }
 
     pub fn apply(&mut self, edit: &DisplayEdit) -> Result<bool, &'static str> {
+        if let DisplayEdit::MoveAccount {
+            account_id,
+            anchor_account_id,
+            placement,
+        } = edit
+        {
+            if !valid_id(account_id)
+                || !self
+                    .items
+                    .iter()
+                    .any(|entry| entry.id.account_id() == account_id)
+            {
+                return Err("DISPLAY_ITEM_NOT_FOUND");
+            }
+            if !valid_id(anchor_account_id)
+                || !self
+                    .items
+                    .iter()
+                    .any(|entry| entry.id.account_id() == anchor_account_id)
+            {
+                return Err("DISPLAY_ANCHOR_NOT_FOUND");
+            }
+            if account_id == anchor_account_id {
+                return Ok(false);
+            }
+            let mut moving = Vec::new();
+            let mut remaining = Vec::with_capacity(self.items.len());
+            for entry in &self.items {
+                if entry.id.account_id() == account_id {
+                    moving.push(entry.clone());
+                } else {
+                    remaining.push(entry.clone());
+                }
+            }
+            let insert_at = match placement {
+                Placement::Before => remaining
+                    .iter()
+                    .position(|entry| entry.id.account_id() == anchor_account_id)
+                    .ok_or("DISPLAY_ANCHOR_NOT_FOUND")?,
+                Placement::After => {
+                    remaining
+                        .iter()
+                        .rposition(|entry| entry.id.account_id() == anchor_account_id)
+                        .ok_or("DISPLAY_ANCHOR_NOT_FOUND")?
+                        + 1
+                }
+            };
+            let mut reordered = Vec::with_capacity(self.items.len());
+            reordered.extend_from_slice(&remaining[..insert_at]);
+            reordered.extend(moving);
+            reordered.extend_from_slice(&remaining[insert_at..]);
+            if reordered == self.items {
+                return Ok(false);
+            }
+            self.items = reordered;
+            return Ok(true);
+        }
+
         let item_id = match edit {
             DisplayEdit::Move { item, .. }
             | DisplayEdit::SetEnabled { item, .. }
-            | DisplayEdit::SetAlias { item, .. } => item,
+            | DisplayEdit::SetAlias { item, .. }
+            | DisplayEdit::SetShortAlias { item, .. } => item,
+            DisplayEdit::MoveAccount { .. } => unreachable!(),
         };
         let index = self
             .items
@@ -442,6 +521,26 @@ impl DisplayConfig {
                 entry.alias.clone_from(alias);
                 Ok(true)
             }
+            DisplayEdit::SetShortAlias { short_alias, .. } => {
+                let normalized = short_alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned);
+                if normalized
+                    .as_deref()
+                    .is_some_and(|value| !valid_label(value, 20))
+                {
+                    return Err("DISPLAY_SHORT_ALIAS_INVALID");
+                }
+                let entry = &mut self.items[index];
+                if entry.short_alias == normalized {
+                    return Ok(false);
+                }
+                entry.short_alias = normalized;
+                Ok(true)
+            }
+            DisplayEdit::MoveAccount { .. } => unreachable!(),
         }
     }
 }
@@ -456,13 +555,19 @@ pub struct ResolvedDisplayItem<'a> {
 
 impl ResolvedDisplayItem<'_> {
     pub fn label(&self, compact: bool) -> &str {
-        self.selection.alias.as_deref().unwrap_or_else(|| {
-            if compact {
-                self.item.short_label.as_deref().unwrap_or(&self.item.label)
-            } else {
-                &self.item.label
-            }
-        })
+        if compact {
+            self.selection
+                .short_alias
+                .as_deref()
+                .or(self.selection.alias.as_deref())
+                .or(self.item.short_label.as_deref())
+                .unwrap_or(&self.item.label)
+        } else {
+            self.selection
+                .alias
+                .as_deref()
+                .unwrap_or(&self.item.label)
+        }
     }
 
     pub fn visible_in_widget(&self) -> bool {
@@ -519,4 +624,233 @@ pub fn resolve_display_items<'a>(
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Account, Source, Status};
+
+    fn sample_snapshot(id: &str, alias: &str) -> QuotaSnapshot {
+        QuotaSnapshot {
+            schema_version: 1,
+            revision: 1,
+            account: Account {
+                id: id.into(),
+                alias: alias.into(),
+                name: alias.into(),
+                provider: "codex".into(),
+            },
+            source: Source::Live,
+            status: Status::Healthy,
+            observed_at: Some(chrono::Utc::now()),
+            attempted_at: Some(chrono::Utc::now()),
+            retry_at: None,
+            problem: None,
+            meters: Vec::new(),
+            model_usage: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn short_alias_overrides_compact_label_without_altering_full_label() {
+        let id = DisplayItemId::group("codex-local", "main");
+        let catalog = DisplayCatalog::new(vec![DisplayItem {
+            id: id.clone(),
+            label: "Work Codex".into(),
+            short_label: Some("CX".into()),
+            default_enabled: true,
+            metric: DisplayMetric::Group {
+                group: DisplayGroup {
+                    windows: BTreeMap::new(),
+                },
+            },
+        }]);
+        let mut config = DisplayConfig::default();
+        config.reconcile(&catalog);
+        let snapshots = [sample_snapshot("codex-local", "Work Codex")];
+
+        // Default compact falls back to item.short_label ("CX"), full uses item.label ("Work Codex").
+        let rows = resolve_display_items(&snapshots, &catalog, &config);
+        assert_eq!(rows[0].label(true), "CX");
+        assert_eq!(rows[0].label(false), "Work Codex");
+
+        // SetShortAlias overrides compact only; full stays untouched.
+        assert!(config
+            .apply(&DisplayEdit::SetShortAlias {
+                item: id.clone(),
+                short_alias: Some("  CX-Pro  ".into()),
+            })
+            .unwrap());
+        assert!(!config
+            .apply(&DisplayEdit::SetShortAlias {
+                item: id.clone(),
+                short_alias: Some("CX-Pro".into()),
+            })
+            .unwrap());
+        config.validate().unwrap();
+        let rows = resolve_display_items(&snapshots, &catalog, &config);
+        assert_eq!(rows[0].label(true), "CX-Pro");
+        assert_eq!(rows[0].label(false), "Work Codex");
+
+        // Setting alias changes full label while explicit short_alias still wins for compact.
+        assert!(config
+            .apply(&DisplayEdit::SetAlias {
+                item: id.clone(),
+                alias: Some("Overview Nick".into()),
+            })
+            .unwrap());
+        let rows = resolve_display_items(&snapshots, &catalog, &config);
+        assert_eq!(rows[0].label(true), "CX-Pro");
+        assert_eq!(rows[0].label(false), "Overview Nick");
+
+        // Empty / whitespace SetShortAlias clears back to fallback (alias -> short_label -> label).
+        assert!(config
+            .apply(&DisplayEdit::SetShortAlias {
+                item: id.clone(),
+                short_alias: Some("   ".into()),
+            })
+            .unwrap());
+        let rows = resolve_display_items(&snapshots, &catalog, &config);
+        assert_eq!(rows[0].label(true), "Overview Nick");
+        assert!(config
+            .apply(&DisplayEdit::SetAlias {
+                item: id.clone(),
+                alias: None,
+            })
+            .unwrap());
+        let rows = resolve_display_items(&snapshots, &catalog, &config);
+        assert_eq!(rows[0].label(true), "CX");
+        assert_eq!(rows[0].label(false), "Work Codex");
+
+        // Validation rejects > 20 chars or control characters.
+        assert_eq!(
+            config.apply(&DisplayEdit::SetShortAlias {
+                item: id.clone(),
+                short_alias: Some("a".repeat(21)),
+            }),
+            Err("DISPLAY_SHORT_ALIAS_INVALID")
+        );
+        assert_eq!(
+            config.apply(&DisplayEdit::SetShortAlias {
+                item: id.clone(),
+                short_alias: Some("bad\nshort".into()),
+            }),
+            Err("DISPLAY_SHORT_ALIAS_INVALID")
+        );
+
+        // Backward-compatible deserialization of legacy DisplayConfig JSON without shortAlias.
+        let legacy_json = r#"{"version":1,"revision":1,"items":[{"id":"display:codex-local:main","enabled":true,"widgetEnabled":true}]}"#;
+        let parsed: DisplayConfig = serde_json::from_str(legacy_json).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(parsed.items[0].short_alias, None);
+    }
+
+    #[test]
+    fn move_account_reorders_multi_group_entries_atomically_and_preserves_intra_order() {
+        let mk_group = |acct: &str, group: &str| DisplayItem {
+            id: DisplayItemId::group(acct, group),
+            label: format!("{acct} {group}"),
+            short_label: None,
+            default_enabled: true,
+            metric: DisplayMetric::Group {
+                group: DisplayGroup {
+                    windows: BTreeMap::new(),
+                },
+            },
+        };
+        let mk_bal = |acct: &str, meter: &str| DisplayItem {
+            id: DisplayItemId::meter(acct, ScalarKind::Balance, meter),
+            label: format!("{acct} {meter}"),
+            short_label: None,
+            default_enabled: false,
+            metric: DisplayMetric::Balance {
+                meter_id: meter.into(),
+            },
+        };
+        let catalog = DisplayCatalog::new(vec![
+            mk_group("codex-local", "main"),
+            mk_bal("codex-local", "credits"),
+            mk_group("antigravity-local", "gemini"),
+            mk_group("antigravity-local", "others"),
+            mk_group("opendesign-local", "main"),
+        ]);
+        let mut config = DisplayConfig::default();
+        config.reconcile(&catalog);
+        let ids = |cfg: &DisplayConfig| -> Vec<String> {
+            cfg.items.iter().map(|e| e.id.as_str().to_owned()).collect()
+        };
+
+        // Move antigravity-local before codex-local: both gemini & others move together in order.
+        assert!(config
+            .apply(&DisplayEdit::MoveAccount {
+                account_id: "antigravity-local".into(),
+                anchor_account_id: "codex-local".into(),
+                placement: Placement::Before,
+            })
+            .unwrap());
+        assert_eq!(
+            ids(&config),
+            vec![
+                "display:antigravity-local:gemini",
+                "display:antigravity-local:others",
+                "display:codex-local:main",
+                "display:codex-local:balance:credits",
+                "display:opendesign-local:main",
+            ]
+        );
+
+        // Repeating the exact same move is a no-op (returns Ok(false)).
+        assert!(!config
+            .apply(&DisplayEdit::MoveAccount {
+                account_id: "antigravity-local".into(),
+                anchor_account_id: "codex-local".into(),
+                placement: Placement::Before,
+            })
+            .unwrap());
+
+        // Move codex-local after opendesign-local: main + credits stay contiguous.
+        assert!(config
+            .apply(&DisplayEdit::MoveAccount {
+                account_id: "codex-local".into(),
+                anchor_account_id: "opendesign-local".into(),
+                placement: Placement::After,
+            })
+            .unwrap());
+        assert_eq!(
+            ids(&config),
+            vec![
+                "display:antigravity-local:gemini",
+                "display:antigravity-local:others",
+                "display:opendesign-local:main",
+                "display:codex-local:main",
+                "display:codex-local:balance:credits",
+            ]
+        );
+
+        // Self-anchor is a no-op; missing account or anchor returns expected errors.
+        assert!(!config
+            .apply(&DisplayEdit::MoveAccount {
+                account_id: "codex-local".into(),
+                anchor_account_id: "codex-local".into(),
+                placement: Placement::After,
+            })
+            .unwrap());
+        assert_eq!(
+            config.apply(&DisplayEdit::MoveAccount {
+                account_id: "missing".into(),
+                anchor_account_id: "codex-local".into(),
+                placement: Placement::Before,
+            }),
+            Err("DISPLAY_ITEM_NOT_FOUND")
+        );
+        assert_eq!(
+            config.apply(&DisplayEdit::MoveAccount {
+                account_id: "codex-local".into(),
+                anchor_account_id: "missing".into(),
+                placement: Placement::Before,
+            }),
+            Err("DISPLAY_ANCHOR_NOT_FOUND")
+        );
+    }
 }

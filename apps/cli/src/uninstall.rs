@@ -32,7 +32,7 @@ const FILES: &[&str] = &[
     "credit-pools.json",
     "native-release.json",
 ];
-const DIRS: &[&str] = &["webview2", "openai-browser", "credit-browsers"];
+const DIRS: &[&str] = &["webview2", "openai-browser", "credit-browsers", "updates"];
 
 pub fn clean() -> Result<(), String> {
     let profile = Profile::resolve().map_err(|err| err.to_string())?;
@@ -502,6 +502,14 @@ mod tests {
             &root.join("credit-browsers/workbuddy/EBWebView/Preferences"),
             "{}",
         );
+        write_nested(
+            &root.join("updates/QuotaMochi-1.4.1-windows-x86_64-setup.exe"),
+            "installer-bytes",
+        );
+        write_nested(
+            &root.join("updates/QuotaMochi-1.4.1-windows-x86_64-setup.exe.part"),
+            "partial",
+        );
 
         remove_profile_files(root).expect("remove owned profile files and dirs");
         remove_empty_profile_dir(root).expect("remove empty profile dir");
@@ -521,6 +529,10 @@ mod tests {
         write_nested(&root.join("openai-browser/EBWebView/Cookies"), "secret");
         write_nested(&root.join("webview2/state.bin"), "state");
         write_nested(&root.join("credit-browsers/trae-cn/state.bin"), "state");
+        write_nested(
+            &root.join("updates/QuotaMochi-1.4.1-windows-x86_64-setup.exe"),
+            "cached-installer",
+        );
 
         let user_note = root.join("user-notes.txt");
         let user_nested = root.join("user-backup/export.json");
@@ -537,6 +549,7 @@ mod tests {
         assert!(!root.join("openai-browser").exists());
         assert!(!root.join("webview2").exists());
         assert!(!root.join("credit-browsers").exists());
+        assert!(!root.join("updates").exists());
 
         assert_eq!(fs::read_to_string(&user_note).unwrap(), "keep me");
         assert_eq!(fs::read_to_string(&user_nested).unwrap(), r#"{"keep":true}"#);

@@ -26,6 +26,8 @@ pub struct Storage {
 
 pub type Result<T> = std::result::Result<T, String>;
 
+const PROFILE_DIR_NAME: &str = "AIQuotaDashboardNative";
+
 pub fn profile_dir() -> Result<PathBuf> {
     if let Some(dir) = env::var_os("AI_QUOTA_PROFILE_DIR") {
         let path = PathBuf::from(dir);
@@ -36,15 +38,41 @@ pub fn profile_dir() -> Result<PathBuf> {
         };
     }
     #[cfg(windows)]
-    let base = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .ok_or("LOCALAPPDATA environment variable is unavailable")?;
-    #[cfg(not(windows))]
-    let base = env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
-        .ok_or("HOME / XDG_DATA_HOME environment variable is unavailable")?;
-    Ok(base.join("AIQuotaDashboardNative"))
+    {
+        let base = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or("LOCALAPPDATA environment variable is unavailable")?;
+        Ok(base.join(PROFILE_DIR_NAME))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or("HOME environment variable is unavailable")?;
+        Ok(macos_profile_dir(&home))
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        let base = env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+            .ok_or("HOME / XDG_DATA_HOME environment variable is unavailable")?;
+        Ok(base.join(PROFILE_DIR_NAME))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_profile_dir(home: &Path) -> PathBuf {
+    let preferred = home
+        .join("Library")
+        .join("Application Support")
+        .join(PROFILE_DIR_NAME);
+    let legacy = home.join(".local").join("share").join(PROFILE_DIR_NAME);
+    if !preferred.join("quota.db").is_file() && legacy.join("quota.db").is_file() {
+        legacy
+    } else {
+        preferred
+    }
 }
 
 impl Storage {
@@ -680,4 +708,87 @@ fn db<T>(result: rusqlite::Result<T>) -> Result<T> {
 
 fn io_error(action: &str, error: std::io::Error) -> String {
     format!("{action}: {}", error.kind())
+}
+
+#[cfg(test)]
+mod macos_profile_tests {
+    use super::{macos_profile_dir, PROFILE_DIR_NAME};
+    use std::{
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_home() -> PathBuf {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "quota-storage-macos-home-{}-{unique}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn macos_profile_prefers_application_support_on_fresh_home() {
+        let home = temp_home();
+        let resolved = macos_profile_dir(&home);
+        assert_eq!(
+            resolved,
+            home.join("Library")
+                .join("Application Support")
+                .join(PROFILE_DIR_NAME)
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn macos_profile_ignores_legacy_dir_without_quota_db() {
+        let home = temp_home();
+        let legacy = home.join(".local").join("share").join(PROFILE_DIR_NAME);
+        fs::create_dir_all(&legacy).unwrap();
+        let resolved = macos_profile_dir(&home);
+        assert_eq!(
+            resolved,
+            home.join("Library")
+                .join("Application Support")
+                .join(PROFILE_DIR_NAME)
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn macos_profile_falls_back_to_legacy_when_quota_db_exists() {
+        let home = temp_home();
+        let legacy = home.join(".local").join("share").join(PROFILE_DIR_NAME);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("quota.db"), b"legacy").unwrap();
+        let resolved = macos_profile_dir(&home);
+        assert_eq!(resolved, legacy);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn macos_profile_prefers_application_support_when_both_have_quota_db() {
+        let home = temp_home();
+        let preferred = home
+            .join("Library")
+            .join("Application Support")
+            .join(PROFILE_DIR_NAME);
+        let legacy = home.join(".local").join("share").join(PROFILE_DIR_NAME);
+        fs::create_dir_all(&preferred).unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(preferred.join("quota.db"), b"new").unwrap();
+        fs::write(legacy.join("quota.db"), b"legacy").unwrap();
+        let resolved = macos_profile_dir(&home);
+        assert_eq!(resolved, preferred);
+        let _ = fs::remove_dir_all(&home);
+    }
 }

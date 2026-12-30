@@ -6,23 +6,65 @@
   var QM = (window.QM = window.QM || {});
   var F = QM.format, R = QM.rate, U = QM.util;
 
-  /* 材质形状：宿主只有 5 个外观预设，形状由预设确定性派生（见交付说明）。 */
+  /* 材质形状：宿主有 5 个 StudioPreset，另有暖陶自定义浅色预设（经 setTheme 保存，与宿主 100% 兼容）。 */
   var MATERIAL_OF = {
-    paper: 'porcelain', graphite: 'telemetry', dusk: 'mochi', jade: 'porcelain', contrast: 'swiss'
+    paper: 'porcelain', terracotta: 'porcelain', graphite: 'telemetry', dusk: 'mochi', jade: 'porcelain', contrast: 'swiss'
   };
-  var PRESET_LIGHT = { paper: true, graphite: false, dusk: false, jade: false, contrast: false };
+  var PRESET_LIGHT = { paper: true, terracotta: true, graphite: false, dusk: false, jade: false, contrast: false };
+  var TERRACOTTA_THEME = { accent: '#C25E3A', background: '#F7F1EB', surface: '#FFFBF7' };
+
+  var ACCOUNT_SORT_KEY = 'quotamochi.accounts.sort.v1';
+  var ACCOUNT_SORTS = ['order', 'provider', 'remaining', 'status', 'name'];
+  var SPLIT_PCT_KEY = 'quotamochi.overview.splitPct.v1';
+
+  function loadSplitPct() {
+    try {
+      var raw = typeof localStorage !== 'undefined' ? localStorage.getItem(SPLIT_PCT_KEY) : null;
+      var n = Number(raw);
+      return isFinite(n) && n >= 32 && n <= 68 ? Math.round(n) : 54;
+    } catch (_) {
+      return 54;
+    }
+  }
+
+  function saveSplitPct(pct) {
+    var clamped = Math.round(U.clamp(Number(pct) || 54, 32, 68));
+    S.splitPct = clamped;
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(SPLIT_PCT_KEY, String(clamped));
+    } catch (_) { /* ignore storage restrictions */ }
+    return clamped;
+  }
+
+  function loadAccountSort() {
+    try {
+      var saved = typeof localStorage !== 'undefined' ? localStorage.getItem(ACCOUNT_SORT_KEY) : null;
+      return ACCOUNT_SORTS.indexOf(saved) >= 0 ? saved : 'order';
+    } catch (_) {
+      return 'order';
+    }
+  }
+
+  function saveAccountSort(mode) {
+    var next = ACCOUNT_SORTS.indexOf(mode) >= 0 ? mode : 'order';
+    S.accountSort = next;
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.setItem(ACCOUNT_SORT_KEY, next);
+    } catch (_) { /* ignore storage restrictions */ }
+    return next;
+  }
 
   var DEFAULTS = {
     interval: 60, overviewMonthly: false, widgetMonthly: false,
     showReset: true, showBalances: true, opacity: 100, scale: 100, ball: false,
-    hatch: true, burn: true, footer: true, backgroundOpacity: null,
+    hatch: true, burn: true, footer: true, backgroundOpacity: null, backgroundRevision: 0,
     pin: false, snap: false, fold: false, inputMode: 'interactive', keyWake: false,
     motionPref: 'system', checkUpdates: false,
     rotation: false, rotateDays: 3, rotatePresets: [],
-    lang: 'zh',
+    lang: 'zh-CN',
     accent: null, bg: null, surface: null,
     density: 'comfortable', valueMode: 'percent', countdown: true, urgent: 10,
-    watch: 25, healthyColor: null, watchColor: null, urgentColor: null,
+    watch: 30, healthyColor: null, watchColor: null, urgentColor: null,
     intensity: 100, sensitivity: 100, particles: 24, trail: 680, spread: 100, gravity: 100,
     particleStyle: 'sparks', effectColors: null,
     preset: null
@@ -30,14 +72,14 @@
 
   var S = {
     page: 'overview',
-    lang: 'zh',
+    lang: 'zh-CN',
     mode: 'light',
     material: 'porcelain',
     motion: 'full',
     settings: Object.assign({}, DEFAULTS),
     hostData: null,
     items: [], view: [], accounts: [], providers: [], creditPools: [],
-    updates: null, operation: null,
+    updates: null, updateTag: null, operation: null,
     now: Date.now(),
     revision: 0, profile: 'local', synthetic: false,
     connected: false, connectionError: null, commandError: null,
@@ -50,6 +92,13 @@
     monthly: false,
     onlyWidget: false,
     trendWindow: '5h',
+    overviewFilter: 'all',
+    overviewSearch: '',
+    splitPct: loadSplitPct(),
+    creditMenuOpen: null,
+    previewOrbIdx: 0,
+    settingsActiveSection: 'set-sampling',
+    pendingSettingsAnchor: null,
     dragging: false,
     pointerDown: false,
     renderPending: false,
@@ -57,6 +106,10 @@
     accountId: null,
     poolId: null,
     accountFilter: '',
+    accountSort: loadAccountSort(),
+    accountQuickFilter: 'all',
+    accountPoolsCollapsed: null,
+    collapsedProviders: Object.create(null),
     focusId: null,
     focusStreak: 0,
     rates: Object.create(null),
@@ -88,12 +141,14 @@
     S.material = MATERIAL_OF[s.preset] || 'porcelain';
     S.motion = effectiveMotion();
 
+    var lang = QM.normalizeLang ? QM.normalizeLang(S.lang) : (S.lang || 'zh-CN');
+    S.lang = lang;
     root.setAttribute('data-mode', S.mode);
     root.setAttribute('data-material', S.material);
     root.setAttribute('data-motion', S.motion);
-    root.setAttribute('data-lang', S.lang);
+    root.setAttribute('data-lang', lang);
     root.setAttribute('data-density', s.density);
-    root.setAttribute('lang', S.lang === 'en' ? 'en' : 'zh-CN');
+    root.setAttribute('lang', lang);
     root.setAttribute('data-host', QM.api && QM.api.isHost() ? 'on' : 'off');
 
     if (s.accent) root.style.setProperty('--accent', s.accent);
@@ -463,6 +518,42 @@
     });
   }
 
+  function copyText(text, toastMessage) {
+    var val = String(text == null ? '' : text);
+    var msg = toastMessage || QM.t('ctx.copied', { v: val });
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(val).then(function () {
+        toast({ text: msg, ms: 2600 });
+      }, function () {
+        toast({ text: msg, ms: 3200 });
+      });
+    } else {
+      toast({ text: msg, ms: 2600 });
+    }
+  }
+
+  /** 在趋势图中独显或恢复全部曲线：若已是唯一可见曲线则恢复全部，否则仅保留该曲线。 */
+  function soloTrend(rowId) {
+    var rows = visibleItems().filter(function (r) { return !(r.scalar && !r.windows.length); });
+    if (!rows.length || !rowId) return false;
+    var others = rows.filter(function (r) { return r.id !== rowId; });
+    var alreadySolo = !S.legendOff[rowId] && others.length > 0 && others.every(function (r) { return !!S.legendOff[r.id]; });
+    if (alreadySolo) {
+      S.legendOff = {};
+      return false;
+    }
+    var next = {};
+    others.forEach(function (r) { next[r.id] = true; });
+    S.legendOff = next;
+    return true;
+  }
+
+  function isTrendSolo(rowId) {
+    var rows = visibleItems().filter(function (r) { return !(r.scalar && !r.windows.length); });
+    var others = rows.filter(function (r) { return r.id !== rowId; });
+    return !!rowId && !S.legendOff[rowId] && others.length > 0 && others.every(function (r) { return !!S.legendOff[r.id]; });
+  }
+
   /* ---------- 积分池共用领域助手（宿主模式与夹具模式共用） ---------- */
 
   var BUILTIN_POOL_META = {
@@ -566,10 +657,70 @@
     return String(whole).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   }
 
-  function formatMinor(minor, scale, unit, en) {
+  var BUILTIN_PROVIDER_COLOR = {
+    'opencode-go': '#91a9ff',
+    codex: '#7ed9bc',
+    'claude-code': '#D97757',
+    opendesign: '#d1a4ff',
+    antigravity: '#a5b2ef',
+    deepseek: '#75c8f3',
+    'command-code': '#f1b371',
+    'openai-credits': '#10A37F',
+    workbuddy: '#0CC8A5',
+    'trae-ai': '#32F08C',
+    'trae-cn': '#32F08C',
+    trae: '#32F08C'
+  };
+
+  function hashString(str) {
+    var h = 2166136261;
+    var s = String(str || '');
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return h >>> 0;
+  }
+
+  /** 鲜明账号色级联（#185）：显式 row.color -> 安全 provider.color -> 确定性 QM.PALETTE 哈希（零单调灰点）。 */
+  function accountColor(entryOrAccount, rows) {
+    var acct = entryOrAccount && entryOrAccount.account ? entryOrAccount.account : entryOrAccount;
+    var mode = S.mode === 'dark' ? 'dark' : 'light';
+    var acctId = acct && acct.id ? acct.id : '';
+    var list = Array.isArray(rows) ? rows : (QM.view || []).filter(function (r) { return r.accountId === acctId; });
+
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].color && U.hexOk(list[i].color)) {
+        var pair = QM.color && QM.color.derivePair ? QM.color.derivePair(list[i].color) : null;
+        if (pair) return pair[mode];
+      }
+    }
+
+    var provId = acct && acct.provider ? acct.provider : '';
+    var prov = (S.providers || []).filter(function (p) { return p.id === provId; })[0];
+    var provHex = (prov && U.hexOk(prov.color)) ? prov.color : (BUILTIN_PROVIDER_COLOR[provId] || null);
+    if (provHex && U.hexOk(provHex) && (!QM.color || !QM.color.nearStatus || !QM.color.nearStatus(provHex))) {
+      var pPair = QM.color && QM.color.derivePair ? QM.color.derivePair(provHex) : null;
+      if (pPair) return pPair[mode];
+      return provHex;
+    }
+
+    var vivid = (QM.PALETTE || []).filter(function (p) { return p && p.id !== 'stone' && p.id !== 'ink'; });
+    if (!vivid.length) vivid = QM.PALETTE || [];
+    if (vivid.length) {
+      var pick = vivid[hashString(acctId || provId || 'acct') % vivid.length];
+      return mode === 'dark' ? pick.dark : pick.light;
+    }
+    return 'var(--accent)';
+  }
+
+  function formatMinor(minor, scale, unit, langOrEn) {
     if (minor == null || !isFinite(minor) || minor < 0) return '—';
     var s = Math.max(0, Math.min(9, Number(scale) || 0));
     var u = String(unit || '').toLowerCase();
+    var useZh = typeof langOrEn === 'boolean'
+      ? !langOrEn
+      : (QM.isZh ? QM.isZh(langOrEn == null ? S.lang : langOrEn) : false);
     var div = pow10(s);
     var whole = Math.floor(minor / div);
     var frac = Math.round(minor % div);
@@ -584,8 +735,8 @@
     }
     if (u === 'usd') return '$' + num;
     if (u === 'cny') return '¥' + num;
-    if (u === 'credit') return en ? num + ' credits' : num + ' 积分';
-    if (u === 'request') return en ? num + ' req' : num + ' 次';
+    if (u === 'credit') return useZh ? num + ' 积分' : num + ' credits';
+    if (u === 'request') return useZh ? num + ' 次' : num + ' req';
     if (u === 'token') return num + ' tokens';
     return num;
   }
@@ -668,29 +819,50 @@
   }
 
   function providerDisplay(id) {
+    var found = (S.providers || []).filter(function (p) { return p.id === id; })[0];
+    var color = (found && found.color) || BUILTIN_PROVIDER_COLOR[id] || null;
     if (id === 'harness') {
-      return { id: 'harness', code: 'HM', name: QM.t('acc.customSource'), accent: 'var(--acct-stone)' };
+      return { id: 'harness', code: 'HM', name: QM.t('acc.customSource'), accent: 'var(--acct-stone)', color: color };
+    }
+    if (id === 'claude-code') {
+      return {
+        id: 'claude-code', code: (found && found.code) || 'CL',
+        name: QM.t('provider.claudeCode.name'), accent: color || 'var(--accent)', color: color
+      };
+    }
+    if (id === 'antigravity') {
+      return {
+        id: 'antigravity', code: (found && found.code) || 'AG',
+        name: QM.t('provider.googleAi.name'), accent: color || 'var(--accent)', color: color
+      };
+    }
+    if (id === 'codex') {
+      return {
+        id: 'codex', code: (found && found.code) || 'CX',
+        name: QM.t('provider.chatgptCodex.name'), accent: color || 'var(--accent)', color: color
+      };
     }
     var builtin = BUILTIN_PROVIDER_DISPLAY[id];
     if (builtin) {
       return {
         id: builtin.id,
         code: builtin.code,
-        name: S.lang === 'en' ? builtin.en : builtin.zh,
+        name: QM.isZh && QM.isZh(S.lang) ? builtin.zh : builtin.en,
         shortName: builtin.shortName,
-        accent: poolAccent(builtin.id)
+        accent: poolAccent(builtin.id),
+        color: color
       };
     }
-    var found = (S.providers || []).filter(function (p) { return p.id === id; })[0];
     if (found) {
       return {
         id: found.id,
         code: found.code || found.id,
         name: found.id === 'harness' ? QM.t('acc.customSource') : found.name,
-        accent: 'var(--accent)'
+        accent: color || 'var(--accent)',
+        color: color
       };
     }
-    return { id: id, code: id, name: id, accent: 'var(--accent)' };
+    return { id: id, code: id, name: id, accent: 'var(--accent)', color: color };
   }
 
   function normalizePool(raw) {
@@ -701,6 +873,8 @@
       enabled: raw.enabled != null ? !!raw.enabled : !!ev.enabled,
       widget: raw.widget != null ? !!raw.widget : (ev.widget !== false),
       pending: raw.pending != null ? !!raw.pending : !!ev.pending,
+      custom: !!(raw.custom || ev.custom),
+      hasHarness: !!(raw.hasHarness || ev.hasHarness),
       syncStatus: raw.syncStatus || ev.syncStatus || 'idle',
       error: raw.error != null ? raw.error : (ev.error || null),
       lots: Array.isArray(ev.lots) ? ev.lots : []
@@ -816,7 +990,7 @@
 
   function isActivePool(pool) {
     if (!pool) return false;
-    return !!(pool.enabled || pool.pending || hasRecord(pool) ||
+    return !!(pool.custom || pool.enabled || pool.pending || hasRecord(pool) ||
       pool.syncStatus === 'auth_required' || pool.error ||
       S.poolDrafts[pool.poolId] || S.pinnedPools[pool.poolId]);
   }
@@ -833,30 +1007,37 @@
     var list = pools();
     var trActive = list.filter(function (p) { return familyOf(p) === 'trae' && isActivePool(p); })[0];
     if (trActive) return trActive.poolId;
-    return S.lang === 'en' ? 'trae-ai-credits' : 'trae-cn-credits';
+    return (QM.isZh && QM.isZh(S.lang)) ? 'trae-cn-credits' : 'trae-ai-credits';
   }
 
   function poolTitle(pool) {
     if (!pool) return '';
-    if (pool.poolId === 'openai-credits') return QM.tr('OpenAI API 赠金', 'OpenAI API Credits');
-    if (pool.poolId === 'workbuddy-cn') return QM.tr('WorkBuddy 国内版', 'WorkBuddy CN');
+    var code = QM.currentLang ? QM.currentLang() : S.lang;
+    if (pool.poolId === 'openai-credits') {
+      return code === 'zh-CN' ? 'OpenAI API 赠金' : code === 'zh-TW' ? 'OpenAI API 贈金' : 'OpenAI API Credits';
+    }
+    if (pool.poolId === 'workbuddy-cn') {
+      return code === 'zh-CN' ? 'WorkBuddy 国内版' : code === 'zh-TW' ? 'WorkBuddy 中國版' : 'WorkBuddy CN';
+    }
     if (pool.poolId === 'workbuddy-ai') return 'WorkBuddy';
-    if (pool.poolId === 'trae-ai-credits') return QM.tr('Trae 国际版', 'Trae');
+    if (pool.poolId === 'trae-ai-credits') {
+      return code === 'zh-CN' ? 'Trae 国际版' : code === 'zh-TW' ? 'Trae 國際版' : 'Trae';
+    }
     if (pool.poolId === 'trae-cn-credits') return 'Trae CN';
     return pool.label || pool.poolId;
   }
 
   function deductionOrderText(pool) {
     if (!pool) return '';
-    var en = S.lang === 'en';
+    var zh = QM.isZh ? QM.isZh(S.lang) : false;
     var meta = BUILTIN_POOL_META[pool.poolId];
     if (meta && (meta.deductionOrderZh || meta.deductionOrderEn)) {
-      return en ? (meta.deductionOrderEn || '') : (meta.deductionOrderZh || '');
+      return zh ? (meta.deductionOrderZh || '') : (meta.deductionOrderEn || '');
     }
     return pool.deductionOrder || '';
   }
 
-  function expiryDateText(expiry, en) {
+  function expiryDateText(expiry) {
     if (!expiry) return '';
     if (expiry.kind === 'date' && expiry.date) return expiry.date;
     if (expiry.kind === 'at' && expiry.at) {
@@ -865,12 +1046,13 @@
       var d = new Date(ms);
       return toIsoDate(d) + ' ' + F.clock(ms);
     }
-    if (expiry.kind === 'perpetual') return en ? 'Perpetual' : '永久有效';
-    return en ? 'Expiry unknown' : '到期未知';
+    if (expiry.kind === 'perpetual') return QM.t('cp.expiry.perpetual');
+    return QM.t('cp.pill.unknown');
   }
 
-  function expiryTooltip(expiry, en) {
+  function expiryTooltip(expiry) {
     if (!expiry) return '';
+    var zh = QM.isZh ? QM.isZh(S.lang) : false;
     if (expiry.kind === 'date' && expiry.date) {
       var tz = '';
       if (expiry.tzOffsetMinutes != null) {
@@ -881,12 +1063,16 @@
         var m = abs % 60;
         tz = ' (UTC' + sign + h + (m ? ':' + (m < 10 ? '0' : '') + m : '') + ')';
       }
-      return (en ? 'Date: ' : '到期日期：') + expiry.date + tz;
+      return (zh ? '到期日期：' : QM.t('time.duePrefix') + ': ') + expiry.date + tz;
     }
     if (expiry.kind === 'at' && expiry.at) {
       var ms = Date.parse(expiry.at);
-      var local = isFinite(ms) ? new Date(ms).toLocaleString(en ? 'en-US' : 'zh-CN') : expiry.at;
-      return (en ? 'Exact expiry: ' : '精确到期时刻：') + local + ' · UTC ' + expiry.at;
+      var local = expiry.at;
+      if (isFinite(ms)) {
+        try { local = new Date(ms).toLocaleString(S.lang || 'en'); }
+        catch (_) { local = new Date(ms).toLocaleString('en-US'); }
+      }
+      return (zh ? '精确到期时刻：' : QM.t('time.duePrefix') + ': ') + local + ' · UTC ' + expiry.at;
     }
     return '';
   }
@@ -918,9 +1104,10 @@
       ];
     }
     if (poolId === 'workbuddy-cn') {
+      var code = QM.currentLang ? QM.currentLang() : S.lang;
       return [
         { label: 'Free 500', total: '500' },
-        { label: QM.tr('标准版 4,000', 'Standard 4,000'), total: '4000' },
+        { label: code === 'zh-CN' ? '标准版 4,000' : code === 'zh-TW' ? '標準版 4,000' : 'Standard 4,000', total: '4000' },
         { label: 'Pro 9,000', total: '9000' },
         { label: 'Ultra 50,000', total: '50000' }
       ];
@@ -981,7 +1168,15 @@
   QM.S = S;
   QM.DEFAULTS = DEFAULTS;
   QM.MATERIAL_OF = MATERIAL_OF;
+  QM.TERRACOTTA_THEME = TERRACOTTA_THEME;
   QM.PALETTE = (QM.fixtures && QM.fixtures.palette) || [];
+  QM.ACCOUNT_SORTS = ACCOUNT_SORTS;
+  QM.saveAccountSort = saveAccountSort;
+  QM.saveSplitPct = saveSplitPct;
+  QM.accountColor = accountColor;
+  QM.copyText = copyText;
+  QM.soloTrend = soloTrend;
+  QM.isTrendSolo = isTrendSolo;
   QM.view = [];
   QM.render = render;
   QM.renderBackground = renderBackground;

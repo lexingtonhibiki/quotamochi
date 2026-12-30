@@ -69,7 +69,6 @@ pub fn preset_theme(choice: StudioPreset, theme: &Theme, rotation: &ThemeRotatio
 pub const INK: Color32 = rgb(0xECEEF2);
 pub const INK_DIM: Color32 = rgb(0x9AA0AA);
 pub const TRACK: Color32 = rgb(0x2A2D35);
-pub const HEALTHY: Color32 = rgb(0x34C9AA);
 pub const WARNING: Color32 = rgb(0xF2A33A);
 pub const CRITICAL: Color32 = rgb(0xFF6166);
 
@@ -153,7 +152,6 @@ pub struct Palette {
     pub ink: Color32,
     pub secondary: Color32,
     pub tertiary: Color32,
-    pub disabled: Color32,
     pub bar: Color32,
     pub track: Color32,
     pub accent: Color32,
@@ -163,7 +161,6 @@ pub struct Palette {
     pub critical: Color32,
     pub live: Color32,
     pub demo: Color32,
-    pub demo_tint: Color32,
     pub light: bool,
 }
 
@@ -242,7 +239,6 @@ impl Palette {
             } else {
                 mix(rgb(0x888E99), accent, 0.06)
             },
-            disabled: if light { rgb(0x8A8E96) } else { rgb(0x666B75) },
             bar: if high {
                 Color32::WHITE
             } else if light {
@@ -290,7 +286,6 @@ impl Palette {
                 mix(accent, Color32::WHITE, 0.06)
             },
             demo: if light { rgb(0x654BB8) } else { rgb(0xA99BFF) },
-            demo_tint: if light { rgb(0xECE5F7) } else { rgb(0x26233A) },
             light,
         }
     }

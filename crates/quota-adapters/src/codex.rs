@@ -29,6 +29,9 @@ use crate::{
 struct RateLimits {
     rate_limits: Bucket,
     rate_limits_by_limit_id: Option<BTreeMap<String, Bucket>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    plan_type: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -37,17 +40,26 @@ struct Bucket {
     primary: Option<Window>,
     secondary: Option<Window>,
     credits: Option<Credits>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    plan_type: Option<Value>,
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Credits {
     balance: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    has_credits: Option<bool>,
+    #[serde(default)]
+    unlimited: Option<bool>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Window {
-    used_percent: i32,
+    used_percent: f64,
     window_duration_mins: Option<i64>,
     resets_at: Option<i64>,
 }
@@ -112,9 +124,189 @@ pub fn locate_binary(override_bin: Option<&Path>) -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        installed_windows_codex()
+        locate_windows_codex_binary()
     }
     #[cfg(not(windows))]
+    None
+}
+
+#[cfg(windows)]
+fn locate_windows_codex_binary() -> Option<PathBuf> {
+    let local_app_data = env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    let app_data = env::var_os("APPDATA").map(PathBuf::from);
+    let home_dir = env::home_dir();
+    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|paths| {
+            env::split_paths(&paths)
+                .filter(|dir| dir.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 1. Official standalone / PowerShell installer.
+    if let Some(dir) = local_app_data.as_deref() {
+        for candidate in official_windows_installer_paths(dir) {
+            if let Some(exe) = native_executable(&candidate) {
+                return Some(exe);
+            }
+        }
+    }
+    // 2. Microsoft Store / MSIX Codex package.
+    if let Some(exe) = installed_windows_codex() {
+        return Some(exe);
+    }
+    // 3. npm global `@openai/codex` native binary & VS Code `openai.chatgpt-*` extension.
+    discover_windows_fallback_codex(app_data.as_deref(), home_dir.as_deref(), &path_dirs)
+}
+
+#[cfg(any(windows, test))]
+fn official_windows_installer_paths(local_app_data: &Path) -> [PathBuf; 2] {
+    [
+        local_app_data.join(r"Programs\OpenAI\Codex\bin\codex.exe"),
+        local_app_data.join(r"Programs\OpenAI\Codex\codex.exe"),
+    ]
+}
+
+#[cfg(any(windows, test))]
+fn windows_arch_targets() -> &'static [(&'static str, &'static str, &'static str)] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        &[
+            ("arm64", "aarch64-pc-windows-msvc", "windows-aarch64"),
+            ("x64", "x86_64-pc-windows-msvc", "windows-x86_64"),
+        ]
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        &[("x64", "x86_64-pc-windows-msvc", "windows-x86_64")]
+    }
+}
+
+#[cfg(any(windows, test))]
+fn npm_codex_candidates(node_modules: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    for &(arch, triple, _) in windows_arch_targets() {
+        candidates.push(
+            node_modules
+                .join("@openai")
+                .join(format!("codex-win32-{arch}"))
+                .join("vendor")
+                .join(triple)
+                .join("codex")
+                .join("codex.exe"),
+        );
+        candidates.push(
+            node_modules
+                .join("@openai")
+                .join("codex")
+                .join("node_modules")
+                .join("@openai")
+                .join(format!("codex-win32-{arch}"))
+                .join("vendor")
+                .join(triple)
+                .join("codex")
+                .join("codex.exe"),
+        );
+        candidates.push(
+            node_modules
+                .join("@openai")
+                .join("codex")
+                .join("vendor")
+                .join(triple)
+                .join("codex")
+                .join("codex.exe"),
+        );
+    }
+    candidates.push(
+        node_modules
+            .join("@openai")
+            .join("codex")
+            .join("bin")
+            .join("codex.exe"),
+    );
+    candidates
+}
+
+#[cfg(any(windows, test))]
+fn parse_extension_version_key(name: &str) -> (Vec<u64>, String) {
+    let lower = name.to_ascii_lowercase();
+    let suffix = lower.strip_prefix("openai.chatgpt-").unwrap_or(&lower);
+    let numeric_part = suffix.split('-').next().unwrap_or("");
+    let nums = numeric_part
+        .split('.')
+        .filter_map(|part| part.parse::<u64>().ok())
+        .collect();
+    (nums, lower)
+}
+
+#[cfg(any(windows, test))]
+fn vscode_codex_candidates(extensions_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(extensions_dir) else {
+        return Vec::new();
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            if !name.to_ascii_lowercase().starts_with("openai.chatgpt-") {
+                return None;
+            }
+            entry.file_type().ok()?.is_dir().then_some((name, entry.path()))
+        })
+        .collect();
+    dirs.sort_by(|(a, _), (b, _)| {
+        parse_extension_version_key(b).cmp(&parse_extension_version_key(a))
+    });
+
+    let mut candidates = Vec::new();
+    for (_, ext_dir) in dirs {
+        for &(arch, _, vs_arch) in windows_arch_targets() {
+            candidates.push(ext_dir.join("bin").join(vs_arch).join("codex.exe"));
+            candidates.push(
+                ext_dir
+                    .join("bin")
+                    .join(format!("win32-{arch}"))
+                    .join("codex.exe"),
+            );
+        }
+        candidates.push(ext_dir.join("bin").join("codex.exe"));
+    }
+    candidates
+}
+
+#[cfg(any(windows, test))]
+fn discover_windows_fallback_codex(
+    app_data: Option<&Path>,
+    home_dir: Option<&Path>,
+    path_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    let mut node_module_roots = Vec::new();
+    if let Some(dir) = app_data {
+        node_module_roots.push(dir.join("npm").join("node_modules"));
+    }
+    for dir in path_dirs {
+        let candidate_root = dir.join("node_modules");
+        if !node_module_roots.contains(&candidate_root) {
+            node_module_roots.push(candidate_root);
+        }
+    }
+    for root in node_module_roots {
+        for candidate in npm_codex_candidates(&root) {
+            if let Some(exe) = native_executable(&candidate) {
+                return Some(exe);
+            }
+        }
+    }
+    if let Some(home) = home_dir {
+        for folder in [".vscode", ".vscode-insiders"] {
+            let ext_dir = home.join(folder).join("extensions");
+            for candidate in vscode_codex_candidates(&ext_dir) {
+                if let Some(exe) = native_executable(&candidate) {
+                    return Some(exe);
+                }
+            }
+        }
+    }
     None
 }
 
@@ -304,10 +496,19 @@ fn normalize(limits: RateLimits) -> Result<Vec<Meter>, Fault> {
             let Some(window) = window else {
                 continue;
             };
+            if !window.used_percent.is_finite() {
+                return Err(Fault::Adapter("invalid_response"));
+            }
+            let used_percent = window.used_percent.clamp(0.0, 100.0);
+            let remaining_percent =
+                ((100.0 - used_percent) * 1_000_000.0).round() / 1_000_000.0;
             let (label, kind) = match window.window_duration_mins {
                 Some(300) => ("5h".to_owned(), MeterKind::Rolling),
                 Some(10080) => ("1w".to_owned(), MeterKind::Periodic),
-                Some(minutes) if minutes > 0 => (format!("{minutes}m"), MeterKind::Periodic),
+                Some(40320..=44640) => ("1m".to_owned(), MeterKind::Periodic),
+                Some(minutes) if minutes > 0 => {
+                    (format_window_minutes(minutes), MeterKind::Periodic)
+                }
                 _ if index == 0 => ("primary".into(), MeterKind::Rolling),
                 _ => ("secondary".into(), MeterKind::Periodic),
             };
@@ -323,9 +524,7 @@ fn normalize(limits: RateLimits) -> Result<Vec<Meter>, Fault> {
                 id,
                 label: label_for(&label),
                 kind,
-                limit: Limit::Ratio {
-                    remaining_percent: (100.0 - f64::from(window.used_percent)).clamp(0.0, 100.0),
-                },
+                limit: Limit::Ratio { remaining_percent },
                 reset: window
                     .resets_at
                     .and_then(|at| DateTime::from_timestamp(at, 0))
@@ -335,6 +534,7 @@ fn normalize(limits: RateLimits) -> Result<Vec<Meter>, Fault> {
         }
         if let Some(remaining) = bucket
             .credits
+            .filter(|credits| !credits.unlimited.unwrap_or(false))
             .and_then(|credits| credits.balance)
             .filter(|value| valid_decimal(value))
         {
@@ -354,4 +554,184 @@ fn normalize(limits: RateLimits) -> Result<Vec<Meter>, Fault> {
         }
     }
     Ok(meters)
+}
+
+fn format_window_minutes(minutes: i64) -> String {
+    if minutes >= 1440 && minutes % 1440 == 0 {
+        format!("{}d", minutes / 1440)
+    } else if minutes >= 60 && minutes % 60 == 0 {
+        format!("{}h", minutes / 60)
+    } else {
+        format!("{minutes}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn normalize_maps_monthly_windows_to_1m_and_formats_other_durations_cleanly() {
+        for monthly_mins in [40320_i64, 41760, 43200, 44640] {
+            let payload: RateLimits = serde_json::from_value(json!({
+                "rateLimits": {
+                    "primary": {"usedPercent": 20, "windowDurationMins": 300},
+                    "secondary": {"usedPercent": 35, "windowDurationMins": monthly_mins}
+                }
+            }))
+            .unwrap();
+            let meters = normalize(payload).unwrap();
+            assert_eq!(meters.len(), 2);
+            assert_eq!(meters[0].id, "5h");
+            assert_eq!(meters[0].kind, MeterKind::Rolling);
+            assert_eq!(meters[1].id, "1m", "minutes={monthly_mins}");
+            assert_eq!(meters[1].label, "1m", "minutes={monthly_mins}");
+            assert_eq!(meters[1].kind, MeterKind::Periodic);
+            assert!(matches!(
+                meters[1].limit,
+                Limit::Ratio { remaining_percent } if remaining_percent == 65.0
+            ));
+        }
+
+        // Daily, hourly, and sub-hour/non-whole-hour durations format cleanly.
+        let payload: RateLimits = serde_json::from_value(json!({
+            "rateLimits": {
+                "primary": {"usedPercent": 10, "windowDurationMins": 1440},
+                "secondary": {"usedPercent": 25, "windowDurationMins": 120}
+            }
+        }))
+        .unwrap();
+        let meters = normalize(payload).unwrap();
+        assert_eq!(meters[0].id, "1d");
+        assert_eq!(meters[0].label, "1d");
+        assert_eq!(meters[0].kind, MeterKind::Periodic);
+        assert_eq!(meters[1].id, "2h");
+        assert_eq!(meters[1].label, "2h");
+        assert_eq!(meters[1].kind, MeterKind::Periodic);
+
+        assert_eq!(format_window_minutes(2880), "2d");
+        assert_eq!(format_window_minutes(60), "1h");
+        assert_eq!(format_window_minutes(45), "45m");
+        assert_eq!(format_window_minutes(90), "90m");
+    }
+
+    #[test]
+    fn normalize_supports_float_used_percent_clamps_and_rejects_non_finite() {
+        let payload: RateLimits = serde_json::from_value(json!({
+            "planType": "plus",
+            "accountEmail": "hidden@example.test",
+            "rateLimits": {
+                "planType": "plus",
+                "primary": {"usedPercent": 23.4, "windowDurationMins": 300},
+                "secondary": {"usedPercent": 115.5, "windowDurationMins": 10080},
+                "credits": {"hasCredits": true, "unlimited": true, "balance": "0"}
+            }
+        }))
+        .unwrap();
+        let meters = normalize(payload).unwrap();
+        assert_eq!(meters.len(), 2, "unlimited credits should not emit misleading 0 balance");
+        assert!(matches!(
+            meters[0].limit,
+            Limit::Ratio { remaining_percent } if (remaining_percent - 76.6).abs() < 1e-6
+        ));
+        assert!(matches!(
+            meters[1].limit,
+            Limit::Ratio { remaining_percent } if remaining_percent == 0.0
+        ));
+        let serialized = serde_json::to_string(&meters).unwrap();
+        assert!(!serialized.contains("hidden@example.test"));
+        assert!(!serialized.contains("plus"));
+
+        // Negative usedPercent clamps to 100% remaining.
+        let negative: RateLimits = serde_json::from_value(json!({
+            "rateLimits": {
+                "primary": {"usedPercent": -4.5, "windowDurationMins": 300}
+            }
+        }))
+        .unwrap();
+        let neg_meters = normalize(negative).unwrap();
+        assert!(matches!(
+            neg_meters[0].limit,
+            Limit::Ratio { remaining_percent } if remaining_percent == 100.0
+        ));
+
+        // Non-finite values are rejected cleanly.
+        let nan_limits = RateLimits {
+            rate_limits: Bucket {
+                primary: Some(Window {
+                    used_percent: f64::NAN,
+                    window_duration_mins: Some(300),
+                    resets_at: None,
+                }),
+                secondary: None,
+                credits: None,
+                plan_type: None,
+            },
+            rate_limits_by_limit_id: None,
+            plan_type: None,
+        };
+        assert!(matches!(
+            normalize(nan_limits),
+            Err(Fault::Adapter("invalid_response"))
+        ));
+    }
+
+    #[test]
+    fn windows_codex_discovery_finds_installer_npm_and_newest_vscode_extension() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Official installer location.
+        let local_app_data = dir.path().join("LocalAppData");
+        let installer_exe = local_app_data.join(r"Programs\OpenAI\Codex\bin\codex.exe");
+        fs::create_dir_all(installer_exe.parent().unwrap()).unwrap();
+        fs::write(&installer_exe, b"exe").unwrap();
+        let found_installer = official_windows_installer_paths(&local_app_data)
+            .into_iter()
+            .find_map(|p| native_executable(&p));
+        assert_eq!(found_installer, Some(installer_exe.canonicalize().unwrap()));
+
+        // 2. npm global `@openai/codex` native .exe (ignores .cmd shims).
+        let app_data = dir.path().join("Roaming");
+        let npm_bin = app_data.join("npm");
+        fs::create_dir_all(&npm_bin).unwrap();
+        fs::write(npm_bin.join("codex.cmd"), b"@echo off").unwrap();
+        let &(arch, triple, vs_arch) = &windows_arch_targets()[0];
+        let npm_exe = npm_bin
+            .join("node_modules")
+            .join("@openai")
+            .join(format!("codex-win32-{arch}"))
+            .join("vendor")
+            .join(triple)
+            .join("codex")
+            .join("codex.exe");
+        fs::create_dir_all(npm_exe.parent().unwrap()).unwrap();
+        fs::write(&npm_exe, b"exe").unwrap();
+        assert_eq!(
+            discover_windows_fallback_codex(Some(&app_data), None, &[]),
+            Some(npm_exe.canonicalize().unwrap())
+        );
+
+        // 3. VS Code `openai.chatgpt-*` extension picks newest semver version.
+        let home = dir.path().join("Home");
+        let ext_root = home.join(".vscode").join("extensions");
+        let old_exe = ext_root
+            .join("openai.chatgpt-0.9.5-win32-x64")
+            .join("bin")
+            .join(vs_arch)
+            .join("codex.exe");
+        let new_exe = ext_root
+            .join("openai.chatgpt-0.10.1-win32-x64")
+            .join("bin")
+            .join(vs_arch)
+            .join("codex.exe");
+        fs::create_dir_all(old_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(new_exe.parent().unwrap()).unwrap();
+        fs::write(&old_exe, b"old").unwrap();
+        fs::write(&new_exe, b"new").unwrap();
+        assert_eq!(
+            discover_windows_fallback_codex(None, Some(&home), &[]),
+            Some(new_exe.canonicalize().unwrap())
+        );
+    }
 }

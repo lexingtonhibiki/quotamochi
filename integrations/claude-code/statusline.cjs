@@ -7,7 +7,10 @@ const path = require("node:path");
 const { createHash, randomUUID } = require("node:crypto");
 const { parseArgs } = require("node:util");
 
-const windows = [["five_hour", "5h"], ["seven_day", "1w"]];
+const windows = [
+  ["five_hour", "5h", "rolling"],
+  ["seven_day", "1w", "periodic"],
+];
 const maxInput = 1024 * 1024;
 const lockLimit = 3000;
 const lockVersion = 2;
@@ -18,7 +21,7 @@ const maxTicket = 999_999_999_999;
 
 function readMeters(input, now) {
   const meters = [];
-  for (const [key, id] of windows) {
+  for (const [key, id, kind] of windows) {
     const reading = input?.rate_limits?.[key];
     const used = reading?.used_percentage;
     if (!Number.isFinite(used) || used < 0 || used > 100) continue;
@@ -32,7 +35,7 @@ function readMeters(input, now) {
     meters.push({
       id,
       label: id,
-      kind: "rolling",
+      kind,
       limit: { kind: "ratio", remainingPercent: Number((100 - used).toFixed(6)) },
       reset,
     });

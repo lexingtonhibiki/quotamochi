@@ -71,7 +71,7 @@ test("converts only reported rate limits and reset times, with no session data",
   assert.deepEqual(f.read().meters, [
     { id: "5h", label: "5h", kind: "rolling", limit: { kind: "ratio", remainingPercent: 76.5 },
       reset: { kind: "at", at: new Date(reset * 1000).toISOString() } },
-    { id: "1w", label: "1w", kind: "rolling", limit: { kind: "ratio", remainingPercent: 0 },
+    { id: "1w", label: "1w", kind: "periodic", limit: { kind: "ratio", remainingPercent: 0 },
       reset: { kind: "unknown" } },
   ]);
   assert.doesNotMatch(JSON.stringify(f.read()), /fixture-|spend_limit/);

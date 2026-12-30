@@ -16,7 +16,9 @@ use crate::effects::{EffectPreset, QuotaColors};
 
 pub const FILE: &str = "native-layout.json";
 pub const WIDGET_MIN: (u32, u32) = (140, 44);
-pub const WIDGET_MAX: (u32, u32) = (720, 360);
+pub const WIDGET_MAX: (u32, u32) = (720, 640);
+/// Logical diameter of the floating compact orb (`60px` ceramic/obsidian disc + `6px` transparent perimeter).
+pub const WIDGET_BALL_SIZE: u32 = 72;
 pub const WIDGET_CREDIT_ROW_HEIGHT: u32 = 22;
 pub const WIDGET_CREDIT_OVERFLOW_HEIGHT: u32 = 14;
 pub const MAX_WIDGET_CREDIT_POOLS: usize = 4;
@@ -219,7 +221,7 @@ impl WidgetColumns {
     pub fn sized(self, settings: &WidgetOptions) -> WidgetOptions {
         let mut options = settings.clone();
         if settings.compact_ball {
-            let size = settings.scaled(56);
+            let size = settings.scaled(WIDGET_BALL_SIZE);
             options.width = size;
             options.height = size;
             return options;
@@ -289,10 +291,6 @@ pub struct Background {
 }
 
 impl Appearance {
-    pub fn window_count(&self) -> usize {
-        2 + usize::from(self.show_monthly)
-    }
-
     pub fn validate(&self) -> Result<(), String> {
         self.effects.validate()?;
         if !DESKTOP_POLL_RANGE.contains(&self.sample_interval_seconds) {
@@ -472,7 +470,7 @@ mod tests {
         let expanded = columns.sized(&settings);
         settings.compact_ball = true;
         let ball = columns.sized(&settings);
-        assert_eq!((ball.width, ball.height), (64, 64));
+        assert_eq!((ball.width, ball.height), (83, 83));
         assert!(ball.show_monthly);
         settings.compact_ball = false;
         assert_eq!(columns.sized(&settings), expanded);
@@ -498,7 +496,7 @@ mod tests {
         widget.height = WIDGET_MAX.1;
         assert_eq!(columns.sized(&widget).height, WIDGET_MAX.1);
         widget.compact_ball = true;
-        assert_eq!(columns.sized(&widget).height, widget.scaled(56));
+        assert_eq!(columns.sized(&widget).height, widget.scaled(WIDGET_BALL_SIZE));
     }
 
     #[test]
@@ -520,6 +518,25 @@ mod tests {
 
         columns.set_credit_pools(5);
         assert_eq!(columns.sized(&widget).height, 22 + 4 * 22 + 14);
+    }
+
+    #[test]
+    fn tall_expanded_widget_heights_up_to_640_validate_and_clamp_cleanly() {
+        assert_eq!(WIDGET_MAX.1, 640);
+        let mut appearance = Appearance::default();
+        appearance.widget.height = 520;
+        assert!(appearance.validate().is_ok());
+
+        let mut columns = WidgetColumns::default();
+        columns.set_credit_pools(3);
+        assert_eq!(columns.sized(&appearance.widget).height, 520 + 66);
+
+        appearance.widget.height = WIDGET_MAX.1;
+        assert!(appearance.validate().is_ok());
+        assert_eq!(columns.sized(&appearance.widget).height, WIDGET_MAX.1);
+
+        appearance.widget.height = WIDGET_MAX.1 + 1;
+        assert!(appearance.validate().is_err());
     }
 
     #[test]

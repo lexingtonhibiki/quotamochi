@@ -28,17 +28,19 @@
   var HELP = {
     'opencode-go': ['打开 OpenCode Go 控制台', 'Open the OpenCode Go console'],
     codex: ['Codex 登录指南', 'Codex sign-in guide'],
+    'claude-code': ['Claude Code 文档', 'Claude Code docs'],
     opendesign: ['打开 OpenDesign 网页', 'Open OpenDesign in your browser'],
     deepseek: ['打开 DeepSeek API 密钥页面', 'Open the DeepSeek API keys page'],
     'command-code': ['打开 Command Code Studio', 'Open Command Code Studio'],
     antigravity: ['Antigravity 安装与登录指南', 'Antigravity installation and sign-in guide']
   };
 
-  var SUBSCRIPTION_IDS = ['codex', 'antigravity', 'opencode-go', 'opendesign', 'command-code'];
+  var SUBSCRIPTION_IDS = ['codex', 'claude-code', 'antigravity', 'opencode-go', 'opendesign', 'command-code'];
   var BALANCE_CUSTOM_IDS = ['deepseek', 'harness'];
 
   var CATALOG_BADGE = {
     codex: { key: 'acc.catalog.badge.local', tone: 'ok' },
+    'claude-code': { key: 'acc.catalog.badge.local', tone: 'ok' },
     antigravity: { key: 'acc.catalog.badge.cli', tone: 'ok' },
     'opencode-go': { key: 'acc.catalog.badge.localKey', tone: '' },
     opendesign: { key: 'acc.catalog.badge.auth', tone: 'accent' },
@@ -50,6 +52,14 @@
     deepseek: { key: 'acc.catalog.badge.key', tone: '' },
     harness: { key: 'acc.catalog.badge.custom', tone: '' }
   };
+
+  var PROVIDER_HINT_KEY = {
+    'claude-code': 'provider.claudeCode.hint',
+    antigravity: 'provider.googleAi.hint',
+    codex: 'provider.chatgptCodex.hint'
+  };
+
+  var CLAUDE_CODE_INSTALL_CMD = 'aqd claude-code install';
 
   var TEMPLATE = JSON.stringify({
     type: 'quotamochi.source',
@@ -75,9 +85,18 @@
     var input = '<input class="input" type="' + (opts.secret ? 'password' : 'text') + '" data-draft="' + U.esc(key) + '"' +
       ' autocomplete="off" spellcheck="false" value="' + U.esc(opts.secret ? '' : (value || '')) + '"' +
       (opts.placeholder ? ' placeholder="' + U.esc(opts.placeholder) + '"' : '') +
+      (opts.maxlength ? ' maxlength="' + U.esc(opts.maxlength) + '"' : '') +
       (opts.readonly ? ' readonly' : '') + '>';
     return '<label class="editor-field"><span>' + U.esc(label) + '</span>' + input + '</label>' +
       (opts.browse ? button(t('common.browse'), 'browse', opts.browse) : '');
+  }
+
+  function groupShortField(group) {
+    return '<label class="editor-field"><span>' +
+      U.esc(QM.t('acc.groupShortName', { g: group.label || group.id })) + '</span>' +
+      '<input class="input" type="text" data-group-short="' + U.esc(group.id) + '"' +
+      ' autocomplete="off" spellcheck="false" maxlength="20" value="' + U.esc(group.shortName || '') + '"' +
+      ' placeholder="' + U.esc(group.defaultShort || t('acc.shortAutoPlaceholder')) + '"></label>';
   }
 
   function select(label, key, value, choices) {
@@ -113,7 +132,7 @@
 
   function catalogCardHtml(id, name, actionAttr, actionVal) {
     var badge = CATALOG_BADGE[id];
-    var hintKey = 'acc.catalog.hint.' + id;
+    var hintKey = PROVIDER_HINT_KEY[id] || ('acc.catalog.hint.' + id);
     var hint = QM.i18nHas && QM.i18nHas(hintKey) ? t(hintKey) : '';
     return '<button type="button" class="catalog-card" ' + actionAttr + '="' + U.esc(actionVal) + '">' +
       '<div class="catalog-card-head"><b>' + U.esc(name) + '</b>' +
@@ -129,7 +148,9 @@
     var byId = Object.create(null);
     providers.forEach(function (p) { byId[p.id] = p; });
 
-    var subCards = SUBSCRIPTION_IDS.filter(function (id) { return !!byId[id]; }).map(function (id) {
+    var subCards = SUBSCRIPTION_IDS.filter(function (id) {
+      return !!byId[id] || id === 'claude-code';
+    }).map(function (id) {
       return catalogCardHtml(id, providerName(id), 'data-account-action="add" data-value', id);
     }).join('');
 
@@ -194,6 +215,21 @@
   }
 
   function credentialForm(f) {
+    if (f.provider === 'claude-code') {
+      return '<div class="wait-state" data-claude-code-guide="1">' +
+        '<b>' + U.esc(t('provider.claudeCode.setupBtn')) + '</b>' +
+        '<p class="note">' + U.esc(t('provider.claudeCode.hint')) + '</p>' +
+        '<div class="editor-actions">' +
+        '<code>' + U.esc(CLAUDE_CODE_INSTALL_CMD) + '</code>' +
+        button(t('common.copy'), 'copyClaudeCmd', CLAUDE_CODE_INSTALL_CMD) +
+        '</div>' +
+        '<p class="note">' + U.esc(t('provider.claudeCode.setupDone')) + '</p>' +
+        '<p class="note">' + U.esc(tr(
+          '自动通过 --forward 保留您已有的 statusLine 钩子；也可在下方直接指定快照文件路径。',
+          'Automatically preserves any existing statusLine hook via --forward, or point directly to a File Harness snapshot below.')) + '</p>' +
+        '</div>' +
+        field(t('acc.file'), 'file', f.file, { browse: 'harnessJson', placeholder: '~/.quotamochi/claude-code/snapshot.json' });
+    }
     if (f.provider === 'antigravity' && f.harness === 'none') {
       return '<p class="note">' + U.esc(tr('先点「保存并测试」，通过本机 agy CLI 读取额度。如果提示登录失效，再打开 CLI 登录，在浏览器完成授权后回来重试。',
         'Choose Save and test to check usage through the local agy CLI. If required, open CLI sign-in, authorize in the browser and retry.')) + '</p>' +
@@ -257,6 +293,7 @@
     var source = !Object.prototype.hasOwnProperty.call(HELP, f.provider);
     var busy = editor.busy || editor.awaiting;
     var localAg = f.provider === 'antigravity' && f.harness === 'none';
+    var isClaudeCode = f.provider === 'claude-code';
     var testAg = localAg && f.enabled !== false && !f.editingId;
     var isTool = f.provider === 'codex' || f.provider === 'antigravity';
     var approval = op && op.approvalCode && editor.awaiting
@@ -265,23 +302,32 @@
       : '';
     var advanced = '<details data-account-advanced' + (editor.advanced ? ' open' : '') + '><summary>' +
       U.esc(t('acc.advanced')) + '</summary><div class="editor-grid">' +
-      (source ? '' : sourceForm(f, false)) +
+      (source || isClaudeCode ? '' : sourceForm(f, false)) +
       (!f.editingId && source ? field(t('acc.customProvider'), 'customProvider', f.customProvider) : '') +
       field(t('acc.id'), 'id', f.id, { readonly: !!f.editingId }) +
       field(t('acc.name'), 'name', f.name) +
       (isTool ? field(t('acc.cliPath'), 'cliPath', f.cliPath, { browse: 'providerCli' }) : '') +
-      (f.provider === 'opendesign' || f.provider === 'antigravity' ? '' : field(t('acc.baseUrl'), 'baseUrl', f.baseUrl)) +
+      (f.provider === 'opendesign' || f.provider === 'antigravity' || isClaudeCode ? '' : field(t('acc.baseUrl'), 'baseUrl', f.baseUrl)) +
       field(t('acc.poll'), 'pollSeconds', f.pollSeconds) +
       field(t('acc.ttl'), 'ttlSeconds', f.ttlSeconds) + '</div></details>';
+
+    var groupShorts = Array.isArray(f.groupShortNames) && f.groupShortNames.length ? f.groupShortNames : null;
+    var shortFields = groupShorts
+      ? groupShorts.map(groupShortField).join('')
+      : field(t('acc.shortName'), 'shortName', f.shortName || '', {
+        maxlength: 20,
+        placeholder: f.shortNameDefault || t('acc.shortAutoPlaceholder')
+      });
 
     return '<form id="account-editor" class="editor-form">' +
       '<h2>' + U.esc(f.editingId ? t('common.edit') + ' · ' + providerName(f.provider) : t('acc.wiz.title')) + '</h2>' +
       '<fieldset' + (busy ? ' disabled' : '') + ' style="border:0;padding:0;margin:0">' +
       '<div class="editor-grid">' +
       field(t('acc.alias'), 'alias', f.alias) +
-      (source ? '' : field(t('acc.shortName'), '__short', shortOf(f), { readonly: true })) +
+      shortFields +
       '</div>' +
-      (localAg ? '' : '<p class="note">' + U.esc(t('acc.secretNote')) + '</p>') +
+      '<p class="note">' + U.esc(t('acc.shortClearHint')) + '</p>' +
+      (localAg || isClaudeCode ? '' : '<p class="note">' + U.esc(t('acc.secretNote')) + '</p>') +
       (source ? sourceForm(f, true) : credentialForm(f)) + advanced +
       '<div class="editor-actions">' +
       '<button class="btn btn-primary" type="submit">' +
@@ -291,14 +337,6 @@
       (busy ? '<div class="wait-state"><span class="spin" aria-hidden="true"></span>' +
         U.esc(editor.awaiting && !testAg ? t('acc.wiz.auth.waiting') : t('acc.testing')) + '</div>' : '') +
       approval + notice(op) + '</form>';
-  }
-
-  /** 短名由宿主派生，不可编辑（AccountEditor 没有该字段）。 */
-  function shortOf(f) {
-    var id = f.editingId;
-    if (!id) return t('common.unknown');
-    var row = (QM.view || []).filter(function (r) { return r.accountId === id; })[0];
-    return row && row.short ? row.short : t('common.unknown');
   }
 
   function resolveCreated() {
@@ -353,12 +391,12 @@
     var entry = (QM.S.accounts || []).filter(function (a) { return a.account.id === id; })[0];
     var alias = entry ? entry.account.alias : '';
     var activeHex = currentColorFor(id);
-    var en = QM.S.lang === 'en';
+    var zh = QM.isZh ? QM.isZh(QM.S.lang) : false;
     var swatches = QM.PALETTE.map(function (item) {
       var hex = QM.S.mode === 'dark' ? item.dark : item.light;
       var checked = activeHex && (activeHex === hex.toLowerCase() ||
         activeHex === item.light.toLowerCase() || activeHex === item.dark.toLowerCase());
-      var label = en ? (item.en || item.id) : (item.zh || item.id);
+      var label = zh ? (item.zh || item.id) : (item.en || item.id);
       return '<button type="button" class="swatch" role="radio" aria-checked="' + (checked ? 'true' : 'false') +
         '" data-acct-color="' + U.esc(hex) + '" title="' + U.esc(label) +
         '" aria-label="' + U.esc(label) + '" style="background:' + U.esc(hex) + '"></button>';
@@ -534,8 +572,21 @@
     });
 
     root.addEventListener('input', function (event) {
+      var groupId = event.target.dataset.groupShort;
+      if (editor.draft && groupId) {
+        var groups = editor.draft.fields && editor.draft.fields.groupShortNames;
+        if (Array.isArray(groups)) {
+          for (var gi = 0; gi < groups.length; gi++) {
+            if (groups[gi].id === groupId) {
+              groups[gi].shortName = event.target.value;
+              break;
+            }
+          }
+        }
+        return;
+      }
       var key = event.target.dataset.draft;
-      if (!editor.draft || !key || key === '__short') return;
+      if (!editor.draft || !key) return;
       if (key === 'secret' || key === 'agentSource') editor.draft[key] = event.target.value;
       else editor.draft.fields[key] = event.target.value;
     });
@@ -616,6 +667,19 @@
       }
       if (editor.busy || editor.awaiting) return;
 
+      if (command === 'copyClaudeCmd') {
+        var cmdText = value || CLAUDE_CODE_INSTALL_CMD;
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(cmdText).then(function () {
+            QM.toast({ text: t('common.copied') + ' · ' + cmdText, ms: 2500 });
+          }, function () {
+            QM.toast({ text: cmdText, ms: 4000 });
+          });
+        } else {
+          QM.toast({ text: cmdText, ms: 4000 });
+        }
+        return;
+      }
       if (command === 'add' || command === 'edit') {
         var token = ++editor.sequence;
         QM.S.poolId = null;
@@ -626,6 +690,9 @@
           accountId: command === 'edit' ? value : null
         }, false).then(function (fields) {
           if (token !== editor.sequence) return;
+          if (command === 'add' && value === 'claude-code' && (!fields.harness || fields.harness === 'none')) {
+            fields.harness = 'file';
+          }
           editor.draft = { fields: fields, secret: '', agentSource: '' };
           editor.advanced = false;
           editor.step = 2;

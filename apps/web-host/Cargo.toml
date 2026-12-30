@@ -12,3 +12,31 @@ quota-win = { path = "../../crates/quota-win" }
 serde_json.workspace = true
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wry = { version = "=0.58.2", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+quota-storage = { path = "../../crates/quota-storage" }
+quota-adapters = { path = "../../crates/quota-adapters" }
+chrono.workspace = true
+serde.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync"] }
+tempfile = "3"
+
+[target.'cfg(not(windows))'.dependencies]
+quota-core = { path = "../../crates/quota-core" }
+quota-storage = { path = "../../crates/quota-storage" }
+quota-adapters = { path = "../../crates/quota-adapters" }
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "time", "sync"] }
+
+[target.'cfg(not(windows))'.dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+wry = { version = "=0.58.2", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+wry = { version = "=0.58.2", default-features = false, features = ["os-webview"] }

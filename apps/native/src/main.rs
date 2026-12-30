@@ -2,7 +2,7 @@
 
 #[cfg(not(windows))]
 fn main() {
-    eprintln!("The QuotaMochi desktop requires Windows. Use ai-quota-tui on Linux.");
+    eprintln!("The QuotaMochi desktop requires Windows. Use the quotamochi desktop app or aqd CLI on macOS and Linux.");
     std::process::exit(1);
 }
 

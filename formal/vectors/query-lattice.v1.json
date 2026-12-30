@@ -1,0 +1,491 @@
+{
+  "schemaVersion": 1,
+  "oracle": "QuotaMochi.QueryLattice",
+  "lockedDecisions": {
+    "Q5_conservativeExhaustedPastReset": true
+  },
+  "subscriptionCases": [
+    {
+      "name": "healthy_all_positive",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "codex-a",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545570,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 8200,
+          "reset": {
+            "kind": "at",
+            "at": 1798549200
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 6500,
+          "reset": {
+            "kind": "at",
+            "at": 1798632000
+          }
+        },
+        "win1m": null
+      },
+      "expected": {
+        "available": true,
+        "state": "available",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockingWindows": [],
+        "blockedBy": null,
+        "unblockAt": null,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "projection_invariance_hidden_1m_exhausted",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "claude-pro",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545585,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 9000,
+          "reset": {
+            "kind": "at",
+            "at": 1798552800
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 7500,
+          "reset": {
+            "kind": "at",
+            "at": 1798718400
+          }
+        },
+        "win1m": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1799409600
+          }
+        }
+      },
+      "expected": {
+        "available": false,
+        "state": "exhausted",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h",
+          "1w",
+          "1m"
+        ],
+        "blockingWindows": [
+          "1m"
+        ],
+        "blockedBy": "1m",
+        "unblockAt": 1799409600,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "blocking_supremum_multi_window",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w",
+        "1m"
+      ],
+      "input": {
+        "id": "multi-block",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545590,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1798547400
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1798617600
+          }
+        },
+        "win1m": {
+          "valid": true,
+          "remainingBps": 5000,
+          "reset": {
+            "kind": "at",
+            "at": 1799045600
+          }
+        }
+      },
+      "expected": {
+        "available": false,
+        "state": "exhausted",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h",
+          "1w",
+          "1m"
+        ],
+        "blockingWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockedBy": "1w",
+        "unblockAt": 1798617600,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "blocking_supremum_tie_horizon_wins",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "tie-horizon",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545590,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1798549200
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1798549200
+          }
+        },
+        "win1m": null
+      },
+      "expected": {
+        "available": false,
+        "state": "exhausted",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockingWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockedBy": "1w",
+        "unblockAt": 1798549200,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "blocking_unknown_reset_zero_fabrication",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "unk-reset",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545590,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1798547400
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "unknown"
+          }
+        },
+        "win1m": null
+      },
+      "expected": {
+        "available": false,
+        "state": "exhausted",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockingWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockedBy": "1w",
+        "unblockAt": null,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "q5_conservative_exhausted_past_reset",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "past-reset-zero",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545000,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 0,
+          "reset": {
+            "kind": "at",
+            "at": 1798545540
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 8000,
+          "reset": {
+            "kind": "at",
+            "at": 1798632000
+          }
+        },
+        "win1m": null
+      },
+      "expected": {
+        "available": false,
+        "state": "exhausted",
+        "stale": true,
+        "evaluatedWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockingWindows": [
+          "5h"
+        ],
+        "blockedBy": "5h",
+        "unblockAt": 1798545540,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "strict_fresh_blocks_passed_reset",
+      "now": 1798545600,
+      "strictFresh": true,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "stale-passed-reset",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545000,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 4000,
+          "reset": {
+            "kind": "at",
+            "at": 1798545599
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 7000,
+          "reset": {
+            "kind": "at",
+            "at": 1798632000
+          }
+        },
+        "win1m": null
+      },
+      "expected": {
+        "available": false,
+        "state": "stale",
+        "stale": true,
+        "evaluatedWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockingWindows": [],
+        "blockedBy": null,
+        "unblockAt": null,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "non_strict_allows_passed_reset_positive",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h",
+        "1w"
+      ],
+      "input": {
+        "id": "stale-passed-reset",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545000,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 4000,
+          "reset": {
+            "kind": "at",
+            "at": 1798545599
+          }
+        },
+        "win1w": {
+          "valid": true,
+          "remainingBps": 7000,
+          "reset": {
+            "kind": "at",
+            "at": 1798632000
+          }
+        },
+        "win1m": null
+      },
+      "expected": {
+        "available": true,
+        "state": "available",
+        "stale": true,
+        "evaluatedWindows": [
+          "5h",
+          "1w"
+        ],
+        "blockingWindows": [],
+        "blockedBy": null,
+        "unblockAt": null,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "disabled_account_unavailable",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h"
+      ],
+      "input": {
+        "id": "disabled-acc",
+        "enabled": false,
+        "status": "healthy",
+        "observedAt": 1798545595,
+        "win5h": {
+          "valid": true,
+          "remainingBps": 10000,
+          "reset": {
+            "kind": "at",
+            "at": 1798549200
+          }
+        },
+        "win1w": null,
+        "win1m": null
+      },
+      "expected": {
+        "available": false,
+        "state": "disabled",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h"
+        ],
+        "blockingWindows": [],
+        "blockedBy": null,
+        "unblockAt": null,
+        "projectionInvariant": true
+      }
+    },
+    {
+      "name": "invalid_limit_unknown",
+      "now": 1798545600,
+      "strictFresh": false,
+      "requestedWindows": [
+        "5h"
+      ],
+      "input": {
+        "id": "nan-limit",
+        "enabled": true,
+        "status": "healthy",
+        "observedAt": 1798545595,
+        "win5h": {
+          "valid": false,
+          "remainingBps": 5000,
+          "reset": {
+            "kind": "at",
+            "at": 1798549200
+          }
+        },
+        "win1w": null,
+        "win1m": null
+      },
+      "expected": {
+        "available": false,
+        "state": "unknown",
+        "stale": false,
+        "evaluatedWindows": [
+          "5h"
+        ],
+        "blockingWindows": [],
+        "blockedBy": null,
+        "unblockAt": null,
+        "projectionInvariant": true
+      }
+    }
+  ],
+  "orthogonalityChecks": {
+    "balanceWindowsEmpty": true,
+    "creditPoolWindowsEmpty": true,
+    "balanceOnlySkipsGhostSub": true
+  },
+  "routingSortCases": {
+    "resetOrder": [
+      "avail-low-rem",
+      "avail-high-rem",
+      "unavail-early",
+      "unavail-late"
+    ],
+    "resetRecommended": "avail-low-rem",
+    "remainingOrder": [
+      "avail-high-rem",
+      "avail-low-rem",
+      "unavail-early",
+      "unavail-late"
+    ],
+    "remainingRecommended": "avail-high-rem"
+  }
+}

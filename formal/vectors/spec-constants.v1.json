@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "maxRevision": 9007199254740991,
+  "maxClockSkewSecs": 300,
+  "creditStaleAgeSecs": 1800,
+  "lotValiditySecs": 2592000,
+  "maxWidgetCreditPools": 4,
+  "widgetCreditRowHeight": 22,
+  "widgetCreditOverflowHeight": 14,
+  "widgetMin": [
+    140,
+    44
+  ],
+  "widgetMax": [
+    720,
+    640
+  ],
+  "externalLoginBackoffSecs": [
+    60,
+    120,
+    240,
+    480,
+    900,
+    900
+  ],
+  "springOmega": 22,
+  "springFps": 60,
+  "springDecayNum": 689,
+  "springDecayDen": 1000
+}

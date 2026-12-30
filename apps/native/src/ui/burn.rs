@@ -71,16 +71,6 @@ impl Level {
             Self::Blaze => text("喷射", "Jet"),
         }
     }
-
-    /// One line on what the level looks like, for the settings preview.
-    pub fn looks_like(self) -> &'static str {
-        use crate::i18n::text;
-        match self {
-            Self::Warm => text("头部呼吸微光，几粒余烬上浮", "A breathing glow with a few rising motes"),
-            Self::Hot => text("火舌舔舐填充端，余烬飘散", "A flame tongue licking the fill with drifting embers"),
-            Self::Blaze => text("定向喷流与激波菱，碎屑飞散", "A directed jet with shock diamonds and flying debris"),
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -108,6 +98,7 @@ pub struct Motion {
 pub enum Playback {
     Automatic,
     Once(Level),
+    #[cfg(test)]
     Manual { rate: f32, updated_at: Instant },
 }
 
@@ -120,13 +111,16 @@ pub struct Preview {
 #[derive(Clone, Copy)]
 pub struct PreviewSample {
     /// `None` between two stages, or while the rate is held at rest.
+    #[cfg(test)]
     pub stage: Option<Level>,
     pub elapsed: Duration,
+    #[cfg(test)]
     pub next_change: Option<Duration>,
     pub rate_5h: f32,
 }
 
 impl Preview {
+    #[cfg(test)]
     pub fn scrub(previous: Option<Self>, now: Instant, rate: f32) -> Self {
         let start = previous
             .filter(|old| {
@@ -163,6 +157,7 @@ impl Preview {
             }
             Playback::Once(stage) if elapsed < HOLD => (Some(stage), elapsed, HOLD),
             Playback::Once(_) => return None,
+            #[cfg(test)]
             Playback::Manual { rate, updated_at } => {
                 let idle = now.saturating_duration_since(updated_at);
                 return (idle < HOLD).then(|| PreviewSample {
@@ -173,9 +168,12 @@ impl Preview {
                 });
             }
         };
+        let _ = life;
         Some(PreviewSample {
+            #[cfg(test)]
             stage,
             elapsed,
+            #[cfg(test)]
             next_change: Some(life.saturating_sub(elapsed).max(Duration::from_millis(1))),
             rate_5h: stage.map_or(0.0, |stage| DEMO_RATES[stage.index()]),
         })
@@ -187,11 +185,16 @@ impl Preview {
         let level = rate_level(window, rate, sensitivity)?;
         let start = now.checked_sub(sample.elapsed)?;
         let hold = match self.playback {
+            #[cfg(test)]
             Playback::Manual { .. } => sample.elapsed + sample.next_change?,
             Playback::Automatic => STAGE,
             Playback::Once(_) => HOLD,
         };
+        #[cfg(test)]
         let mut motion = Heat::new(None, start, level, hold, f64::from(rate)).motion(now)?;
+        #[cfg(not(test))]
+        let motion = Heat::new(None, start, level, hold, f64::from(rate)).motion(now)?;
+        #[cfg(test)]
         if let Playback::Manual { updated_at, .. } = self.playback {
             // Keep manual scrubbing lively for the full HOLD after the latest input even
             // when continuous scrubbing lasts longer than ACTIVE_BURST.

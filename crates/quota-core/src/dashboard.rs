@@ -4,9 +4,10 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    config::{StudioPreset, ThemeRotation, WidgetInputMode},
+    config::{Language, StudioPreset, ThemeRotation, WidgetInputMode},
     credits::{
         CreditLot, EvaluatedCreditPool, LotExpiry, PoolSyncConfig, PoolSyncState, PoolSyncStatus,
+        ResolvedPoolSpec,
     },
     display::{DisplayItemId, WindowKey},
     Account, Density, Status, Theme, Unit, ValueMode,
@@ -79,6 +80,12 @@ pub enum Action {
     MoveDisplay {
         id: DisplayItemId,
         anchor: DisplayItemId,
+        before: bool,
+        revision: u64,
+    },
+    MoveAccount {
+        account_id: String,
+        anchor_account_id: String,
         before: bool,
         revision: u64,
     },
@@ -162,7 +169,11 @@ pub enum Action {
         enabled: bool,
     },
     CheckRelease,
+    DownloadUpdate,
+    CancelUpdate,
+    InstallUpdate,
     OpenProject,
+    OpenDataDir,
     Background,
     ClearBackground,
     OpenRelease,
@@ -219,13 +230,7 @@ pub enum Preference {
     BackgroundOpacity(u8),
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
-pub enum UiLanguage {
-    #[serde(rename = "zh-CN")]
-    Chinese,
-    #[serde(rename = "en")]
-    English,
-}
+pub type UiLanguage = Language;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -309,6 +314,15 @@ pub enum Connection {
     OpenDesign,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct GroupShortName {
+    pub id: DisplayItemId,
+    pub label: String,
+    pub short_name: String,
+    pub default_short: String,
+}
+
 /// The editor projection deliberately omits secret material and stored credential targets.
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
@@ -334,6 +348,12 @@ pub struct AccountEditor {
     pub url: String,
     pub auth_env: String,
     pub file: String,
+    #[serde(default)]
+    pub short_name: String,
+    #[serde(default)]
+    pub short_name_default: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_short_names: Vec<GroupShortName>,
 }
 
 /// Only accepted on requests originating from the trusted local main window.
@@ -471,6 +491,10 @@ pub struct CreditPoolView {
     pub sync_status: PoolSyncStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub custom: bool,
+    #[serde(default)]
+    pub has_harness: bool,
     #[serde(flatten)]
     pub evaluated: EvaluatedCreditPool,
 }
@@ -487,6 +511,26 @@ impl CreditPoolView {
             pending: sync_state.pending,
             sync_status: sync_state.status,
             error: sync_state.error.clone(),
+            custom: false,
+            has_harness: false,
+            evaluated,
+        }
+    }
+
+    pub fn from_spec(
+        spec: &ResolvedPoolSpec,
+        evaluated: EvaluatedCreditPool,
+        config: &PoolSyncConfig,
+        sync_state: &PoolSyncState,
+    ) -> Self {
+        Self {
+            enabled: config.enabled,
+            widget: config.widget,
+            pending: sync_state.pending,
+            sync_status: sync_state.status,
+            error: sync_state.error.clone(),
+            custom: spec.custom,
+            has_harness: spec.harness.is_some(),
             evaluated,
         }
     }
@@ -605,6 +649,7 @@ pub struct Provider {
     pub id: String,
     pub name: String,
     pub code: String,
+    pub color: String,
     pub method: ProviderMethod,
     pub help: bool,
 }
@@ -720,13 +765,25 @@ pub struct Updates {
     pub status: UpdateStatus,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownload {
+    pub tag: String,
+    pub downloaded: u64,
+    pub total: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "camelCase")]
 pub enum UpdateStatus {
     Idle,
     Checking,
     Current,
     Available(String),
+    Downloading(UpdateDownload),
+    Verifying(String),
+    Ready(String),
+    Installing(String),
     Error(String),
 }
 
@@ -829,6 +886,215 @@ mod tests {
         assert_eq!(wire["freshness"], "manual");
         assert_eq!(wire["urgency"], "unknown");
         assert!(wire.get("evaluated").is_none());
+        assert_eq!(from_value::<CreditPoolView>(wire).unwrap(), view);
+    }
+
+    #[test]
+    fn updater_actions_and_status_wire_shapes_stay_backward_compatible() {
+        for action_type in [
+            "checkRelease",
+            "openRelease",
+            "downloadUpdate",
+            "cancelUpdate",
+            "installUpdate",
+        ] {
+            let wire = json!({
+                "apiVersion": 1,
+                "id": 11,
+                "action": { "type": action_type }
+            });
+            let parsed: Request = from_value(wire.clone()).unwrap();
+            assert_eq!(to_value(parsed).unwrap(), wire);
+        }
+
+        let cases = [
+            (UpdateStatus::Idle, json!({"kind": "idle"})),
+            (UpdateStatus::Checking, json!({"kind": "checking"})),
+            (UpdateStatus::Current, json!({"kind": "current"})),
+            (
+                UpdateStatus::Available("v1.5.0".into()),
+                json!({"kind": "available", "value": "v1.5.0"}),
+            ),
+            (
+                UpdateStatus::Downloading(UpdateDownload {
+                    tag: "v1.5.0".into(),
+                    downloaded: 1_048_576,
+                    total: Some(3_670_016),
+                }),
+                json!({
+                    "kind": "downloading",
+                    "value": { "tag": "v1.5.0", "downloaded": 1_048_576, "total": 3_670_016 }
+                }),
+            ),
+            (
+                UpdateStatus::Downloading(UpdateDownload {
+                    tag: "v1.5.0".into(),
+                    downloaded: 512_000,
+                    total: None,
+                }),
+                json!({
+                    "kind": "downloading",
+                    "value": { "tag": "v1.5.0", "downloaded": 512_000, "total": null }
+                }),
+            ),
+            (
+                UpdateStatus::Verifying("v1.5.0".into()),
+                json!({"kind": "verifying", "value": "v1.5.0"}),
+            ),
+            (
+                UpdateStatus::Ready("v1.5.0".into()),
+                json!({"kind": "ready", "value": "v1.5.0"}),
+            ),
+            (
+                UpdateStatus::Installing("v1.5.0".into()),
+                json!({"kind": "installing", "value": "v1.5.0"}),
+            ),
+            (
+                UpdateStatus::Error("checksum mismatch".into()),
+                json!({"kind": "error", "value": "checksum mismatch"}),
+            ),
+        ];
+        for (status, expected) in cases {
+            assert_eq!(to_value(status).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn account_editor_short_names_and_open_data_dir_wire_round_trip() {
+        let open_dir = json!({
+            "apiVersion": 1,
+            "id": 12,
+            "action": { "type": "openDataDir" }
+        });
+        let parsed: Request = from_value(open_dir.clone()).unwrap();
+        assert!(matches!(parsed.action, Action::OpenDataDir));
+        assert_eq!(to_value(parsed).unwrap(), open_dir);
+
+        let editor = AccountEditor {
+            editing_id: Some("antigravity-local".into()),
+            id: "antigravity-local".into(),
+            alias: "Antigravity".into(),
+            provider: "antigravity".into(),
+            short_name: "AG".into(),
+            short_name_default: "AG".into(),
+            group_short_names: vec![
+                GroupShortName {
+                    id: DisplayItemId::group("antigravity-local", "gemini"),
+                    label: "Gemini".into(),
+                    short_name: "Gem".into(),
+                    default_short: "Agy-G".into(),
+                },
+                GroupShortName {
+                    id: DisplayItemId::group("antigravity-local", "others"),
+                    label: "Others".into(),
+                    short_name: "".into(),
+                    default_short: "Agy-O".into(),
+                },
+            ],
+            ..AccountEditor::default()
+        };
+        let wire = to_value(&editor).unwrap();
+        assert_eq!(wire["shortName"], "AG");
+        assert_eq!(wire["shortNameDefault"], "AG");
+        assert_eq!(wire["groupShortNames"][0]["id"], "display:antigravity-local:gemini");
+        assert_eq!(wire["groupShortNames"][0]["shortName"], "Gem");
+        assert_eq!(wire["groupShortNames"][0]["defaultShort"], "Agy-G");
+
+        let round_tripped: AccountEditor = from_value(wire).unwrap();
+        assert_eq!(round_tripped.short_name, "AG");
+        assert_eq!(round_tripped.group_short_names, editor.group_short_names);
+
+        // Legacy AccountEditor JSON omitting shortName / groupShortNames still deserializes cleanly.
+        let legacy: AccountEditor = from_value(json!({
+            "id": "codex-local",
+            "provider": "codex",
+            "alias": "Codex"
+        }))
+        .unwrap();
+        assert!(legacy.short_name.is_empty());
+        assert!(legacy.short_name_default.is_empty());
+        assert!(legacy.group_short_names.is_empty());
+        assert!(to_value(&legacy).unwrap().get("groupShortNames").is_none());
+    }
+
+    #[test]
+    fn move_account_provider_color_language_and_custom_pool_view_wire_round_trip() {
+        use crate::{
+            config::HarnessConfig,
+            credits::{
+                build_manual_snapshot_for, evaluate_pool_with_spec, CustomCreditPoolDefinition,
+                ResolvedPoolSpec,
+            },
+        };
+
+        let move_req = json!({
+            "apiVersion": 1,
+            "id": 15,
+            "action": {
+                "type": "moveAccount",
+                "accountId": "antigravity-local",
+                "anchorAccountId": "codex-local",
+                "before": true,
+                "revision": 7
+            }
+        });
+        let parsed: Request = from_value(move_req.clone()).unwrap();
+        assert!(matches!(parsed.action, Action::MoveAccount { .. }));
+        assert_eq!(to_value(parsed).unwrap(), move_req);
+
+        let lang_req = json!({
+            "apiVersion": 1,
+            "id": 16,
+            "action": {
+                "type": "setPreference",
+                "preference": { "key": "language", "value": "ja" }
+            }
+        });
+        let parsed_lang: Request = from_value(lang_req.clone()).unwrap();
+        assert_eq!(to_value(parsed_lang).unwrap(), lang_req);
+
+        let provider = Provider {
+            id: "claude-code".into(),
+            name: "Claude Code".into(),
+            code: "CL".into(),
+            color: "#D97757".into(),
+            method: ProviderMethod::Local,
+            help: true,
+        };
+        assert_eq!(to_value(&provider).unwrap()["color"], "#D97757");
+
+        let now: DateTime<Utc> = "2026-12-30T12:00:00Z".parse().unwrap();
+        let def = CustomCreditPoolDefinition {
+            pool_id: "team-credits".into(),
+            provider: "custom-credits".into(),
+            label: "Team Credits".into(),
+            short_label: "TCX".into(),
+            unit: Unit::Credit,
+            scale: 0,
+            console_url: None,
+            deduction_order: None,
+            harness: Some(HarnessConfig::File {
+                path: std::path::PathBuf::from(if cfg!(windows) {
+                    r"C:\credits.json"
+                } else {
+                    "/tmp/credits.json"
+                }),
+            }),
+            poll_seconds: 60,
+            ttl_seconds: 600,
+        };
+        let spec = ResolvedPoolSpec::from(&def);
+        let snap = build_manual_snapshot_for(&spec, Some(1000), Some(600), vec![], None, now).unwrap();
+        let eval = evaluate_pool_with_spec(&spec, Some(&snap), None, now, now.date_naive());
+        let view = CreditPoolView::from_spec(
+            &spec,
+            eval,
+            &PoolSyncConfig::default(),
+            &PoolSyncState::default(),
+        );
+        let wire = to_value(&view).unwrap();
+        assert_eq!(wire["custom"], true);
+        assert_eq!(wire["hasHarness"], true);
         assert_eq!(from_value::<CreditPoolView>(wire).unwrap(), view);
     }
 }

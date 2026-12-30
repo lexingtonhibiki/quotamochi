@@ -97,6 +97,7 @@ impl Host {
         );
         let webview = WebViewBuilder::new_with_web_context(&mut self.context)
             .with_https_scheme(true)
+            .with_devtools(cfg!(debug_assertions))
             .with_initialization_script(script)
             .with_custom_protocol(SCHEME.into(), |_, req| serve(req))
             .with_navigation_handler(|url| local_url(&url))

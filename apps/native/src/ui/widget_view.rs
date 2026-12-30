@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
 use egui::{
-    pos2, vec2, Align, Align2, CursorIcon, Frame, Id, Layout, Margin, Modal, Rect, RichText,
-    ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, Id, Layout, Rect, RichText,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder,
 };
 use quota_core::config::WidgetInputMode;
 use quota_core::credits::{
@@ -13,7 +13,7 @@ use quota_core::credits::{
 };
 use quota_core::dashboard::CreditPoolView;
 use quota_core::display::{
-    resolve_display_items, DisplayMetric, DisplayScope, ResolvedDisplayItem, WindowKey,
+    resolve_display_items, DisplayMetric, ResolvedDisplayItem, WindowKey,
 };
 use quota_core::format::percentage;
 use quota_win::{ipc::View, snap::Edge};
@@ -21,7 +21,7 @@ use winit::window::ResizeDirection;
 
 use crate::{
     appearance::{
-        WidgetColumns, WidgetOptions, MAX_WIDGET_CREDIT_POOLS, WIDGET_CREDIT_OVERFLOW_HEIGHT,
+        WidgetColumns, MAX_WIDGET_CREDIT_POOLS, WIDGET_CREDIT_OVERFLOW_HEIGHT,
         WIDGET_CREDIT_ROW_HEIGHT,
     },
     model::Model,
@@ -31,11 +31,12 @@ use crate::{
 use super::{
     burn,
     chrome::{at, hit, icon_control, label_button, px, rule, text, Icon},
-    display_drag, display_picker,
+    display_drag,
     format,
     ledger::{row_label, status_label, value, CellForm, RowStyle},
-    meter,
+    orb::{self, OrbParams, OrbPearl, OrbTone, OrbTooltip, MAX_ORB_PEARLS, ORB_CANVAS_LOGICAL},
     ring,
+    spring::{Spring, SpringSpec},
     tokens::{font, number, semibold, Palette, PillTone},
     Action,
 };
@@ -117,7 +118,7 @@ fn row_layout(form: CellForm, body: f32, rows: usize) -> (f32, f32) {
 ///
 /// `draw` paints from this and from nothing else, so a check can ask for the same
 /// numbers without rendering anything and the two can never drift apart.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct WidgetGrid {
     pub form: CellForm,
     pub pad_x: f32,
@@ -134,25 +135,15 @@ pub(crate) struct WidgetGrid {
 pub(crate) fn widget_grid(
     width: f32,
     height: f32,
-    toolbar: bool,
+    _toolbar: bool,
     columns: usize,
     rows: usize,
 ) -> WidgetGrid {
-    let pad_top = if toolbar {
-        0.0
-    } else if height >= 84.0 {
-        4.0
-    } else {
-        2.0
-    };
+    // Strictly hover-invariant geometry: toggling the hover toolbar never alters
+    // top chrome height, form selection (Expanded vs Narrow), or row placement.
+    let pad_top = if height >= 84.0 { 4.0 } else { 2.0 };
     let pad_bottom = if height >= 84.0 { 6.0 } else { 3.0 };
-    let header_of = |form: CellForm| {
-        if toolbar {
-            TITLE
-        } else {
-            header_height_of(form)
-        }
-    };
+    let header_of = header_height_of;
     let body_of = |form: CellForm| height - pad_top - header_of(form) - pad_bottom;
     // The form is the widest one whose rows all fit the window it was given: an
     // expanded cell that pushes rows below the fold is worse than a narrow cell
@@ -195,21 +186,98 @@ pub(crate) fn widget_grid(
     }
 }
 
-pub(crate) fn drag_area(width: f32) -> Rect {
+pub(crate) fn drag_area_for(width: f32, top_h: f32) -> Rect {
     if width <= BALL_WIDTH {
         // The floating ball is all handle: a ball that can only be dragged by a
         // strip of itself would be a ball nobody can move.
         return Rect::from_min_max(pos2(0.0, 0.0), pos2(width, width));
     }
-    Rect::from_min_max(pos2(0.0, 0.0), pos2(width - TOOLBAR_CONTROLS, TITLE))
+    Rect::from_min_max(
+        pos2(0.0, 0.0),
+        pos2((width - TOOLBAR_CONTROLS).max(0.0), top_h.max(TITLE)),
+    )
+}
+
+#[allow(dead_code)]
+pub(crate) fn drag_area(width: f32) -> Rect {
+    drag_area_for(width, TITLE)
+}
+
+/// Computes the widget drag-handle rect synced to `draw()`'s hover-invariant top band
+/// (`grid.body_top`, or `TITLE` in credit-only mode / full bounds in ball mode).
+pub(crate) fn drag_area_for_model(width: f32, height: f32, model: &Model) -> Rect {
+    if width <= BALL_WIDTH || model.appearance.widget.compact_ball {
+        return drag_area_for(width, TITLE);
+    }
+    let snapshots = model.visible_accounts();
+    let catalog = model.display_catalog(&snapshots);
+    let config = model.active_display_config();
+    let row_count = resolve_display_items(&snapshots, &catalog, config)
+        .into_iter()
+        .filter(ResolvedDisplayItem::visible_in_widget)
+        .count();
+    let pool_count = {
+        let count = model.widget_credit_pools().len();
+        if count > 0 {
+            count
+        } else if model.visible_openai_grant().is_some() {
+            1
+        } else {
+            0
+        }
+    };
+    if row_count == 0 && pool_count > 0 {
+        return drag_area_for(width, TITLE);
+    }
+    let credit_h = credit_strip_height(pool_count);
+    let grid = widget_grid(
+        width,
+        height - credit_h,
+        true,
+        model.widget_columns.iter().count(),
+        row_count,
+    );
+    drag_area_for(width, grid.body_top)
+}
+
+#[derive(Clone)]
+struct HandleSpringState {
+    hover: Spring,
+    last_time: Option<f64>,
+}
+
+/// Steps the docked edge handle's `ORB_HOVER` spring with hard equilibrium
+/// sleep (`0.000%` idle CPU) and instant `reduce_motion` snap.
+fn step_handle_hover(ui: &Ui, hovered: bool, reduce_motion: bool) -> f32 {
+    let now = ui.input(|i| i.time);
+    let id = Id::new("widget-edge-handle-hover");
+    let (value, moving) = ui.ctx().data_mut(|data| {
+        let mut state = data.get_temp::<HandleSpringState>(id).unwrap_or_else(|| {
+            HandleSpringState {
+                hover: Spring::new(if hovered { 1.0 } else { 0.0 }, SpringSpec::ORB_HOVER),
+                last_time: None,
+            }
+        });
+        let dt = state
+            .last_time
+            .map(|prev| (now - prev).max(0.0) as f32)
+            .unwrap_or(0.0);
+        state.last_time = Some(now);
+        state
+            .hover
+            .set_target(if hovered { 1.0 } else { 0.0 }, reduce_motion);
+        let moving = state.hover.step(dt, reduce_motion);
+        let value = state.hover.value().clamp(0.0, 1.0);
+        data.insert_temp(id, state);
+        (value, moving)
+    });
+    if moving {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
+    value
 }
 
 /// The docked handle, drawn from the theme alone.
-///
-/// Its signature carries no model, so it cannot show account state. The six
-/// dots of design §6.4 live in [`draw_docked_model`], which `app.rs` has to call
-/// instead; until it does, the handle stays the plain affordance it has always
-/// been.
 #[cfg(test)]
 pub(crate) fn draw_docked(
     ctx: &egui::Context,
@@ -224,7 +292,7 @@ pub(crate) fn draw_docked(
             let rect = ui.max_rect();
             let handle = hit(ui, rect, "widget-edge-tab", crate::i18n::tr("展开悬浮窗"))
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let hover = if handle.hovered() { 1.0_f32 } else { 0.0 };
+            let hover = step_handle_hover(ui, handle.hovered(), false);
             paint_handle(ui, rect, edge, &[], hover, handle.has_focus(), p);
             if handle.clicked() {
                 actions.push(Action::Show(View::Widget));
@@ -237,7 +305,8 @@ pub(crate) fn draw_docked(
 /// Each dot is one account's tightest window: solid in the account's colour when
 /// it is normal, a warning ring when it is low, solid critical when it is
 /// critical, hollow with a slash when it is used up, and half transparent when
-/// the sample is stale. The dots never move and never animate at rest.
+/// the sample is stale. Hover bloom uses `SpringSpec::ORB_HOVER` and sleeps
+/// completely at rest (`0.000%` idle CPU).
 pub(crate) fn draw_docked_model(
     ctx: &egui::Context,
     edge: Edge,
@@ -246,13 +315,14 @@ pub(crate) fn draw_docked_model(
 ) {
     let p = Palette::new(&model.theme);
     let dots = handle_dots(model, &p);
+    let reduce_motion = model.reduce_motion();
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.surface))
         .show(ctx, |ui| {
             let rect = ui.max_rect();
             let handle = hit(ui, rect, "widget-edge-tab", crate::i18n::tr("展开悬浮窗"))
                 .on_hover_cursor(CursorIcon::PointingHand);
-            let hover = if handle.hovered() { 1.0_f32 } else { 0.0 };
+            let hover = step_handle_hover(ui, handle.hovered(), reduce_motion);
             paint_handle(ui, rect, edge, &dots, hover, handle.has_focus(), p);
             if handle.clicked() {
                 actions.push(Action::Show(View::Widget));
@@ -1187,7 +1257,7 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     let credit_h = credit_strip_height(pools.len());
     let credit_only = rows.is_empty() && !pools.is_empty();
 
-    if credit_only {
+    let top_band_h = if credit_only {
         // Zero-subscription-row compact HUD: omit the empty 5h/1w header + divider rule
         // and anchor credit pool rows tightly beneath the slim 18px chrome/toolbar band.
         let form = if rect.width() >= 310.0 {
@@ -1239,6 +1309,7 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
             vec2((rect.width() - pad_x * 2.0).max(0.0), credit_h.min(available_h)),
         );
         credit_pool_rows(ui, footer, &pools, form, false, model.click_through, p, actions);
+        TITLE
     } else {
         let grid = widget_grid(
             rect.width(),
@@ -1256,15 +1327,20 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         let cue_h = grid.cue_h;
         let viewport_h = grid.viewport_h;
 
+        // Allocate the exact same top chrome height (`grid.body_top`) whether
+        // the hover toolbar is visible or hidden -> 0px vertical jump.
         let top_rect = if toolbar_visible {
-            ui.allocate_exact_size(vec2(rect.width(), TITLE), Sense::hover()).0
+            ui.allocate_exact_size(vec2(rect.width(), grid.body_top), Sense::hover())
+                .0
         } else {
             if pad_top > 0.0 {
                 ui.add_space(pad_top);
             }
-            ui.allocate_exact_size(vec2(rect.width(), header_h), Sense::hover()).0
+            ui.allocate_exact_size(vec2(rect.width(), header_h), Sense::hover())
+                .0
         };
-        let right_pad = if toolbar_visible && columns.has_month {
+        // Keep right_pad invariant across hover states -> 0px horizontal shift.
+        let right_pad = if columns.has_month {
             12.0_f32.max(pad_x)
         } else {
             pad_x
@@ -1315,15 +1391,17 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         );
         let viewport = Rect::from_min_max(body.min, pos2(body.right(), body.min.y + viewport_h));
         let fits = (viewport_h / row_h).floor().max(1.0) as usize;
+        let mut ledger_content_h = 0.0_f32;
         ui.scope_builder(UiBuilder::new().max_rect(viewport), |ui| {
             ui.set_clip_rect(ui.clip_rect().intersect(viewport));
-            ScrollArea::vertical()
+            let scroll = ScrollArea::vertical()
                 .id_salt("widget-ledger")
                 .max_height(viewport.height())
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(ui, |ui| {
                     ui.set_width(viewport.width());
+                    let start_y = ui.cursor().top();
                     let widget = &model.appearance.widget;
                     let style = RowStyle {
                         p,
@@ -1388,7 +1466,9 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
                             );
                         }
                     }
+                    (ui.cursor().top() - start_y).max(0.0)
                 });
+            ledger_content_h = scroll.inner;
         });
         if cue_h > 0.0 {
             continuation_cue(
@@ -1406,13 +1486,22 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
         }
 
         if !pools.is_empty() {
+            // Anchor the credit strip directly beneath the rendered ledger content
+            // so resizing taller never opens a blank chasm above the credit pools.
+            let used_h = if cue_h > 0.0 {
+                viewport_h + cue_h
+            } else {
+                ledger_content_h.min(viewport_h)
+            };
+            let footer_top = (body.top() + used_h).min(body.bottom());
             let footer = Rect::from_min_size(
-                pos2(body.left(), body.bottom()),
+                pos2(body.left(), footer_top),
                 vec2(body.width(), credit_h),
             );
             credit_pool_rows(ui, footer, &pools, form, true, model.click_through, p, actions);
         }
-    }
+        grid.body_top
+    };
 
     if model.widget_awake {
         ui.painter().rect_stroke(
@@ -1456,9 +1545,9 @@ pub fn draw(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
             let rail = at(
                 rect,
                 rect.width() - 11.0,
-                TITLE + 1.0,
+                top_band_h + 1.0,
                 11.0,
-                (rect.height() - TITLE - 13.0).max(1.0),
+                (rect.height() - top_band_h - 13.0).max(1.0),
             );
             let label = if columns.month {
                 crate::i18n::tr("收起月额度")
@@ -1577,33 +1666,58 @@ fn account_color(model: &Model, account: &quota_core::QuotaSnapshot) -> Option<e
         .map(|&[r, g, b]| egui::Color32::from_rgb(r, g, b))
 }
 
-/// The floating ball: one segment per account around a reading that never moves
-/// (design §6.3).
+/// Floating Compact Orb (`72×72` logical canvas = `60px` ceramic/obsidian
+/// medallion + `6px` transparent perimeter).
 ///
-/// The ring answers "which account is closest to running out" without a list.
-/// The centre carries the tightest reading and a short latin label; the reading
-/// changes only when a candidate has been at least a fifth tighter for two
-/// samples in a row, so a jittering sample cannot make it flicker.
+/// Visual-semantic unity & physics invariants:
+/// - The unified round-capped progress ring rendered by `orb::paint_orb`
+///   matches the centered `%` readout 1:1 (`0%` Exhausted paints strictly zero
+///   arc pixels with a recessed ruby track + finite 3-cycle `4.8s` breathing
+///   ruby aura settling to a calm static ruby halo at `0.000%` idle CPU).
+/// - `SpringSpec::ORB_GAUGE`, `SpringSpec::ORB_HOVER`, and `SpringSpec::ORB_RECOIL`
+///   enforce hard equilibrium sleep (`Duration::MAX` at rest) and instant snap
+///   under `reduce_motion`.
+/// - Mouse wheel over the orb cycles through focused accounts with a tactile
+///   spring gauge sweep and micro-detent recoil; multi-account bottom orbit
+///   micro-pearls preserve peripheral awareness.
+/// - Hovering displays the reset countdown inline and, after 350 ms, emits an
+///   unclipped external `OrbTooltip` rendered by `Renderer` on a `LayeredOverlay`.
 fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
     let p = Palette::new(&model.theme);
     let rect = ui.max_rect();
     let side = ring::side(rect);
     if side < 16.0 {
+        orb::set_tooltip(ui.ctx(), None);
         return;
     }
-    let center = rect.center();
-    let hairline = meter::hairline(ui);
-    let thickness = (side * 0.07).max(2.0);
-    let outer = side * 0.5 - thickness * 0.5;
-    let inner = outer - thickness * 0.5;
 
-    let painter = ui.painter();
-    painter.circle_filled(center, inner, p.surface);
-    painter.circle_stroke(
-        center,
-        side * 0.5 - hairline * 0.5,
-        Stroke::new(hairline, p.line),
-    );
+    // Click-through must never bind: an orb that passes clicks cannot answer them.
+    let label = crate::i18n::text("展开悬浮窗", "Expand widget");
+    let (hovered, clicked, dragged, scroll_y) = if model.click_through {
+        (false, false, false, 0.0_f32)
+    } else {
+        let response = ui
+            .interact(
+                rect,
+                ui.make_persistent_id("widget-ball"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        let hovered = response.hovered();
+        let scroll = if hovered {
+            ui.input(|i| i.raw_scroll_delta.y)
+        } else {
+            0.0
+        };
+        (hovered, response.clicked(), response.drag_started(), scroll)
+    };
+    if clicked {
+        actions.push(Action::SetWidgetBall(false));
+    }
+    if dragged {
+        actions.push(Action::Drag);
+    }
 
     let snapshots = model.visible_accounts();
     let tightest: Vec<(f64, &quota_core::QuotaSnapshot, &quota_core::Meter)> = snapshots
@@ -1617,180 +1731,543 @@ fn draw_ball(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
                 .map(|(left, meter)| (left, account, meter))
         })
         .collect();
-
-    let mut segments: Vec<ring::Segment> = tightest
-        .iter()
-        .map(|(left, account, _)| ring::Segment {
-            ratio: *left,
-            fill: account_color(model, account).unwrap_or(p.bar),
-            exhausted: *left <= 0.0,
-            overflow: false,
-        })
-        .collect();
-    if segments.len() > 6 {
-        segments.truncate(5);
-        segments.push(ring::Segment {
-            ratio: 0.0,
-            fill: p.tertiary,
-            exhausted: false,
-            overflow: true,
-        });
-    }
-    ring::paint_segments(ui, center, outer, thickness, &segments, p.sunken, p.tertiary);
-
-    // Which account the centre speaks for, picking the true tightest reading
-    // while keeping ring segments in stable display order.
     let min_candidate = tightest
         .iter()
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .copied();
-    let focus_id = Id::new("widget-ball-focus");
-    let focus = ui.ctx().data_mut(|data| {
-        let mut focus = data.get_temp::<BallFocus>(focus_id).unwrap_or_default();
-        if let Some((current_left, _, _)) = tightest
-            .iter()
-            .find(|(_, account, _)| account.account.id == focus.id)
-        {
-            focus.ratio = *current_left;
-        } else {
-            focus.id.clear();
-        }
-        if let Some((left, account, _)) = min_candidate {
-            let id = account.account.id.clone();
-            let observed = account.observed_at.map(|at| at.timestamp());
-            if focus.id.is_empty() || focus.id == id {
-                focus.id = id;
-                focus.ratio = left;
-                focus.candidate.clear();
-                focus.streak = 0;
-            } else if left < focus.ratio * 0.8 {
-                if focus.candidate != id {
-                    focus.candidate = id.clone();
-                    focus.candidate_at = observed;
-                    focus.streak = 1;
-                } else if focus.candidate_at != observed {
-                    focus.candidate_at = observed;
-                    focus.streak = focus.streak.saturating_add(1);
-                }
-                if focus.streak >= 2 {
-                    focus.id = id;
-                    focus.ratio = left;
-                    focus.candidate.clear();
-                    focus.streak = 0;
-                }
-            } else {
-                focus.candidate.clear();
-                focus.streak = 0;
+
+    let reduce_motion = model.reduce_motion();
+    let now_time = ui.input(|i| i.time);
+    let state_id = Id::new("widget-ball-state");
+
+    let (
+        shown_index,
+        gauge_val,
+        hover_val,
+        recoil_val,
+        aura_pulse,
+        needs_frame,
+        tooltip_ready,
+        tooltip_wait,
+    ) = ui.ctx().data_mut(|data| {
+        let mut state = data.get_temp::<BallState>(state_id).unwrap_or_default();
+        let cold_start = state.last_time.is_none();
+        let dt = state
+            .last_time
+            .map(|prev| (now_time - prev).max(0.0) as f32)
+            .unwrap_or(0.0);
+        state.last_time = Some(now_time);
+
+        // Validate manual pin against current account list.
+        if let Some(pinned) = state.manual_id.as_deref() {
+            if !tightest.iter().any(|(_, acct, _)| acct.account.id == pinned) {
+                state.manual_id = None;
             }
         }
-        data.insert_temp(focus_id, focus.clone());
-        focus
-    });
-    let shown = tightest
-        .iter()
-        .find(|(_, account, _)| account.account.id == focus.id)
-        .copied()
-        .or(min_candidate);
 
-    if let Some((left, account, meter)) = shown {
-        let value_rect =
-            Rect::from_center_size(center - vec2(0.0, inner * 0.16), vec2(inner * 1.9, inner * 0.7));
-        let label_rect =
-            Rect::from_center_size(center + vec2(0.0, inner * 0.46), vec2(inner * 1.9, inner * 0.4));
-        let color = if left <= 0.0 || left <= f64::from(model.theme.low_threshold) {
+        // Update automatic hysteresis focus when not manually pinned.
+        if state.manual_id.is_none() {
+            if let Some((current_left, _, _)) = tightest
+                .iter()
+                .find(|(_, account, _)| account.account.id == state.focus.id)
+            {
+                state.focus.ratio = *current_left;
+            } else {
+                state.focus.id.clear();
+            }
+            if let Some((left, account, _)) = min_candidate {
+                let id = account.account.id.clone();
+                let observed = account.observed_at.map(|at| at.timestamp());
+                if state.focus.id.is_empty() || state.focus.id == id {
+                    state.focus.id = id;
+                    state.focus.ratio = left;
+                    state.focus.candidate.clear();
+                    state.focus.streak = 0;
+                } else if left < state.focus.ratio * 0.8 {
+                    if state.focus.candidate != id {
+                        state.focus.candidate = id.clone();
+                        state.focus.candidate_at = observed;
+                        state.focus.streak = 1;
+                    } else if state.focus.candidate_at != observed {
+                        state.focus.candidate_at = observed;
+                        state.focus.streak = state.focus.streak.saturating_add(1);
+                    }
+                    if state.focus.streak >= 2 {
+                        state.focus.id = id;
+                        state.focus.ratio = left;
+                        state.focus.candidate.clear();
+                        state.focus.streak = 0;
+                    }
+                } else {
+                    state.focus.candidate.clear();
+                    state.focus.streak = 0;
+                }
+            }
+        }
+
+        // Mouse wheel cycling through visible accounts with watch-detent recoil.
+        if scroll_y.abs() > 0.5 && tightest.len() > 1 {
+            let active_id = state.manual_id.as_deref().unwrap_or(state.focus.id.as_str());
+            let cur_idx = tightest
+                .iter()
+                .position(|(_, acct, _)| acct.account.id == active_id)
+                .unwrap_or(0);
+            let next_idx = if scroll_y > 0.0 {
+                (cur_idx + tightest.len() - 1) % tightest.len()
+            } else {
+                (cur_idx + 1) % tightest.len()
+            };
+            let (next_left, next_acct, _) = tightest[next_idx];
+            state.manual_id = Some(next_acct.account.id.clone());
+            state.focus.id = next_acct.account.id.clone();
+            state.focus.ratio = next_left;
+            state.focus.candidate.clear();
+            state.focus.streak = 0;
+            state.recoil.impulse(-4.5, reduce_motion);
+        }
+
+        let selected_id = state.manual_id.as_deref().unwrap_or(state.focus.id.as_str());
+        let shown_idx = tightest
+            .iter()
+            .position(|(_, acct, _)| acct.account.id == selected_id)
+            .or_else(|| {
+                min_candidate.and_then(|(_, min_acct, _)| {
+                    tightest
+                        .iter()
+                        .position(|(_, acct, _)| acct.account.id == min_acct.account.id)
+                })
+            });
+
+        // Real-Sample Trigger Law: recoil ONLY on genuinely newer, live, healthy drops.
+        if let Some(idx) = shown_idx {
+            let (left, account, _) = tightest[idx];
+            let observed = account.observed_at.map(|at| at.timestamp());
+            let live_healthy = !model.is_demo()
+                && account.source == quota_core::Source::Live
+                && account.status == quota_core::Status::Healthy;
+            if let Some((prev_id, prev_obs, prev_left)) = &state.last_sample {
+                if live_healthy
+                    && prev_id == &account.account.id
+                    && observed.is_some()
+                    && observed > *prev_obs
+                    && left < *prev_left - 0.5
+                {
+                    state.recoil.impulse(-6.5, reduce_motion);
+                }
+            }
+            state.last_sample = Some((account.account.id.clone(), observed, left));
+        } else {
+            state.last_sample = None;
+        }
+
+        let (target_pct, is_alert, zero_arc) = match shown_idx.map(|i| tightest[i]) {
+            None => (0.0_f32, false, true),
+            Some((left, account, _)) => {
+                let stale = account.status != quota_core::Status::Healthy;
+                let exhausted = !stale && left <= 0.0;
+                let critical = !stale && left <= f64::from(model.theme.low_threshold);
+                (left.clamp(0.0, 100.0) as f32, exhausted || critical, exhausted)
+            }
+        };
+
+        let hover_target = if hovered { 1.0 } else { 0.0 };
+        let moving = if cold_start {
+            state.gauge.snap(target_pct);
+            state.hover.snap(hover_target);
+            state.recoil.snap(0.0);
+            if is_alert && !reduce_motion {
+                state.aura_started_time = Some(now_time);
+            }
+            state.was_alert = is_alert;
+            false
+        } else {
+            if zero_arc {
+                state.gauge.snap(0.0);
+            } else {
+                state.gauge.set_target(target_pct, reduce_motion);
+            }
+            state.hover.set_target(hover_target, reduce_motion);
+            let gm = state.gauge.step(dt, reduce_motion);
+            let hm = state.hover.step(dt, reduce_motion);
+            let rm = state.recoil.step(dt, reduce_motion);
+            gm || hm || rm
+        };
+
+        // Finite 3-cycle (4.8s) critical/exhausted breathing aura -> static ruby halo (0% idle CPU).
+        let (aura_pulse, aura_active) = if !is_alert || reduce_motion {
+            state.aura_started_time = None;
+            (0.0_f32, false)
+        } else {
+            if !state.was_alert && state.aura_started_time.is_none() {
+                state.aura_started_time = Some(now_time);
+            }
+            if let Some(start) = state.aura_started_time {
+                let elapsed = (now_time - start).max(0.0) as f32;
+                if let Some(pulse) = orb::critical_aura_pulse(elapsed) {
+                    (pulse, true)
+                } else {
+                    state.aura_started_time = None;
+                    (0.0, false)
+                }
+            } else {
+                (0.0, false)
+            }
+        };
+        state.was_alert = is_alert;
+
+        // 350ms hover dwell timer before presenting the external tooltip overlay.
+        let (tooltip_ready, tooltip_wait) = if hovered && !model.click_through && !tightest.is_empty() {
+            let since = *state.hover_since_time.get_or_insert(now_time);
+            let elapsed = (now_time - since).max(0.0);
+            if elapsed >= 0.35 {
+                (true, None)
+            } else {
+                (false, Some(Duration::from_secs_f64((0.35 - elapsed).max(0.016))))
+            }
+        } else {
+            state.hover_since_time = None;
+            (false, None)
+        };
+
+        let result = (
+            shown_idx,
+            state.gauge.value().clamp(0.0, 100.0),
+            state.hover.value().clamp(0.0, 1.0),
+            state.recoil.value().clamp(-1.0, 1.0),
+            aura_pulse,
+            moving || aura_active,
+            tooltip_ready,
+            tooltip_wait,
+        );
+        data.insert_temp(state_id, state);
+        result
+    });
+
+    let shown = shown_index.map(|i| tightest[i]);
+    let (tone, arc_color, text_color) = match shown {
+        None => (OrbTone::Missing, p.tertiary, p.secondary),
+        Some((left, account, _)) => {
+            let stale = account.status != quota_core::Status::Healthy;
+            let exhausted = !stale && left <= 0.0;
+            let critical = !stale && !exhausted && left <= f64::from(model.theme.low_threshold);
+            let low = !stale
+                && !exhausted
+                && !critical
+                && left <= f64::from(model.appearance.quota_colors.watch_at);
+            let custom_rgb = (!model.appearance.quota_colors.is_default()).then(|| {
+                let [r, g, b] = model
+                    .appearance
+                    .quota_colors
+                    .color(left, model.theme.low_threshold);
+                Color32::from_rgb(r, g, b)
+            });
+            if stale {
+                let base = custom_rgb.unwrap_or(p.bar);
+                (OrbTone::Stale, base, p.secondary)
+            } else if exhausted {
+                let col = custom_rgb.unwrap_or(p.critical);
+                (OrbTone::Exhausted, col, col)
+            } else if critical {
+                let col = custom_rgb.unwrap_or(p.critical);
+                (OrbTone::Critical, col, col)
+            } else if low {
+                let col = custom_rgb.unwrap_or(p.warning);
+                (OrbTone::Low, col, col)
+            } else {
+                let col = custom_rgb.unwrap_or_else(|| {
+                    if p.light {
+                        super::tokens::rgb(0x0F9D84)
+                    } else {
+                        p.bar
+                    }
+                });
+                (OrbTone::Healthy, col, p.ink)
+            }
+        }
+    };
+
+    // Multi-account bottom interior orbit micro-pearls (rendered only when > 1 account).
+    let pearls: Vec<OrbPearl> = tightest
+        .iter()
+        .take(MAX_ORB_PEARLS)
+        .enumerate()
+        .map(|(idx, (left, account, _))| {
+            let stale = account.status != quota_core::Status::Healthy;
+            let exhausted = !stale && *left <= 0.0;
+            let critical = !stale && *left <= f64::from(model.theme.low_threshold);
+            let low = !stale
+                && !critical
+                && *left <= f64::from(model.appearance.quota_colors.watch_at);
+            OrbPearl {
+                color: if exhausted || critical {
+                    p.critical
+                } else if low {
+                    p.warning
+                } else {
+                    account_color(model, account).unwrap_or(p.bar)
+                },
+                active: shown_index == Some(idx),
+                stale,
+                exhausted,
+            }
+        })
+        .collect();
+
+    let displayed_ratio = if matches!(tone, OrbTone::Exhausted | OrbTone::Missing) {
+        0.0
+    } else {
+        (gauge_val / 100.0).clamp(0.0, 1.0)
+    };
+    let params = OrbParams {
+        ratio: displayed_ratio,
+        tone,
+        light: p.light,
+        surface: p.surface,
+        background: p.canvas,
+        accent: arc_color,
+        critical: p.critical,
+        ink: p.ink,
+        opacity: 1.0,
+        hover: hover_val,
+        recoil: recoil_val,
+        aura_pulse,
+        pearls: [OrbPearl::EMPTY; MAX_ORB_PEARLS],
+        pearl_count: 0,
+    }
+    .with_pearls(&pearls);
+    orb::set_frame_params(ui.ctx(), params);
+
+    // Paint optically centered typography in lockstep with SDF hover micro-lift & recoil.
+    let base_scale = side / ORB_CANVAS_LOGICAL as f32;
+    let recoil_scale = (1.0 + recoil_val * 0.045).clamp(0.92, 1.06);
+    let scale = base_scale * recoil_scale;
+    let lift_y = -hover_val * 0.85 * base_scale;
+    let center = rect.center() + vec2(0.0, lift_y);
+    let has_pearls = pearls.len() > 1;
+    let dial_w = 44.0 * scale;
+
+    match shown {
+        Some((left, account, meter)) => {
+            let pct_str = format!("{}%", format::percent_text(left));
+            let value_size = if pct_str.len() >= 4 { 14.5 } else { 17.0 };
+            let value_y = if has_pearls { -5.0 } else { -3.5 };
+            let value_rect = Rect::from_center_size(
+                center + vec2(0.0, value_y * scale),
+                vec2(dial_w, 20.0 * scale),
+            );
+            text(
+                ui,
+                value_rect,
+                Align2::CENTER_CENTER,
+                pct_str,
+                number((value_size * scale).clamp(11.0, 22.0)),
+                text_color,
+            );
+
+            let sub_y = if has_pearls { 7.5 } else { 9.2 };
+            let label_rect = Rect::from_center_size(
+                center + vec2(0.0, sub_y * scale),
+                vec2(dial_w, 12.0 * scale),
+            );
+            let hover_reset = hovered
+                .then(|| format::reset_text(meter, Utc::now()))
+                .flatten();
+            let (subtitle, sub_color) = if let Some(reset) = hover_reset {
+                let col = if matches!(tone, OrbTone::Exhausted | OrbTone::Critical) {
+                    p.critical
+                } else {
+                    p.secondary
+                };
+                (reset, col)
+            } else {
+                let window = burn::window_for(&meter.id).unwrap_or(WindowKey::FiveHours);
+                let glyph = quota_core::format::provider_meta(&account.account.provider).glyph;
+                let tag = if glyph.is_empty() {
+                    window.label().to_owned()
+                } else {
+                    format!("{}\u{00B7}{glyph}", window.label())
+                };
+                (tag, p.secondary)
+            };
+            text(
+                ui,
+                label_rect,
+                Align2::CENTER_CENTER,
+                subtitle,
+                semibold((8.8 * scale).clamp(7.5, 11.5)),
+                sub_color,
+            );
+        }
+        None => {
+            let value_rect = Rect::from_center_size(center, vec2(dial_w, 20.0 * scale));
+            text(
+                ui,
+                value_rect,
+                Align2::CENTER_CENTER,
+                format::DASH,
+                number((16.0 * scale).clamp(11.0, 20.0)),
+                p.secondary,
+            );
+        }
+    }
+
+    if tooltip_ready {
+        let tip = build_orb_tooltip(ui, &tightest, shown_index, model, p);
+        orb::set_tooltip(ui.ctx(), Some(tip));
+    } else {
+        orb::set_tooltip(ui.ctx(), None);
+    }
+
+    if needs_frame {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    } else if let Some(wait) = tooltip_wait {
+        ui.ctx().request_repaint_after(wait);
+    }
+}
+
+/// Builds an unclipped floating tooltip card for the Floating Orb using the
+/// shared `egui` font atlas (rendered by `Renderer` on a `LayeredOverlay`).
+fn build_orb_tooltip(
+    ui: &Ui,
+    tightest: &[(f64, &quota_core::QuotaSnapshot, &quota_core::Meter)],
+    shown_index: Option<usize>,
+    model: &Model,
+    p: Palette,
+) -> OrbTooltip {
+    let now = Utc::now();
+    let pad_x = 10.0_f32;
+    let pad_y = 7.0_f32;
+    let row_h = 18.0_f32;
+    let dot_space = 12.0_f32;
+    let mut rows_layout = Vec::with_capacity(tightest.len());
+    let mut max_row_w = 112.0_f32;
+
+    for (idx, &(left, account, meter)) in tightest.iter().enumerate() {
+        let name = crate::i18n::account_name(account);
+        let pct = format!("{}%", format::percent_text(left));
+        let reset = format::reset_text(meter, now).unwrap_or_else(|| format::DASH.to_owned());
+        let active = shown_index == Some(idx);
+        let stale = account.status != quota_core::Status::Healthy;
+        let exhausted = !stale && left <= 0.0;
+        let critical = !stale && left <= f64::from(model.theme.low_threshold);
+        let low = !stale && !critical && left <= f64::from(model.appearance.quota_colors.watch_at);
+        let dot_color = if exhausted || critical {
             p.critical
-        } else if left <= f64::from(model.appearance.quota_colors.watch_at) {
+        } else if low {
             p.warning
+        } else {
+            account_color(model, account).unwrap_or(p.bar)
+        };
+        let pct_color = if exhausted || critical {
+            p.critical
+        } else if low {
+            p.warning
+        } else if stale {
+            p.secondary
         } else {
             p.ink
         };
-        text(
-            ui,
-            value_rect,
-            Align2::CENTER_CENTER,
-            format!("{}%", format::percent_text(left)),
-            number((20.0 * side / 72.0).clamp(11.0, 22.0)),
-            color,
-        );
-        let window = burn::window_for(&meter.id).unwrap_or(WindowKey::FiveHours);
-        let glyph = quota_core::format::provider_meta(&account.account.provider).glyph;
-        let label = if glyph.is_empty() {
-            window.label().to_owned()
+        let name_font = if active { semibold(11.0) } else { font(11.0) };
+        let name_galley = ui.painter().layout_no_wrap(name.to_owned(), name_font, p.ink);
+        let pct_galley = ui.painter().layout_no_wrap(pct, number(11.0), pct_color);
+        let reset_galley = ui
+            .painter()
+            .layout_no_wrap(reset, font(10.5), p.secondary);
+        let row_w = dot_space
+            + name_galley.size().x
+            + 10.0
+            + pct_galley.size().x
+            + 8.0
+            + reset_galley.size().x;
+        max_row_w = max_row_w.max(row_w);
+        rows_layout.push((name_galley, pct_galley, reset_galley, dot_color, active, stale));
+    }
+
+    let width = (max_row_w + pad_x * 2.0).clamp(136.0, 260.0);
+    let height = pad_y * 2.0 + rows_layout.len() as f32 * row_h;
+    let card = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, height));
+
+    let mut shapes = Vec::with_capacity(2 + rows_layout.len() * 5);
+    shapes.push(Shape::rect_filled(card, CornerRadius::same(7), p.raised));
+    shapes.push(Shape::rect_stroke(
+        card.shrink(0.5),
+        CornerRadius::same(7),
+        Stroke::new(1.0_f32, p.line),
+        StrokeKind::Inside,
+    ));
+
+    for (idx, (name_g, pct_g, reset_g, dot_col, active, stale)) in rows_layout.into_iter().enumerate()
+    {
+        let y = pad_y + idx as f32 * row_h;
+        let cy = y + row_h * 0.5;
+        if active {
+            let hl = Rect::from_min_size(pos2(4.0, y), vec2(width - 8.0, row_h));
+            shapes.push(Shape::rect_filled(
+                hl,
+                CornerRadius::same(4),
+                p.ink.gamma_multiply(0.05),
+            ));
+        }
+        let dot_c = pos2(pad_x + 3.5, cy);
+        if stale {
+            shapes.push(Shape::circle_stroke(
+                dot_c,
+                2.8,
+                Stroke::new(1.0_f32, dot_col.gamma_multiply(0.6)),
+            ));
         } else {
-            format!("{}\u{00B7}{glyph}", window.label())
-        };
-        text(
-            ui,
-            label_rect,
-            Align2::CENTER_CENTER,
-            label,
-            semibold((10.0 * side / 72.0).clamp(8.0, 12.0)),
+            shapes.push(Shape::circle_filled(dot_c, if active { 3.0 } else { 2.4 }, dot_col));
+        }
+        let name_pos = pos2(pad_x + dot_space, cy - name_g.size().y * 0.5);
+        let reset_x = (width - pad_x - reset_g.size().x).max(pad_x + dot_space);
+        let pct_x = (reset_x - 8.0 - pct_g.size().x).max(pad_x + dot_space);
+        shapes.push(Shape::galley(name_pos, name_g, p.ink));
+        shapes.push(Shape::galley(
+            pos2(pct_x, cy - pct_g.size().y * 0.5),
+            pct_g,
+            p.ink,
+        ));
+        shapes.push(Shape::galley(
+            pos2(reset_x, cy - reset_g.size().y * 0.5),
+            reset_g,
             p.secondary,
-        );
+        ));
     }
 
-    // Click-through must never bind: a ball that passes clicks cannot answer them.
-    let label = crate::i18n::text("展开悬浮窗", "Expand widget");
-    let (hovered, clicked, dragged) = if model.click_through {
-        (false, false, false)
-    } else {
-        let response = ui
-            .interact(rect, ui.make_persistent_id("widget-ball"), Sense::click_and_drag())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-        (response.hovered(), response.clicked(), response.drag_started())
-    };
-    if clicked {
-        actions.push(Action::SetWidgetBall(false));
+    OrbTooltip {
+        size: [width, height],
+        shapes,
     }
-    if dragged {
-        actions.push(Action::Drag);
-    }
+}
 
-    // The tooltip waits 400 ms, so passing over the ball does not pop a card.
-    let hover_id = Id::new("widget-ball-hover");
-    let since = ui.ctx().data_mut(|data| {
-        let previous = data.get_temp::<Option<Instant>>(hover_id).unwrap_or(None);
-        let next = if hovered {
-            previous.or_else(|| Some(Instant::now()))
-        } else {
-            None
-        };
-        data.insert_temp(hover_id, next);
-        next
-    });
-    if let Some(since) = since {
-        let elapsed = since.elapsed();
-        if elapsed < Duration::from_millis(400) {
-            ui.ctx()
-                .request_repaint_after(Duration::from_millis(400) - elapsed);
-        } else if !tightest.is_empty() {
-            egui::Area::new(Id::new("widget-ball-tip"))
-                .order(egui::Order::Tooltip)
-                .fixed_pos(rect.right_bottom() + vec2(6.0, 0.0))
-                .show(ui.ctx(), |ui| {
-                    Frame::new()
-                        .fill(p.raised)
-                        .stroke(Stroke::new(1.0_f32, p.line))
-                        .corner_radius(6.0)
-                        .inner_margin(Margin::same(8))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            for (left, account, meter) in &tightest {
-                                let name = crate::i18n::account_name(account);
-                                let reset = format::reset_text(meter, Utc::now())
-                                    .unwrap_or_else(|| format::DASH.to_owned());
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{name} · {}% · {reset}",
-                                        format::percent_text(*left)
-                                    ))
-                                    .font(font(11.0))
-                                    .color(p.ink),
-                                );
-                            }
-                        });
-                });
+/// Persistent spring & hysteresis state for the Floating Compact Orb.
+#[derive(Clone)]
+struct BallState {
+    focus: BallFocus,
+    manual_id: Option<String>,
+    gauge: Spring,
+    hover: Spring,
+    recoil: Spring,
+    last_time: Option<f64>,
+    last_sample: Option<(String, Option<i64>, f64)>,
+    was_alert: bool,
+    aura_started_time: Option<f64>,
+    hover_since_time: Option<f64>,
+}
+
+impl Default for BallState {
+    fn default() -> Self {
+        Self {
+            focus: BallFocus::default(),
+            manual_id: None,
+            gauge: Spring::new(0.0, SpringSpec::ORB_GAUGE),
+            hover: Spring::new(0.0, SpringSpec::ORB_HOVER),
+            recoil: Spring::new(0.0, SpringSpec::ORB_RECOIL),
+            last_time: None,
+            last_sample: None,
+            was_alert: false,
+            aura_started_time: None,
+            hover_since_time: None,
         }
     }
 }
@@ -1856,14 +2333,21 @@ fn corner_menu_button(
 fn toolbar(ui: &Ui, rect: Rect, model: &Model, p: Palette, actions: &mut Vec<Action>) {
     ui.painter().rect_filled(rect, 0.0, p.surface);
     rule(ui, rect, p.line);
-    let handle = at(rect, 4.0, 0.0, 16.0, TITLE);
+    let row_y = ((rect.height() - TITLE) * 0.5).max(0.0);
+    let handle = at(rect, 4.0, row_y, 16.0, TITLE);
     for dx in [-1.5, 1.5] {
         for dy in [-3.0, 0.0, 3.0] {
             ui.painter()
                 .circle_filled(handle.center() + vec2(dx, dy), 0.8, p.secondary);
         }
     }
-    let area = at(rect, 0.0, 0.0, rect.width() - TOOLBAR_CONTROLS, TITLE);
+    let area = at(
+        rect,
+        0.0,
+        0.0,
+        (rect.width() - TOOLBAR_CONTROLS).max(0.0),
+        rect.height(),
+    );
     if !model.click_through && ui.rect_contains_pointer(area) {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
@@ -1938,7 +2422,7 @@ fn toolbar(ui: &Ui, rect: Rect, model: &Model, p: Palette, actions: &mut Vec<Act
     let start = rect.width() - TOOLBAR_CONTROLS;
     for (index, (label, icon, active, action)) in controls.into_iter().enumerate() {
         let x = start + index as f32 * 19.0 + if index == 5 { 8.0 } else { 0.0 };
-        let cell = at(rect, x, 0.0, 18.0, TITLE);
+        let cell = at(rect, x, row_y, 18.0, TITLE);
         let response = icon_control(ui, cell, ("widget-toolbar", index), label, icon, p, active);
         let enabled = !model.click_through
             && (!matches!(action, Action::ApplyWidgetInput) || mode != WidgetInputMode::Interactive);
@@ -2093,209 +2577,6 @@ fn continuation_cue(
     }
 }
 
-pub(super) fn draw_guide(ctx: &egui::Context, p: Palette, actions: &mut Vec<Action>) {
-    use crate::i18n::text as locale;
-
-    let frame = Frame::new()
-        .fill(p.surface)
-        .stroke(Stroke::new(1.0_f32, p.line))
-        .corner_radius(8.0)
-        .inner_margin(Margin::same(18));
-    let dialog = Modal::new(Id::new("widget-first-use")).frame(frame).show(ctx, |ui| {
-        ui.set_width(360.0);
-        ui.spacing_mut().item_spacing.y = 8.0;
-        ui.label(
-            RichText::new(locale("首次使用悬浮窗", "First time using the floating widget"))
-                .font(semibold(16.0))
-                .color(p.ink),
-        );
-        ui.label(locale(
-            "默认开启自动闪避。鼠标移入时，悬浮窗会淡出，点击传给下方应用。",
-            "Auto-dodge is on by default. The widget dims under the pointer and passes clicks to the app below.",
-        ));
-        ui.add_space(2.0);
-        Frame::new()
-            .fill(p.raised)
-            .corner_radius(6.0)
-            .inner_margin(Margin::same(10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(
-                    RichText::new(locale("临时操作悬浮窗", "Interact with the widget"))
-                        .font(semibold(13.0))
-                        .color(p.ink),
-                );
-                ui.label(locale(
-                    "鼠标放在悬浮窗内，同时按下两个键。鼠标留在窗内期间都可操作。",
-                    "With the pointer inside the widget, press both keys. It stays clickable until the pointer leaves.",
-                ));
-                ui.horizontal(|ui| {
-                    for (index, key) in [
-                        locale("左 Ctrl", "Left Ctrl"),
-                        locale("左 Alt", "Left Alt"),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
-                        if index == 1 {
-                            ui.label("+");
-                        }
-                        Frame::new()
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0_f32, p.line))
-                            .corner_radius(4.0)
-                            .inner_margin(Margin::symmetric(7, 3))
-                            .show(ui, |ui| ui.label(RichText::new(key).font(semibold(12.0))));
-                    }
-                });
-            });
-        ui.label(
-            RichText::new(locale(
-                "也可从系统托盘恢复点击。快捷键可在外观与设置里关闭。",
-                "You can also restore clicks from the system tray, or turn off the shortcut in Appearance & settings.",
-            ))
-            .font(font(12.0))
-            .color(p.secondary),
-        );
-        ui.add_space(4.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(locale("知道了", "Got it")).clicked() {
-                return Some(false);
-            }
-            if ui.button(locale("不再显示", "Don't show again")).clicked() {
-                return Some(true);
-            }
-            None
-        })
-        .inner
-    });
-    if let Some(never_again) = dialog.inner {
-        actions.push(Action::FinishWidgetGuide { never_again });
-    } else if dialog.should_close() {
-        actions.push(Action::FinishWidgetGuide { never_again: false });
-    }
-}
-
-pub(super) fn settings_behavior(
-    ui: &mut Ui,
-    model: &Model,
-    widget: &mut WidgetOptions,
-    actions: &mut Vec<Action>,
-) {
-    use crate::i18n::text as locale;
-
-    let mut transparency = 100 - widget.opacity;
-    ui.horizontal_wrapped(|ui| {
-        ui.label(crate::i18n::tr("透明度"));
-        if ui
-            .add(egui::Slider::new(&mut transparency, 0..=65).suffix("%"))
-            .changed()
-        {
-            widget.opacity = 100 - transparency;
-        }
-        ui.checkbox(&mut widget.show_reset, crate::i18n::tr("重置时间"));
-        let mut auto_hide = !model.prefs.keep_expanded_at_edge;
-        if ui
-            .add_enabled(
-                model.prefs.snap_enabled,
-                egui::Checkbox::new(&mut auto_hide, crate::i18n::tr("贴边收起")),
-            )
-            .changed()
-        {
-            actions.push(Action::SetEdgeAutoHide(auto_hide));
-        }
-    });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(crate::i18n::tr("缩放"));
-        for (label, scale) in [("90%", 90), ("100%", 100), ("115%", 115)] {
-            ui.selectable_value(&mut widget.scale, scale, label);
-        }
-    });
-    let old_mode = model.prefs.widget_input_mode;
-    let old_wake = model.prefs.widget_key_wake;
-    let mut mode = old_mode;
-    let mut key_wake = old_wake;
-    ui.label(RichText::new(locale("悬浮窗操作", "Widget interaction")).strong());
-    let mut reapply = false;
-    // A narrow settings window must reflow the four modes into a button group
-    // instead of squeezing a label until it breaks one character per line.
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (option, label) in [
-            (WidgetInputMode::AutoDodge, locale("自动闪避", "Auto-dodge")),
-            (WidgetInputMode::HoverReveal, locale("悬停显形", "Hover to reveal")),
-            (WidgetInputMode::PassThrough, locale("常驻穿透", "Click-through")),
-            (WidgetInputMode::Interactive, locale("普通", "Normal")),
-        ] {
-            let selected = mode == option;
-            let button = egui::Button::new(label)
-                .selected(selected)
-                .wrap_mode(egui::TextWrapMode::Extend);
-            if ui.add(button).clicked() {
-                mode = option;
-                reapply = model.prefs.widget_input_suspended;
-            }
-        }
-    });
-    let description = match mode {
-        WidgetInputMode::AutoDodge => locale(
-            "鼠标移入时淡出，点击传给下方应用。",
-            "Dims under the pointer and passes clicks to the app below.",
-        ),
-        WidgetInputMode::HoverReveal => locale(
-            "鼠标移开时约 10% 不透明度，移入时完全显示。点击仍传给下方应用。",
-            "About 10% opacity when the pointer is away, fully visible on hover. Clicks go to the app below.",
-        ),
-        WidgetInputMode::PassThrough => locale(
-            "始终可见，点击传给下方应用。",
-            "Stays visible and passes clicks to the app below.",
-        ),
-        WidgetInputMode::Interactive => locale(
-            "直接点击操作悬浮窗。",
-            "Click the widget to interact with it.",
-        ),
-    };
-    let p = Palette::new(&model.theme);
-    ui.label(RichText::new(description).font(font(12.0)).color(p.secondary));
-    if model.prefs.widget_input_suspended {
-        ui.label(RichText::new(locale(
-            "当前暂时可操作。点击悬浮窗穿透图标或再次选中此模式即可恢复。",
-            "Interaction is temporarily enabled. Use the widget control or select this mode again to restore it.",
-        )).font(font(12.0)).color(p.secondary));
-    }
-    ui.horizontal_wrapped(|ui| {
-        ui.checkbox(
-            &mut key_wake,
-            crate::i18n::tr("允许左 Ctrl + 左 Alt 临时操作"),
-        );
-        if ui.link(locale("查看操作指引", "View widget guide")).clicked() {
-            actions.push(Action::ShowWidgetGuide);
-        }
-    });
-    if mode != WidgetInputMode::Interactive && !key_wake {
-        ui.label(crate::i18n::tr("开启穿透后，从托盘解除。"));
-    }
-    if (mode, key_wake) != (old_mode, old_wake) || reapply {
-        actions.push(Action::SetWidgetInput(mode, key_wake));
-    }
-}
-
-pub(super) fn settings_display(ui: &mut Ui, model: &Model, actions: &mut Vec<Action>) {
-    let snapshots = model.visible_accounts();
-    let catalog = model.display_catalog(&snapshots);
-    let config = model.active_display_config();
-    let rows = resolve_display_items(&snapshots, &catalog, config);
-    display_picker::draw(
-        ui,
-        &rows,
-        DisplayScope::Widget,
-        config.revision,
-        &model.appearance,
-        Palette::new(&model.theme),
-        actions,
-    );
-}
-
 fn critical_flash_alpha(
     ui: &Ui,
     rows: &[&ResolvedDisplayItem<'_>],
@@ -2352,6 +2633,7 @@ fn critical_flash_alpha(
     flashes
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_ledger(
     ui: &mut Ui,
     items: &[ResolvedDisplayItem<'_>],
@@ -3659,7 +3941,7 @@ mod tests {
         ctx.set_fonts(fonts());
         ctx.set_style(crate::ui::style(&model.theme));
         ctx.set_pixels_per_point(1.5);
-        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 56.0));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(72.0, 72.0));
         let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(screen),
@@ -3677,6 +3959,150 @@ mod tests {
             !texts.iter().any(|t| t.contains("Code") || t == "64%"),
             "must not pick first account or truncate alias: {texts:?}"
         );
+        let params = orb::take_frame_params(&ctx).expect("orb params emitted for compact_ball");
+        assert!((params.ratio - 0.08).abs() < 0.005);
+        assert_eq!(params.tone, OrbTone::Critical);
+        assert_eq!(params.pearl_count, 3);
+        assert!(params.pearls[1].active);
+    }
+
+    #[test]
+    fn orb_zero_percent_exhausted_has_zero_arc_and_settles_breathing_aura_to_sleep() {
+        let now = Utc::now();
+        let mut model = Model::for_test();
+        model.appearance.widget.compact_ball = true;
+        let mut acct = quota_core::Batch::demo_at(now).accounts.remove(0);
+        acct.account.id = "ag-empty".into();
+        acct.account.provider = "antigravity".into();
+        acct.status = quota_core::Status::Healthy;
+        acct.observed_at = Some(now);
+        acct.meters.truncate(1);
+        acct.meters[0].id = "1w".into();
+        acct.meters[0].limit = quota_core::Limit::Ratio {
+            remaining_percent: 0.0,
+        };
+        model.mock_batch.accounts = vec![acct];
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(72.0, 72.0));
+
+        let mut run_at = |t: f64| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(t),
+                    ..Default::default()
+                },
+                |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+            );
+            let params = orb::take_frame_params(&ctx).expect("orb params");
+            (output, params)
+        };
+
+        // Initial arrival at t=0.0 starts the 3-cycle 4.8s breathing ruby aura.
+        let (out0, p0) = run_at(0.0);
+        assert_eq!(p0.tone, OrbTone::Exhausted);
+        assert_eq!(p0.ratio, 0.0);
+        let texts: Vec<String> = inks(&out0).into_iter().map(|(t, _, _)| t).collect();
+        assert!(texts.iter().any(|t| t == "0%"));
+        assert!(texts.iter().any(|t| t == "1w\u{00B7}AG"));
+
+        // At peak of cycle 1 (t = 0.8s), aura pulse is near 1.0 and requesting 60Hz repaint.
+        let (out_peak, p_peak) = run_at(0.8);
+        assert!(p_peak.aura_pulse > 0.95);
+        assert!(
+            out_peak.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+                <= Duration::from_millis(16)
+        );
+
+        // After 4.8s (3 cycles), aura terminates cleanly -> static ruby halo at Duration::MAX!
+        let (out_done, p_done) = run_at(5.0);
+        assert_eq!(p_done.aura_pulse, 0.0);
+        assert_eq!(p_done.ratio, 0.0);
+        assert_eq!(
+            out_done.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+    }
+
+    #[test]
+    fn orb_mouse_wheel_cycles_accounts_and_sweeps_gauge_with_equilibrium_sleep() {
+        let now = Utc::now();
+        let mut model = Model::for_test();
+        model.appearance.widget.compact_ball = true;
+        let base = quota_core::Batch::demo_at(now).accounts.remove(0);
+        let make_acct = |id: &str, provider: &str, pct: f64| {
+            let mut a = base.clone();
+            a.account.id = id.into();
+            a.account.provider = provider.into();
+            a.status = quota_core::Status::Healthy;
+            a.observed_at = Some(now);
+            a.meters.truncate(1);
+            a.meters[0].id = "5h".into();
+            a.meters[0].limit = quota_core::Limit::Ratio {
+                remaining_percent: pct,
+            };
+            a
+        };
+        model.mock_batch.accounts = vec![
+            make_acct("codex-a", "codex", 80.0),
+            make_acct("claude-b", "claude-code", 25.0),
+        ];
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(72.0, 72.0));
+        let center = screen.center();
+        let mut time = 0.0_f64;
+        let mut step = |events: Vec<egui::Event>| {
+            time += 1.0 / 60.0;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+            );
+            let params = orb::take_frame_params(&ctx).expect("orb params");
+            (output, params)
+        };
+
+        // Cold frame picks tightest (claude-b at 25%) and settles immediately.
+        let (_, p0) = step(Vec::new());
+        assert!((p0.ratio - 0.25).abs() < 0.01);
+        assert!(p0.pearls[1].active);
+
+        // Hover + wheel down cycles to codex-a (80%) and starts ORB_GAUGE + ORB_RECOIL springs.
+        let _ = step(vec![egui::Event::PointerMoved(center)]);
+        let (_, p_wheel) = step(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert!(p_wheel.pearls[0].active, "wheel should cycle active pearl to codex-a");
+        assert!(p_wheel.ratio < 0.80, "ORB_GAUGE should sweep smoothly toward 80%");
+
+        // After ~45 frames (0.75s), gauge + hover + recoil all settle and sleep at Duration::MAX.
+        let mut last_out = None;
+        let mut last_p = p_wheel;
+        for _ in 0..45 {
+            let (out, p) = step(Vec::new());
+            last_out = Some(out);
+            last_p = p;
+        }
+        assert!((last_p.ratio - 0.80).abs() < 0.005);
+        assert!(last_p.recoil.abs() < 0.01);
+        assert_eq!(
+            last_out.unwrap().viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+            Duration::MAX
+        );
+        // Hover dwell >= 350ms also produced an external OrbTooltip.
+        assert!(orb::take_tooltip(&ctx).is_some());
     }
 
     #[test]
@@ -3799,5 +4225,215 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn widget_grid_is_strictly_hover_invariant_across_all_sizes_and_former_dead_zone() {
+        for width in [188.0_f32, 224.0, 252.0, 310.0, 330.0, 344.0, 428.0, 480.0] {
+            for height in [66.0_f32, 84.0, 158.0, 184.0, 254.0, 260.0, 267.0, 268.0, 276.0, 289.0, 360.0, 640.0] {
+                for columns in 1..=3_usize {
+                    for rows in 0..=12_usize {
+                        let resting = widget_grid(width, height, false, columns, rows);
+                        let hovered = widget_grid(width, height, true, columns, rows);
+                        assert_eq!(
+                            resting, hovered,
+                            "hover morphed widget_grid at {width}x{height} cols={columns} rows={rows}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Former 14px dead zone for 5 rows + 1 credit pool (22px) at 330px width:
+        // total window heights 276..=289px => body budget 254..=267px.
+        for total_h in 276_u32..=295_u32 {
+            let body_h = (total_h - 22) as f32;
+            let resting = widget_grid(330.0, body_h, false, 2, 5);
+            let hovered = widget_grid(330.0, body_h, true, 2, 5);
+            assert_eq!(resting, hovered, "dead-zone morph at total_h={total_h}");
+        }
+        // At total_h = 290px (body_h = 268 = 4 + 28 + 5*46 + 6), both states stay Expanded.
+        assert_eq!(widget_grid(330.0, 268.0, false, 2, 5).form, CellForm::Expanded);
+        assert_eq!(widget_grid(330.0, 268.0, true, 2, 5).form, CellForm::Expanded);
+    }
+
+    #[test]
+    fn has_month_produces_zero_horizontal_or_vertical_shift_on_hover() {
+        let mut model = demo_model();
+        model.appearance.widget.show_monthly = false;
+        model.appearance.widget.width = 252;
+        model.appearance.widget.height = 158;
+        model.widget_columns = model.next_widget_columns();
+        assert!(model.widget_columns.has_month, "fixture must exercise has_month");
+
+        let capture = |model: &mut Model, toolbar: bool| {
+            model.widget_toolbar = toolbar;
+            let ctx = egui::Context::default();
+            ctx.set_fonts(fonts());
+            ctx.set_style(crate::ui::style(&model.theme));
+            ctx.set_pixels_per_point(1.5);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(252.0, 158.0));
+            let mut run = || {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| crate::ui::draw(ctx, View::Widget, model, &mut Vec::new()),
+                )
+            };
+            let _ = run();
+            let _ = run();
+            let output = run();
+            let grid = widget_grid(
+                252.0,
+                158.0,
+                toolbar,
+                model.widget_columns.iter().count(),
+                visible_rows(model),
+            );
+            // Collect only body rows (strictly below grid.body_top).
+            inks(&output)
+                .into_iter()
+                .filter(|(_, rect, _)| rect.top() >= grid.body_top - 0.5)
+                .map(|(text, rect, _)| (text, rect))
+                .collect::<Vec<_>>()
+        };
+
+        let resting = capture(&mut model, false);
+        let hovered = capture(&mut model, true);
+        assert_eq!(resting.len(), hovered.len());
+        assert!(!resting.is_empty());
+        for ((t0, r0), (t1, r1)) in resting.iter().zip(hovered.iter()) {
+            assert_eq!(t0, t1);
+            assert!(
+                (r0.left() - r1.left()).abs() < 0.05 && (r0.top() - r1.top()).abs() < 0.05,
+                "hover shifted {t0:?} from {r0:?} to {r1:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn credit_footer_sits_directly_under_ledger_rows_without_blank_chasm_when_resized_tall() {
+        let now = Utc::now();
+        let today = Local::now().date_naive();
+        let mut model = Model::for_test();
+        model.demo_open = false;
+
+        // Seed 5 configured subscription accounts (2 windows each).
+        let mut base_accounts: Vec<quota_core::QuotaSnapshot> = serde_json::from_str(include_str!(
+            "../../../../crates/quota-adapters/tests/fixtures/display/ledger-snapshots.v1.json"
+        ))
+        .unwrap();
+        for row in &mut base_accounts {
+            row.source = quota_core::Source::Live;
+            row.status = quota_core::Status::Healthy;
+            row.observed_at = Some(now);
+            row.meters.retain(|m| m.id == "5h" || m.id == "1w");
+        }
+        base_accounts.retain(|a| a.meters.len() == 2);
+        base_accounts.truncate(5);
+        assert!(!base_accounts.is_empty());
+        for acct in &base_accounts {
+            model.configured_configs.push(quota_core::config::AccountConfig {
+                account: acct.account.clone(),
+                enabled: true,
+                credential: quota_core::config::CredentialRef::None,
+                harness: None,
+                base_url: None,
+                cli_path: None,
+                poll_seconds: 60,
+                ttl_seconds: 1200,
+            });
+            model
+                .configured_snapshots
+                .insert(acct.account.id.clone(), acct.clone());
+        }
+        let configured = model.configured_accounts();
+        model.display_config = Default::default();
+        model
+            .display_config
+            .reconcile(&model.display_catalog(&configured));
+
+        model.set_credit_pools(vec![make_pool_view(
+            quota_core::credits::OPENAI_CREDITS_POOL_ID,
+            Some(7500),
+            Some(10000),
+            vec![quota_core::credits::CreditLot {
+                lot_id: None,
+                source: None,
+                scope: None,
+                total_minor: None,
+                remaining_minor: 7500,
+                received_on: None,
+                effective_at: None,
+                expiry: LotExpiry::Date {
+                    date: today + chrono::Duration::days(18),
+                    tz_offset_minutes: None,
+                },
+            }],
+            true,
+            PoolSyncStatus::Synced,
+            now,
+            today,
+        )]);
+        model.widget_columns = model.next_widget_columns();
+
+        // Render in a tall 252x280 Narrow window (where rows only need ~rows*22px,
+        // leaving >120px extra space below if footer were pinned to body.bottom()).
+        let row_count = visible_rows(&model);
+        let grid = widget_grid(
+            252.0,
+            280.0 - 22.0,
+            false,
+            model.widget_columns.iter().count(),
+            row_count,
+        );
+        assert_eq!(grid.form, CellForm::Narrow);
+        let expected_footer_top = grid.body_top + row_count as f32 * grid.row_h;
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fonts());
+        ctx.set_style(crate::ui::style(&model.theme));
+        ctx.set_pixels_per_point(1.5);
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(252.0, 280.0));
+        let mut run = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| crate::ui::draw(ctx, View::Widget, &mut model, &mut Vec::new()),
+            )
+        };
+        let _ = run();
+        let all = inks(&run());
+        let (_, amount_rect, _) = all
+            .iter()
+            .find(|(t, _, _)| t == "$75.00")
+            .unwrap_or_else(|| panic!("missing $75.00: {all:?}"));
+        assert!(
+            amount_rect.top() >= expected_footer_top - 1.0
+                && amount_rect.bottom() <= expected_footer_top + 22.0 + 1.0,
+            "credit footer left blank chasm: amount={amount_rect:?}, expected row [{expected_footer_top}, {}]",
+            expected_footer_top + 22.0
+        );
+    }
+
+    #[test]
+    fn drag_area_for_and_model_helper_sync_with_body_top() {
+        assert_eq!(drag_area(252.0), drag_area_for(252.0, TITLE));
+        assert_eq!(drag_area_for(56.0, 32.0).height(), 56.0);
+        assert_eq!(drag_area_for(330.0, 32.0).height(), 32.0);
+        assert_eq!(drag_area_for(330.0, 10.0).height(), TITLE);
+
+        let mut model = demo_model();
+        model.widget_columns = model.next_widget_columns();
+        // Narrow 252x158 -> body_top = 4 + 18 = 22.0
+        let narrow = drag_area_for_model(252.0, 158.0, &model);
+        assert_eq!(narrow.height(), 22.0);
+        // Expanded 330x420 -> body_top = 4 + 28 = 32.0
+        let expanded = drag_area_for_model(330.0, 420.0, &model);
+        assert_eq!(expanded.height(), 32.0);
     }
 }

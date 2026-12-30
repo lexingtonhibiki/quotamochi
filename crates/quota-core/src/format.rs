@@ -128,6 +128,7 @@ pub fn provider_meta(id: &str) -> ProviderMeta {
     let (name, glyph, color) = match id {
         "opencode-go" => ("OpenCode Go", "OC", "#91a9ff"),
         "codex" => ("Codex", "CX", "#7ed9bc"),
+        "claude-code" => ("Claude Code", "CL", "#D97757"),
         "opendesign" => ("OpenDesign", "OD", "#d1a4ff"),
         "antigravity" => ("Antigravity", "AG", "#a5b2ef"),
         "deepseek" => ("DeepSeek API", "DS", "#75c8f3"),
@@ -271,6 +272,14 @@ mod tests {
         assert_eq!(countdown(now + TimeDelta::hours(50), now), "2天 2时");
         assert_eq!(status_text(Status::RateLimited), "请求限流");
         assert_eq!(provider_meta("codex").glyph, "CX");
+        assert_eq!(
+            provider_meta("claude-code"),
+            ProviderMeta {
+                name: "Claude Code".into(),
+                glyph: "CL".into(),
+                color: "#D97757",
+            }
+        );
         assert_eq!(provider_meta("openai-credits"), ProviderMeta {
             name: "OpenAI API".into(),
             glyph: "OA".into(),

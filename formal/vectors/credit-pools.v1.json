@@ -1,0 +1,156 @@
+{
+  "schemaVersion": 1,
+  "oracle": "QuotaMochi.CreditPools",
+  "lockedDecisions": {
+    "Q2_optionB_plusCustomAndHarness": true
+  },
+  "minorCodecRoundTrip": [
+    {
+      "minor": 0,
+      "scale": 0,
+      "formatted": "0",
+      "roundTripOk": true
+    },
+    {
+      "minor": 4000,
+      "scale": 0,
+      "formatted": "4000",
+      "roundTripOk": true
+    },
+    {
+      "minor": 0,
+      "scale": 2,
+      "formatted": "0.00",
+      "roundTripOk": true
+    },
+    {
+      "minor": 5,
+      "scale": 2,
+      "formatted": "0.05",
+      "roundTripOk": true
+    },
+    {
+      "minor": 4250,
+      "scale": 2,
+      "formatted": "42.50",
+      "roundTripOk": true
+    },
+    {
+      "minor": 298745,
+      "scale": 2,
+      "formatted": "2987.45",
+      "roundTripOk": true
+    },
+    {
+      "minor": 1000001,
+      "scale": 6,
+      "formatted": "1.000001",
+      "roundTripOk": true
+    },
+    {
+      "minor": 123456789,
+      "scale": 9,
+      "formatted": "0.123456789",
+      "roundTripOk": true
+    }
+  ],
+  "dailyCheckinSlidingWindow": {
+    "epoch": 1767225600,
+    "dailyGrantMinor": 100,
+    "checkpoints": [
+      {
+        "label": "D1",
+        "timestamp": 1767225600,
+        "activeCount": 1,
+        "activeSum": 100
+      },
+      {
+        "label": "D2",
+        "timestamp": 1767312000,
+        "activeCount": 2,
+        "activeSum": 200
+      },
+      {
+        "label": "D15",
+        "timestamp": 1768435200,
+        "activeCount": 15,
+        "activeSum": 1500
+      },
+      {
+        "label": "D30",
+        "timestamp": 1769731200,
+        "activeCount": 30,
+        "activeSum": 3000
+      },
+      {
+        "label": "D31-1s",
+        "timestamp": 1769817599,
+        "activeCount": 30,
+        "activeSum": 3000
+      },
+      {
+        "label": "D31",
+        "timestamp": 1769817600,
+        "activeCount": 30,
+        "activeSum": 3000
+      },
+      {
+        "label": "D32",
+        "timestamp": 1769904000,
+        "activeCount": 29,
+        "activeSum": 2900
+      },
+      {
+        "label": "D45",
+        "timestamp": 1771027200,
+        "activeCount": 16,
+        "activeSum": 1600
+      },
+      {
+        "label": "D60",
+        "timestamp": 1772323200,
+        "activeCount": 1,
+        "activeSum": 100
+      },
+      {
+        "label": "D61",
+        "timestamp": 1772409600,
+        "activeCount": 0,
+        "activeSum": 0
+      }
+    ],
+    "staggered31Overlap": {
+      "evalTimestamp": 1769853600,
+      "activeCount": 31,
+      "activeSum": 3100
+    }
+  },
+  "zeroFabricationNoTotal": {
+    "poolId": "custom-manual-pool",
+    "remainingMinor": 1200,
+    "totalMinor": null,
+    "pctBps": null,
+    "freshness": "manual",
+    "available": true
+  },
+  "pastExpiryHarnessPool": {
+    "poolId": "harness-promo",
+    "freshness": "stale_past_expiry",
+    "stale": true,
+    "available": false,
+    "expiredLotCount": 1
+  },
+  "crossUnitDraftIsolation": {
+    "fromUnit": "credit",
+    "fromScale": 0,
+    "toUnit": "usd",
+    "toScale": 2,
+    "amountResetToEmpty": true
+  },
+  "customAndHarnessSafety": {
+    "validHarnessRegAccepted": true,
+    "validHarnessNoWebSync": true,
+    "traversalPoolIdRejected": true,
+    "traversalHazardDetected": true
+  }
+}

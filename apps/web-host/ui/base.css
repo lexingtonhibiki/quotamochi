@@ -68,6 +68,8 @@ time,
 
 /* 顶栏：一行放不下时整块换行，导航与状态区各有空间，绝不互相覆盖。 */
 .topbar {
+  position: relative;
+  z-index: 20;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -76,7 +78,9 @@ time,
   row-gap: 4px;
   min-height: var(--topbar-h);
   padding: 0 var(--s-4);
-  background: var(--bg);
+  background: var(--topbar-bg, var(--bg));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--hairline);
   min-width: 0;
 }
@@ -97,18 +101,44 @@ time,
 
 /* 标签本身不缩：缩了就会把文字溢出到右边的状态区上。放不下时由顶栏整块换行。 */
 .tabs {
-  display: flex;
+  position: relative;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 2px;
+  padding: 2px;
+  border-radius: calc(var(--r-control) + 2px);
+  background: var(--sunken);
+  border: 1px solid var(--hairline);
   margin-left: var(--s-2);
   min-width: 0;
 }
 
+/* GPU 合成滑动激活胶囊 */
+.nav-pill-slider {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 0;
+  border-radius: var(--r-control);
+  background: var(--elevated);
+  border: 1px solid var(--hairline);
+  box-shadow: var(--shadow-1);
+  transform-origin: left center;
+  transition: transform 190ms var(--ease-snappy),
+    width 190ms var(--ease-snappy),
+    opacity var(--d-fast) var(--ease-press);
+  pointer-events: none;
+  z-index: 0;
+  opacity: 0;
+}
+.nav-pill-slider.is-ready { opacity: 1; }
+
 .tab {
   position: relative;
+  z-index: 1;
   flex: none;
-  height: 28px;
+  height: 26px;
   padding: 0 var(--s-3);
   border-radius: var(--r-control);
   border: 1px solid transparent;
@@ -118,14 +148,21 @@ time,
   transition: background var(--d-fast) var(--ease-press),
     color var(--d-fast) var(--ease-press),
     border-color var(--d-fast) var(--ease-press),
-    box-shadow var(--d-fast) var(--ease-press);
+    box-shadow var(--d-fast) var(--ease-press),
+    transform var(--d-press) var(--ease-press);
 }
 .tab:hover { background: var(--hover); color: var(--ink); }
+.tab:active { transform: scale(.98); }
 .tab[aria-selected="true"] {
   color: var(--ink);
   background: var(--elevated);
   border-color: var(--hairline);
   box-shadow: var(--shadow-1);
+}
+.tabs:has(> .nav-pill-slider.is-ready) .tab[aria-selected="true"] {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
 }
 .tab .badge-dot {
   position: absolute;
@@ -266,31 +303,114 @@ time,
 }
 .quiet b { color: var(--ink); font-size: var(--t-h2); }
 
-/* ---------- 吐司：最多同时 1 条 ---------- */
+/* ---------- 吐司：顶右毛玻璃（绝不遮挡底部操作栏，最多同时 1 条） ---------- */
 .toast {
   position: fixed;
-  right: var(--s-5);
-  bottom: var(--s-5);
-  display: flex;
+  top: calc(var(--topbar-h) + 12px);
+  right: 18px;
+  left: auto;
+  bottom: auto;
+  display: inline-flex;
   align-items: center;
-  gap: var(--s-3);
-  max-width: min(420px, calc(100vw - 40px));
-  padding: 10px 14px;
+  gap: var(--s-2);
+  max-width: min(420px, calc(100vw - 36px));
+  padding: 8px 14px;
   border-radius: var(--r-card);
-  background: var(--elevated);
+  background: var(--glass);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+  color: var(--ink);
   border: 1px solid var(--hairline-strong);
-  box-shadow: var(--shadow-2);
-  z-index: 60;
-  animation: toast-in var(--d-base) var(--ease-base);
+  box-shadow: var(--shadow-menu);
+  font-size: var(--t-meta);
+  font-weight: 500;
+  z-index: 95;
+  transform-origin: top right;
+  animation: toast-in 180ms var(--ease-flip);
 }
 .toast[data-kind="error"] { border-color: var(--critical); }
-.toast.is-leaving { animation: toast-out 150ms var(--ease-press) forwards; }
+.toast.is-leaving { animation: toast-out var(--d-fast) var(--ease-press) forwards; }
 @keyframes toast-in {
-  from { opacity: 0; transform: translateY(8px); }
-  to { opacity: 1; transform: none; }
+  from { opacity: 0; transform: translateY(-6px) scale(.96); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
 }
 @keyframes toast-out {
-  to { opacity: 0; transform: translateY(8px); }
+  to { opacity: 0; transform: translateY(-4px) scale(.96); }
+}
+
+/* ---------- 自定义原生毛玻璃右键菜单（Law B：显式 display:none + .is-open） ---------- */
+@keyframes qm-ctx-in {
+  from { opacity: 0; transform: scale(.96) translateY(-4px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+.qm-ctx-menu {
+  display: none;
+  position: fixed;
+  z-index: 90;
+  min-width: 216px;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 6px;
+  border-radius: calc(var(--r-card) + 2px);
+  background: var(--glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--hairline-strong);
+  box-shadow: var(--shadow-menu);
+  color: var(--ink);
+  transform-origin: top left;
+}
+.qm-ctx-menu.is-open {
+  display: block;
+  animation: qm-ctx-in 150ms var(--ease-flip) both;
+}
+.qm-ctx-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: var(--t-micro);
+  font-weight: 600;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.qm-ctx-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 9px;
+  border-radius: var(--r-control);
+  font-size: var(--t-meta);
+  font-weight: 500;
+  color: var(--ink);
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--d-press) ease,
+    color var(--d-press) ease,
+    transform var(--d-press) var(--ease-press);
+}
+.qm-ctx-item:hover {
+  background: var(--hover);
+  color: var(--accent);
+}
+.qm-ctx-item:active { transform: scale(.98); }
+.qm-ctx-item:disabled { opacity: .45; cursor: not-allowed; transform: none; }
+.qm-ctx-item.is-danger { color: var(--critical); }
+.qm-ctx-item.is-danger:hover { background: var(--exhausted-fill); color: var(--critical); }
+.qm-ctx-kbd {
+  font-size: 10.5px;
+  color: var(--ink-3);
+  font-family: var(--font-num);
+  white-space: nowrap;
+}
+.qm-ctx-sep {
+  margin: 4px 2px;
+  border-top: 1px solid var(--hairline);
 }
 
 /* ---------- 保存回执 ---------- */
@@ -316,6 +436,12 @@ dialog.panel {
   padding: var(--s-5);
   max-width: min(460px, calc(100vw - 32px));
   box-shadow: var(--shadow-2);
+  transform-origin: center center;
+}
+dialog.panel[open] { animation: dialog-in var(--d-base) var(--ease-base); }
+@keyframes dialog-in {
+  from { opacity: 0; transform: translateY(6px) scale(.96); }
+  to { opacity: 1; transform: scale(1); }
 }
 dialog.panel::backdrop { background: rgba(8, 10, 13, .38); }
 dialog.panel h2 { font-size: var(--t-h2); line-height: 22px; margin-bottom: var(--s-2); }
@@ -356,6 +482,44 @@ dialog.panel p { color: var(--ink-2); margin-bottom: var(--s-3); }
   color: var(--ink-2);
   pointer-events: none;
   opacity: 0;
-  transition: opacity var(--d-fast) var(--ease-press);
+  transform-origin: top center;
+  transform: translateY(4px) scale(.96);
+  transition: opacity var(--d-fast) var(--ease-press),
+    transform var(--d-fast) var(--ease-press);
 }
-.tip.is-open { opacity: 1; }
+.tip.is-open { opacity: 1; transform: scale(1); }
+
+/* ---------- 减少动态兜底 ---------- */
+[data-motion="reduced"] .toast,
+[data-motion="reduced"] .toast.is-leaving,
+[data-motion="reduced"] .qm-ctx-menu.is-open,
+[data-motion="reduced"] .receipt,
+[data-motion="reduced"] dialog.panel[open],
+[data-motion="reduced"] .sample-pill[data-pulse="true"] .sample-dot {
+  animation: none;
+}
+[data-motion="reduced"] .tip,
+[data-motion="reduced"] .nav-pill-slider,
+[data-motion="reduced"] .qm-ctx-item {
+  transform: none;
+  transition: none;
+}
+[data-motion="reduced"] .tab:active { transform: none; }
+@media (prefers-reduced-motion: reduce) {
+  :root:not([data-motion="full"]) .page-enter,
+  :root:not([data-motion="full"]) .toast,
+  :root:not([data-motion="full"]) .toast.is-leaving,
+  :root:not([data-motion="full"]) .qm-ctx-menu.is-open,
+  :root:not([data-motion="full"]) .receipt,
+  :root:not([data-motion="full"]) dialog.panel[open],
+  :root:not([data-motion="full"]) .sample-pill[data-pulse="true"] .sample-dot {
+    animation: none;
+  }
+  :root:not([data-motion="full"]) .tip,
+  :root:not([data-motion="full"]) .nav-pill-slider,
+  :root:not([data-motion="full"]) .qm-ctx-item {
+    transform: none;
+    transition: none;
+  }
+  :root:not([data-motion="full"]) .tab:active { transform: none; }
+}

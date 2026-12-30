@@ -1,5 +1,53 @@
 (() => {
-  if (window !== window.top || location.origin !== "https://quotamochi.local") return;
+  const isLocalOrigin =
+    location.origin === "https://quotamochi.local" ||
+    location.origin === "quotamochi://local" ||
+    (location.protocol === "quotamochi:" && location.host === "local");
+  if (window !== window.top || !isLocalOrigin) return;
+
+  const TEXT_INPUT_TYPES = new Set([
+    "",
+    "text",
+    "search",
+    "url",
+    "tel",
+    "email",
+    "password",
+    "number",
+  ]);
+  function isEditableTarget(target) {
+    const el = target && target.nodeType === 1 ? target : target && target.parentElement;
+    if (!el || typeof el.closest !== "function") return false;
+    const editable = el.closest("input, textarea, [contenteditable]");
+    if (!editable) return false;
+    if (editable.tagName === "TEXTAREA") return !editable.disabled;
+    if (editable.tagName === "INPUT") {
+      const type = String(editable.getAttribute("type") || "text").toLowerCase();
+      return TEXT_INPUT_TYPES.has(type) && !editable.disabled;
+    }
+    return !!editable.isContentEditable;
+  }
+  function hasActiveSelection() {
+    try {
+      const selection = window.getSelection ? window.getSelection() : null;
+      return !!(
+        selection &&
+        !selection.isCollapsed &&
+        String(selection.toString()).trim().length > 0
+      );
+    } catch (_) {
+      return false;
+    }
+  }
+  // Suppress raw browser context menu (Back/Reload/Save as/Print/More tools)
+  // while letting custom app context menus run first and preserving OS Cut/Copy/Paste
+  // inside editable inputs and active text selections.
+  window.addEventListener("contextmenu", (event) => {
+    if (event.defaultPrevented) return;
+    if (isEditableTarget(event.target) || hasActiveSelection()) return;
+    event.preventDefault();
+  });
+
   const startup = Object.freeze(window.__quotaMochiStartup);
   delete window.__quotaMochiStartup;
   const pending = new Map();

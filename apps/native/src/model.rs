@@ -8,7 +8,7 @@ use chrono::{DateTime, Local, NaiveDate, TimeDelta, Utc};
 pub use quota_adapters::local::{antigravity_account, discover_local_accounts};
 use quota_adapters::{antigravity, codex, credentials, local::BUILTIN_PROVIDERS};
 use quota_core::{
-    config::{AccountConfig, CredentialRef, HarnessConfig, StudioPreset, WindowPrefs, DEFAULT_POLL_SECONDS},
+    config::{AccountConfig, CredentialRef, HarnessConfig, WindowPrefs, DEFAULT_POLL_SECONDS},
     credits::{
         self, CreditLot, CreditPoolSnapshot, LotExpiry, PoolSyncConfig, PoolSyncState,
         PoolSyncStatus, CREDIT_POOL_SCHEMA_VERSION, OPENAI_CREDITS_POOL_ID, TRAE_CN_POOL_ID,
@@ -17,9 +17,8 @@ use quota_core::{
     dashboard::CreditPoolView,
     display::{DisplayCatalog, DisplayConfig},
     format::provider_meta,
-    valid_id, Account, Batch, Density, QuotaSnapshot, Theme, ValueMode,
+    valid_id, Account, Batch, QuotaSnapshot, Theme,
 };
-use quota_storage::AuditEvent;
 
 use crate::{appearance::Appearance, ui::burn::{AccountHeat, Preview}, updates::Updates};
 
@@ -30,70 +29,13 @@ pub enum NoticeKind {
     Error,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AccountFilter {
-    #[default]
-    All,
-    Low,
-    Attention,
-    Healthy,
-}
-
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub kind: NoticeKind,
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ThemeDraft {
-    pub accent_hex: String,
-    pub background_hex: String,
-    pub surface_hex: String,
-    pub density: Density,
-    pub value_mode: ValueMode,
-    pub show_countdown: bool,
-    pub low_threshold: u8,
-    pub snap_enabled: bool,
-    pub pinned_default: bool,
-}
-
-impl ThemeDraft {
-    pub fn from_state(theme: &Theme, prefs: &WindowPrefs) -> Self {
-        Self {
-            accent_hex: theme.accent.clone(),
-            background_hex: theme.background.clone(),
-            surface_hex: theme.surface.clone(),
-            density: theme.density,
-            value_mode: theme.value_mode,
-            show_countdown: theme.show_countdown,
-            low_threshold: theme.low_threshold,
-            snap_enabled: prefs.snap_enabled,
-            pinned_default: prefs.pinned,
-        }
-    }
-
-    pub fn to_theme(&self) -> Theme {
-        Theme {
-            version: 1,
-            accent: self.accent_hex.trim().to_owned(),
-            background: self.background_hex.trim().to_owned(),
-            surface: self.surface_hex.trim().to_owned(),
-            density: self.density,
-            value_mode: self.value_mode,
-            show_countdown: self.show_countdown,
-            low_threshold: self.low_threshold,
-        }
-    }
-
-    pub fn validated_theme(&self) -> Result<Theme, String> {
-        let theme = self.to_theme();
-        theme.validate()?;
-        Ok(theme)
-    }
-}
-
-pub use quota_core::dashboard::{CredentialKind, HarnessKind};
+pub use quota_core::dashboard::{CredentialKind, GroupShortName, HarnessKind};
 
 #[derive(Clone)]
 pub struct AccountForm {
@@ -102,6 +44,9 @@ pub struct AccountForm {
     pub id: String,
     pub alias: String,
     pub name: String,
+    pub short_name: String,
+    pub short_name_default: String,
+    pub group_short_names: Vec<GroupShortName>,
     pub provider: String,
     pub custom_provider: String,
     pub enabled: bool,
@@ -142,11 +87,34 @@ impl Default for AccountForm {
 
 impl AccountForm {
     pub fn new_for_provider(provider: &str) -> Self {
+        let is_claude_code = provider == quota_adapters::local::CLAUDE_CODE_PROVIDER;
         let cred_kind = match provider {
             "codex" => CredentialKind::LocalCodex,
             "opencode-go" => CredentialKind::LocalOpenCodeGo,
             antigravity::PROVIDER | "harness" => CredentialKind::None,
+            _ if is_claude_code => CredentialKind::None,
             _ => CredentialKind::WindowsCredential,
+        };
+        let harness_kind = if provider == "harness" || is_claude_code {
+            HarnessKind::File
+        } else {
+            HarnessKind::None
+        };
+        let harness_file = if is_claude_code {
+            quota_adapters::local::claude_code_snapshot_dir()
+                .map(|dir| {
+                    dir.join("claude-code-local.json")
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let poll_seconds = if is_claude_code {
+            "10".into()
+        } else {
+            DEFAULT_POLL_SECONDS.to_string()
         };
         Self {
             open: false,
@@ -154,10 +122,13 @@ impl AccountForm {
             id: String::new(),
             alias: String::new(),
             name: String::new(),
+            short_name: String::new(),
+            short_name_default: String::new(),
+            group_short_names: Vec::new(),
             provider: provider.into(),
             custom_provider: String::new(),
             enabled: true,
-            poll_seconds: DEFAULT_POLL_SECONDS.to_string(),
+            poll_seconds,
             ttl_seconds: "1200".into(),
             base_url: String::new(),
             cli_path: String::new(),
@@ -167,16 +138,12 @@ impl AccountForm {
             cred_env_var: String::new(),
             cred_profile_path: String::new(),
             cred_secret_input: String::new(),
-            harness_kind: if provider == "harness" {
-                HarnessKind::File
-            } else {
-                HarnessKind::None
-            },
+            harness_kind,
             harness_executable: String::new(),
             harness_args: String::new(),
             harness_url: String::new(),
             harness_auth_env: String::new(),
-            harness_file: String::new(),
+            harness_file,
             agent_source: String::new(),
             manual_source: false,
             probe_id: None,
@@ -206,6 +173,7 @@ impl AccountForm {
     pub fn supports_base_url(&self) -> bool {
         self.provider != "opendesign"
             && self.provider != antigravity::PROVIDER
+            && self.provider != quota_adapters::local::CLAUDE_CODE_PROVIDER
             && self.cred_kind != CredentialKind::LocalOpenCodeGo
     }
 
@@ -296,6 +264,9 @@ impl AccountForm {
             id: config.account.id.clone(),
             alias: config.account.alias.clone(),
             name: config.account.name.clone(),
+            short_name: String::new(),
+            short_name_default: String::new(),
+            group_short_names: Vec::new(),
             provider: config.account.provider.clone(),
             custom_provider: String::new(),
             enabled: config.enabled,
@@ -583,6 +554,97 @@ impl AccountForm {
     }
 }
 
+pub fn validate_short_name(raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > 20 || trimmed.chars().any(char::is_control) {
+        return Err(crate::i18n::text(
+            "短名需为 1~20 字，且不能包含控制字符。",
+            "Short name must be 1–20 characters with no control characters.",
+        )
+        .into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ShortNameEdits {
+    pub active: bool,
+    pub single: Option<String>,
+    pub groups: Vec<(quota_core::display::DisplayItemId, Option<String>)>,
+}
+
+impl ShortNameEdits {
+    pub fn from_form(form: &AccountForm, account_id: &str) -> Result<Self, String> {
+        if !form.group_short_names.is_empty() {
+            let mut groups = Vec::with_capacity(form.group_short_names.len());
+            for group in &form.group_short_names {
+                if !group.id.is_valid() || group.id.account_id() != account_id {
+                    return Err(crate::i18n::text(
+                        "短名对应的分组无效。",
+                        "Invalid group identifier for short name.",
+                    )
+                    .into());
+                }
+                groups.push((group.id.clone(), validate_short_name(&group.short_name)?));
+            }
+            return Ok(Self {
+                active: true,
+                single: None,
+                groups,
+            });
+        }
+        Ok(Self {
+            active: true,
+            single: validate_short_name(&form.short_name)?,
+            groups: Vec::new(),
+        })
+    }
+
+    pub fn to_display_edits(
+        &self,
+        account_id: &str,
+        catalog: &DisplayCatalog,
+    ) -> Vec<quota_core::display::DisplayEdit> {
+        use quota_core::display::{DisplayEdit, DisplayMetric};
+
+        if !self.active {
+            return Vec::new();
+        }
+        let account_items: Vec<_> = catalog
+            .items
+            .iter()
+            .filter(|item| item.id.account_id() == account_id)
+            .collect();
+        if !self.groups.is_empty() {
+            return self
+                .groups
+                .iter()
+                .filter(|(id, _)| account_items.iter().any(|item| &item.id == id))
+                .map(|(id, short_alias)| DisplayEdit::SetShortAlias {
+                    item: id.clone(),
+                    short_alias: short_alias.clone(),
+                })
+                .collect();
+        }
+        let primary = account_items
+            .iter()
+            .find(|item| matches!(item.metric, DisplayMetric::Group { .. }))
+            .or_else(|| account_items.first())
+            .copied();
+        primary
+            .map(|item| {
+                vec![DisplayEdit::SetShortAlias {
+                    item: item.id.clone(),
+                    short_alias: self.single.clone(),
+                }]
+            })
+            .unwrap_or_default()
+    }
+}
+
 pub fn antigravity_connection(
     existing: &[AccountConfig],
     alias: Option<&str>,
@@ -594,15 +656,22 @@ pub fn antigravity_connection(
     if old.is_some_and(|config| {
         config.account.provider != antigravity::PROVIDER || config.harness.is_some()
     }) {
-        return Err("Antigravity 的本机账号 ID 已被使用，请在高级设置中更换现有账号的 ID。".into());
+        return Err(
+            crate::i18n::tr("Antigravity 的本机账号 ID 已被使用，请在高级设置中更换现有账号的 ID。")
+                .into(),
+        );
     }
     let mut config = old.cloned().unwrap_or_else(antigravity_account);
     if let Some(path) = cli_path {
         if !path.is_absolute() {
-            return Err("请填写 CLI 程序的绝对路径。".into());
+            return Err(crate::i18n::tr("请填写 CLI 程序的绝对路径。").into());
         }
         if antigravity::locate_binary(Some(path)).is_none() {
-            return Err("找不到所选的 Antigravity CLI。请选择本机已安装的 agy 可执行文件。".into());
+            return Err(crate::i18n::text(
+                "找不到所选的 Antigravity CLI。请选择本机已安装的 agy 可执行文件。",
+                "The selected Antigravity CLI was not found. Choose an installed agy executable.",
+            )
+            .into());
         }
         config.cli_path = Some(path.to_path_buf());
     }
@@ -616,7 +685,7 @@ pub fn antigravity_connection(
     config
         .account
         .validate()
-        .map_err(|_| "账号昵称需为 1~20 字。".to_owned())?;
+        .map_err(|_| crate::i18n::text("账号昵称需为 1~20 字。", "Nickname must be 1–20 characters.").to_owned())?;
     Ok(config)
 }
 
@@ -649,9 +718,6 @@ pub struct Model {
     pub balance_debits: crate::balance_motion::BalanceDebits,
     pub heat: HashMap<String, AccountHeat>,
     pub preview_burn: Option<Preview>,
-    pub studio_preview: Option<Preview>,
-    pub studio_theme_preview: Option<StudioPreset>,
-    pub studio_preview_rect: Option<egui::Rect>,
     pub hud_return_at: Option<Instant>,
     pub system_reduced_motion: bool,
     pub burn_paused_until: Option<Instant>,
@@ -660,24 +726,14 @@ pub struct Model {
     pub background: Option<egui::ColorImage>,
     pub background_revision: u64,
     pub layout_notice: Option<Notice>,
-    pub audit_events: Vec<AuditEvent>,
     pub theme: Theme,
-    pub theme_draft: ThemeDraft,
     pub prefs: WindowPrefs,
     pub pinned: bool,
     pub click_through: bool,
     pub widget_toolbar: bool,
     pub widget_awake: bool,
-    pub widget_guide: Option<bool>,
     pub widget_columns: crate::appearance::WidgetColumns,
     pub widget_refresh: Option<(Instant, Option<String>, bool)>,
-    pub selected: Option<String>,
-    pub provider_filter: Option<String>,
-    pub account_selection: Option<String>,
-    pub account_selection_expanded: bool,
-    pub account_filter: AccountFilter,
-    pub show_used: bool,
-    pub theme_notice: Option<Notice>,
     pub account_notice: Option<Notice>,
     pub account_form: AccountForm,
 }
@@ -706,7 +762,6 @@ impl Model {
         prefs: WindowPrefs,
         configured_configs: Vec<AccountConfig>,
         snapshots: Vec<QuotaSnapshot>,
-        audit_events: Vec<AuditEvent>,
     ) -> Self {
         let now = Utc::now();
         let local_today = Local::now().date_naive();
@@ -714,7 +769,6 @@ impl Model {
             .into_iter()
             .map(|snap| (snap.account.id.clone(), snap))
             .collect();
-        let theme_draft = ThemeDraft::from_state(&theme, &prefs);
         let pinned = prefs.pinned;
         let mock_batch = Batch::demo_at(now);
         let demo_credit_pools = demo_credit_pools_at(now, local_today);
@@ -742,9 +796,6 @@ impl Model {
             balance_debits: HashMap::new(),
             heat: HashMap::new(),
             preview_burn: None,
-            studio_preview: None,
-            studio_theme_preview: None,
-            studio_preview_rect: None,
             hud_return_at: None,
             system_reduced_motion: quota_win::window::reduce_motion(),
             burn_paused_until: None,
@@ -753,24 +804,14 @@ impl Model {
             background: None,
             background_revision: 0,
             layout_notice: None,
-            audit_events,
             theme,
-            theme_draft,
             prefs,
             pinned,
             click_through: false,
             widget_toolbar: false,
             widget_awake: false,
-            widget_guide: None,
             widget_columns: crate::appearance::WidgetColumns::default(),
             widget_refresh: None,
-            selected: None,
-            provider_filter: None,
-            account_selection: None,
-            account_selection_expanded: false,
-            account_filter: AccountFilter::All,
-            show_used: false,
-            theme_notice: None,
             account_notice: None,
             account_form: AccountForm::default(),
         }
@@ -781,7 +822,6 @@ impl Model {
         let mut model = Self::from_persisted(
             crate::ui::default_theme(),
             WindowPrefs::default(),
-            Vec::new(),
             Vec::new(),
             Vec::new(),
         );
@@ -971,6 +1011,85 @@ impl Model {
                 config.display_snapshot(self.configured_snapshots.get(&config.account.id), now)
             })
             .collect()
+    }
+
+    pub fn populate_editor_short_names(&self, form: &mut AccountForm, account_id: Option<&str>) {
+        use quota_core::display::{resolve_display_items, DisplayMetric};
+
+        if let Some(id) = account_id {
+            if let Some(config) = self
+                .configured_configs
+                .iter()
+                .find(|config| config.account.id == id)
+            {
+                let snapshot =
+                    config.display_snapshot(self.configured_snapshots.get(id), Utc::now());
+                let snapshots = [snapshot];
+                let catalog = quota_adapters::display::catalog(&snapshots, &self.display_config);
+                let rows = resolve_display_items(&snapshots, &catalog, &self.display_config);
+                let group_rows: Vec<_> = rows
+                    .iter()
+                    .filter(|row| matches!(row.item.metric, DisplayMetric::Group { .. }))
+                    .collect();
+                if group_rows.len() > 1 {
+                    form.group_short_names = group_rows
+                        .into_iter()
+                        .map(|row| GroupShortName {
+                            id: row.item.id.clone(),
+                            label: row.label(false).to_owned(),
+                            short_name: row.selection.short_alias.clone().unwrap_or_default(),
+                            default_short: row
+                                .selection
+                                .alias
+                                .clone()
+                                .or_else(|| row.item.short_label.clone())
+                                .unwrap_or_else(|| row.item.label.clone()),
+                        })
+                        .collect();
+                    form.short_name.clear();
+                    form.short_name_default.clear();
+                    return;
+                }
+                if let Some(primary) = group_rows.first().copied().or_else(|| rows.first()) {
+                    form.short_name = primary.selection.short_alias.clone().unwrap_or_default();
+                    form.short_name_default = primary
+                        .selection
+                        .alias
+                        .clone()
+                        .or_else(|| primary.item.short_label.clone())
+                        .unwrap_or_else(|| primary.item.label.clone());
+                    form.group_short_names.clear();
+                    return;
+                }
+            }
+        }
+        if form.provider == antigravity::PROVIDER && form.harness_kind == HarnessKind::None {
+            let preview = antigravity_account().display_snapshot(None, Utc::now());
+            let catalog = quota_adapters::display::catalog(
+                std::slice::from_ref(&preview),
+                &self.display_config,
+            );
+            form.group_short_names = catalog
+                .items
+                .into_iter()
+                .filter(|item| matches!(item.metric, DisplayMetric::Group { .. }))
+                .map(|item| {
+                    let default_short = item.short_label.unwrap_or_else(|| item.label.clone());
+                    GroupShortName {
+                        id: item.id,
+                        label: item.label,
+                        short_name: String::new(),
+                        default_short,
+                    }
+                })
+                .collect();
+            form.short_name.clear();
+            form.short_name_default.clear();
+        } else {
+            form.short_name.clear();
+            form.short_name_default = provider_meta(&form.provider).glyph;
+            form.group_short_names.clear();
+        }
     }
 }
 
@@ -1372,5 +1491,195 @@ mod tests {
         model.appearance.widget.show_balances = false;
         assert!(model.widget_credit_pools().is_empty());
         assert!(!model.has_widget_credit_pools());
+    }
+
+    #[test]
+    fn short_names_set_clear_and_persist_without_changing_full_alias() {
+        use quota_core::display::{resolve_display_items, DisplayEdit, DisplayItemId};
+        use quota_storage::{AccountEdit, Storage};
+
+        // Validation guards.
+        assert_eq!(validate_short_name("   ").unwrap(), None);
+        assert_eq!(validate_short_name(" MyCX ").unwrap().as_deref(), Some("MyCX"));
+        assert!(validate_short_name(&"a".repeat(21)).is_err());
+        assert!(validate_short_name("bad\nname").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "quotamochi-short-names-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut storage = Storage::open(&dir).unwrap();
+
+        let mut model = Model::for_test();
+        model.demo_open = false;
+
+        // 1. Single-item account (Codex).
+        let codex = local_account(
+            "codex",
+            "codex-work",
+            "Work Codex",
+            60,
+            CredentialRef::LocalCodex,
+        );
+        let snap = codex.display_snapshot(None, Utc::now());
+        let catalog =
+            quota_adapters::display::catalog(std::slice::from_ref(&snap), &model.display_config);
+        model.configured_configs.push(codex.clone());
+        model.display_config = storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous: None,
+                    candidate: &codex,
+                    observation: None,
+                    catalog: &catalog,
+                    display_edits: &[],
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap()
+            .0;
+
+        let mut form = AccountForm::from_config(&codex);
+        model.populate_editor_short_names(&mut form, Some(&codex.account.id));
+        assert!(form.group_short_names.is_empty());
+        assert_eq!(form.short_name, "");
+        assert_eq!(form.short_name_default, "Work Codex");
+
+        form.short_name = "WCX".into();
+        let edits = ShortNameEdits::from_form(&form, &codex.account.id)
+            .unwrap()
+            .to_display_edits(&codex.account.id, &catalog);
+        assert_eq!(
+            edits,
+            vec![DisplayEdit::SetShortAlias {
+                item: DisplayItemId::group("codex-work", "main"),
+                short_alias: Some("WCX".into()),
+            }]
+        );
+        model.display_config = storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous: Some(&codex),
+                    candidate: &codex,
+                    observation: None,
+                    catalog: &catalog,
+                    display_edits: &edits,
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap()
+            .0;
+
+        let rows = resolve_display_items(
+            std::slice::from_ref(&snap),
+            &catalog,
+            &model.display_config,
+        );
+        assert_eq!(rows[0].label(false), "Work Codex");
+        assert_eq!(rows[0].label(true), "WCX");
+
+        // Reload into editor -> shows saved short name, then clearing restores auto default.
+        let mut reloaded_form = AccountForm::from_config(&codex);
+        model.populate_editor_short_names(&mut reloaded_form, Some(&codex.account.id));
+        assert_eq!(reloaded_form.short_name, "WCX");
+        reloaded_form.short_name.clear();
+        let clear_edits = ShortNameEdits::from_form(&reloaded_form, &codex.account.id)
+            .unwrap()
+            .to_display_edits(&codex.account.id, &catalog);
+        model.display_config = storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous: Some(&codex),
+                    candidate: &codex,
+                    observation: None,
+                    catalog: &catalog,
+                    display_edits: &clear_edits,
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap()
+            .0;
+        let rows = resolve_display_items(
+            std::slice::from_ref(&snap),
+            &catalog,
+            &model.display_config,
+        );
+        assert_eq!(rows[0].label(false), "Work Codex");
+        assert_eq!(rows[0].label(true), "Work Codex");
+
+        // 2. Multi-group account (Antigravity Gemini & Others).
+        let agy = antigravity_account();
+        let agy_snap = agy.display_snapshot(None, Utc::now());
+        let agy_catalog = quota_adapters::display::catalog(
+            std::slice::from_ref(&agy_snap),
+            &model.display_config,
+        );
+        model.configured_configs.push(agy.clone());
+        model.display_config = storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous: None,
+                    candidate: &agy,
+                    observation: None,
+                    catalog: &agy_catalog,
+                    display_edits: &[],
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap()
+            .0;
+
+        let mut agy_form = AccountForm::from_config(&agy);
+        model.populate_editor_short_names(&mut agy_form, Some(&agy.account.id));
+        assert_eq!(agy_form.group_short_names.len(), 2);
+        assert_eq!(agy_form.group_short_names[0].default_short, "Agy-G");
+        assert_eq!(agy_form.group_short_names[1].default_short, "Agy-O");
+        agy_form.group_short_names[0].short_name = "Gem".into();
+        agy_form.group_short_names[1].short_name = "Oth".into();
+        let agy_edits = ShortNameEdits::from_form(&agy_form, &agy.account.id)
+            .unwrap()
+            .to_display_edits(&agy.account.id, &agy_catalog);
+        model.display_config = storage
+            .edit_account_and_display(
+                None,
+                AccountEdit {
+                    previous: Some(&agy),
+                    candidate: &agy,
+                    observation: None,
+                    catalog: &agy_catalog,
+                    display_edits: &agy_edits,
+                    reset_history: false,
+                },
+                false,
+            )
+            .unwrap()
+            .0;
+
+        let agy_rows = resolve_display_items(
+            std::slice::from_ref(&agy_snap),
+            &agy_catalog,
+            &model.display_config,
+        );
+        assert_eq!(agy_rows.len(), 2);
+        assert_eq!(agy_rows[0].label(true), "Gem");
+        assert_eq!(agy_rows[1].label(true), "Oth");
+        assert_ne!(agy_rows[0].label(false), "Gem");
+        assert_ne!(agy_rows[1].label(false), "Oth");
+
+        drop(storage);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

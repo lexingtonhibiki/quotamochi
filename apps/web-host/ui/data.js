@@ -13,19 +13,28 @@
   function minutes(n) { return n * 60000; }
   function hours(n) { return n * 3600000; }
   function days(n) { return n * 86400000; }
-  function isEnglish() {
-    if (typeof state === 'object' && state && state.prefs && state.prefs.language) {
-      return state.prefs.language === 'en';
-    }
-    return !!(window.QM && window.QM.S && window.QM.S.lang === 'en');
+  function currentLang() {
+    var raw = (typeof state === 'object' && state && state.prefs && state.prefs.language)
+      || (window.QM && window.QM.S && window.QM.S.lang) || 'zh-CN';
+    return window.QM && window.QM.normalizeLang ? window.QM.normalizeLang(raw) : raw;
+  }
+  function isZh() {
+    var code = currentLang();
+    return window.QM && window.QM.isZh ? window.QM.isZh(code) : (code === 'zh-CN' || code === 'zh-TW' || code === 'zh');
   }
   function tr(zh, en) {
-    return isEnglish() ? en : zh;
+    return isZh() ? zh : en;
   }
-  function localizedCustomName(en) {
-    var lang = en == null ? (isEnglish() ? 'en' : 'zh') : (en ? 'en' : 'zh');
-    var table = window.QM && window.QM.i18n && window.QM.i18n[lang];
-    return (table && table['acc.customSource']) || (lang === 'en' ? 'Custom source' : '自定义来源');
+  function localizedKey(key, fallbackZh, fallbackEn, langCode) {
+    var code = langCode || currentLang();
+    var dict = window.QM && ((window.QM.i18n && window.QM.i18n[code]) || (window.QM.I18N && window.QM.I18N[code]));
+    if (dict && dict[key] != null) return dict[key];
+    var enDict = window.QM && window.QM.i18n && window.QM.i18n.en;
+    if (enDict && enDict[key] != null) return enDict[key];
+    return isZh() ? fallbackZh : fallbackEn;
+  }
+  function localizedCustomName(langCode) {
+    return localizedKey('acc.customSource', '自定义来源', 'Custom source', langCode);
   }
 
   /* ---------- 合成读数 ---------- */
@@ -131,13 +140,14 @@
   ];
 
   var providers = [
-    { id: 'codex', name: 'Codex', code: 'CX', method: 'local', help: true },
-    { id: 'opencode-go', name: 'OpenCode Go', code: 'GO', method: 'local', help: true },
-    { id: 'opendesign', name: 'OpenDesign', code: 'OD', method: 'auth', help: true },
-    { id: 'antigravity', name: 'Antigravity', code: 'AG', method: 'local', help: true },
-    { id: 'deepseek', name: 'DeepSeek', code: 'DS', method: 'key', help: true },
-    { id: 'command-code', name: 'Command Code', code: 'CC', method: 'key', help: true },
-    { id: 'harness', name: localizedCustomName(), code: 'HM', method: 'custom', help: false }
+    { id: 'codex', name: 'Codex', code: 'CX', method: 'local', help: true, color: '#7ed9bc' },
+    { id: 'claude-code', name: 'Claude Code', code: 'CL', method: 'local', help: true, color: '#D97757' },
+    { id: 'opencode-go', name: 'OpenCode Go', code: 'GO', method: 'local', help: true, color: '#91a9ff' },
+    { id: 'opendesign', name: 'OpenDesign', code: 'OD', method: 'auth', help: true, color: '#d1a4ff' },
+    { id: 'antigravity', name: 'Antigravity', code: 'AG', method: 'local', help: true, color: '#a5b2ef' },
+    { id: 'deepseek', name: 'DeepSeek', code: 'DS', method: 'key', help: true, color: '#75c8f3' },
+    { id: 'command-code', name: 'Command Code', code: 'CC', method: 'key', help: true, color: '#f1b371' },
+    { id: 'harness', name: localizedCustomName(), code: 'HM', method: 'custom', help: false, color: '#a5aeca' }
   ];
 
   var CREDIT_PROVIDER_DISPLAY = {
@@ -327,7 +337,11 @@
       case 'healthyColor': qc.healthy = value; return;
       case 'watchColor': qc.watch = value; return;
       case 'urgentColor': qc.urgent = value; return;
-      case 'language': pf.language = value === 'en' ? 'en' : 'zh-CN'; return;
+      case 'language':
+        pf.language = window.QM && window.QM.normalizeLang
+          ? window.QM.normalizeLang(value)
+          : String(value || 'zh-CN');
+        return;
       case 'pinned': pf.pinned = !!value; return;
       case 'snapEnabled': pf.snapEnabled = !!value; return;
       case 'edgeAutoHide': pf.edgeAutoHide = !!value; return;
@@ -370,28 +384,162 @@
     });
   }
 
+  var demoUpdateTimer = 0;
+  var DEMO_RELEASE_TAG = 'v1.4.1';
+  var DEMO_RELEASE_BYTES = 3670016; /* 3.5 MB */
+
+  function stopDemoUpdate() {
+    if (demoUpdateTimer) {
+      clearTimeout(demoUpdateTimer);
+      demoUpdateTimer = 0;
+    }
+  }
+
+  function startDemoDownload() {
+    stopDemoUpdate();
+    var step = 0;
+    var steps = 5;
+    state.updates.status = {
+      kind: 'downloading',
+      value: { tag: DEMO_RELEASE_TAG, downloaded: 0, total: DEMO_RELEASE_BYTES }
+    };
+    function advance() {
+      step += 1;
+      if (step < steps) {
+        state.updates.status = {
+          kind: 'downloading',
+          value: {
+            tag: DEMO_RELEASE_TAG,
+            downloaded: Math.round(DEMO_RELEASE_BYTES * (step / steps)),
+            total: DEMO_RELEASE_BYTES
+          }
+        };
+        demoUpdateTimer = setTimeout(advance, 280);
+      } else if (step === steps) {
+        state.updates.status = { kind: 'verifying', value: DEMO_RELEASE_TAG };
+        demoUpdateTimer = setTimeout(advance, 320);
+      } else {
+        demoUpdateTimer = 0;
+        state.updates.status = { kind: 'ready', value: DEMO_RELEASE_TAG };
+      }
+    }
+    demoUpdateTimer = setTimeout(advance, 280);
+  }
+
+  var defaultShorts = {};
+  var customShorts = {};
+  items.forEach(function (item) { defaultShorts[item.id] = item.short; });
+
+  function mockAccountEditor(accountId, providerId) {
+    if (accountId) {
+      var entry = state.accounts.filter(function (a) { return a.account.id === accountId; })[0];
+      if (!entry) return null;
+      var acct = entry.account;
+      var acctItems = state.items.filter(function (it) { return it.accountId === acct.id; });
+      var multi = acctItems.length > 1;
+      var firstItem = acctItems[0] || null;
+      var defShort = firstItem ? (defaultShorts[firstItem.id] || firstItem.short || '') : '';
+      return {
+        editingId: acct.id,
+        id: acct.id,
+        alias: acct.alias,
+        name: acct.name,
+        provider: acct.provider,
+        customProvider: '',
+        enabled: !!entry.enabled,
+        pollSeconds: '60',
+        ttlSeconds: '300',
+        baseUrl: '',
+        cliPath: '',
+        credential: acct.provider === 'codex' ? 'localCodex' : acct.provider === 'opencode-go' ? 'localOpenCodeGo' : 'none',
+        envVar: '',
+        profilePath: '',
+        hasSavedCredential: true,
+        harness: 'none',
+        executable: '',
+        args: '',
+        url: '',
+        authEnv: '',
+        file: '',
+        shortName: (!multi && firstItem && customShorts[firstItem.id]) ? customShorts[firstItem.id] : '',
+        shortNameDefault: multi ? '' : defShort,
+        groupShortNames: multi ? acctItems.map(function (it) {
+          return {
+            id: it.id,
+            label: it.label,
+            shortName: customShorts[it.id] || '',
+            defaultShort: defaultShorts[it.id] || it.short || ''
+          };
+        }) : []
+      };
+    }
+    var prov = providers.filter(function (p) { return p.id === providerId; })[0];
+    return {
+      editingId: null,
+      id: '',
+      alias: '',
+      name: '',
+      provider: providerId || 'harness',
+      customProvider: '',
+      enabled: true,
+      pollSeconds: '60',
+      ttlSeconds: '300',
+      baseUrl: '',
+      cliPath: '',
+      credential: providerId === 'codex' ? 'localCodex' : providerId === 'opencode-go' ? 'localOpenCodeGo' : 'windowsCredential',
+      envVar: '',
+      profilePath: '',
+      hasSavedCredential: false,
+      harness: providerId === 'harness' ? 'file' : 'none',
+      executable: '',
+      args: '',
+      url: '',
+      authEnv: '',
+      file: '',
+      shortName: '',
+      shortNameDefault: prov ? prov.code : '',
+      groupShortNames: []
+    };
+  }
+
+  function applyMockShortName(item, raw) {
+    var trimmed = String(raw == null ? '' : raw).trim();
+    if (trimmed.length > 20 || /[\x00-\x1F\x7F]/.test(trimmed)) {
+      throw new Error(tr('短名最多 20 个字符，不能包含控制字符。', 'Short name must be at most 20 characters without control characters.'));
+    }
+    if (trimmed) {
+      customShorts[item.id] = trimmed;
+      item.short = trimmed;
+    } else {
+      delete customShorts[item.id];
+      item.short = defaultShorts[item.id] || item.short;
+    }
+  }
+
   function handle(action) {
     if (!action || typeof action.type !== 'string') return reject(tr('无法识别的动作', 'Unrecognized action'));
     switch (action.type) {
       case 'state': {
         var copy = JSON.parse(JSON.stringify(state));
-        var en = !!(copy.prefs && copy.prefs.language === 'en');
+        var langCode = copy.prefs && copy.prefs.language ? copy.prefs.language : 'zh-CN';
+        var zh = window.QM && window.QM.isZh ? window.QM.isZh(langCode) : (langCode === 'zh-CN' || langCode === 'zh-TW');
+        var balWord = localizedKey('state.balance', '余额', 'Balance', langCode);
         copy.providers = (copy.providers || []).map(function (p) {
-          if (p.id === 'harness') p.name = localizedCustomName(en);
+          if (p.id === 'harness') p.name = localizedCustomName(langCode);
           return p;
         });
         copy.accounts = (copy.accounts || []).map(function (entry) {
           if (entry.account && entry.account.id === 'codex-local') {
-            entry.account.alias = en ? 'Local Codex' : '本机 Codex';
+            entry.account.alias = zh ? '本机 Codex' : 'Local Codex';
           }
           return entry;
         });
         copy.items = (copy.items || []).map(function (item) {
           if (item.id === 'display:codex-local:main') {
-            item.label = en ? 'Local Codex · CX' : '本机 Codex · CX';
+            item.label = zh ? '本机 Codex · CX' : 'Local Codex · CX';
           } else if (item.id === 'display:deepseek-key:balance') {
-            item.label = en ? 'DeepSeek · Balance' : 'DeepSeek · 余额';
-            if (item.scalar) item.scalar.label = en ? 'Balance' : '余额';
+            item.label = 'DeepSeek · ' + balWord;
+            if (item.scalar) item.scalar.label = balWord;
           }
           return item;
         });
@@ -473,6 +621,36 @@
         state.displayRevision += 1;
         return Promise.resolve(null);
       }
+      case 'moveAccount': {
+        var acctId = String(action.accountId || '');
+        var anchorAcctId = String(action.anchorAccountId || '');
+        if (!acctId || !anchorAcctId) return reject(tr('未知的显示项', 'Unknown display item'));
+        if (action.revision !== state.displayRevision) {
+          return reject(tr('显示顺序已变化，请重试', 'Display order changed; please retry'));
+        }
+        if (acctId === anchorAcctId) return Promise.resolve(null);
+        var prevOrder = state.items.map(function (it) { return it.id; }).join('\n');
+        var block = state.items.filter(function (it) { return it.accountId === acctId; });
+        if (!block.length) return reject(tr('未知的显示项', 'Unknown display item'));
+        var rest = state.items.filter(function (it) { return it.accountId !== acctId; });
+        var targetIdx = -1;
+        if (action.before) {
+          for (var mi = 0; mi < rest.length; mi++) {
+            if (rest[mi].accountId === anchorAcctId) { targetIdx = mi; break; }
+          }
+        } else {
+          for (var mj = rest.length - 1; mj >= 0; mj--) {
+            if (rest[mj].accountId === anchorAcctId) { targetIdx = mj + 1; break; }
+          }
+        }
+        if (targetIdx < 0) return reject(tr('未知的显示项', 'Unknown display item'));
+        var args = [targetIdx, 0].concat(block);
+        Array.prototype.splice.apply(rest, args);
+        var nextOrder = rest.map(function (it) { return it.id; }).join('\n');
+        state.items = rest;
+        if (nextOrder !== prevOrder) state.displayRevision += 1;
+        return Promise.resolve(null);
+      }
       case 'setAccountEnabled': {
         state.accounts.forEach(function (entry) {
           if (entry.account.id === action.accountId) entry.enabled = !!action.enabled;
@@ -509,8 +687,42 @@
       case 'clearBackground':
         state.appearance.backgroundOpacity = null;
         return Promise.resolve(null);
-      case 'accountEditor':
-      case 'saveAccount':
+      case 'accountEditor': {
+        var editorFields = mockAccountEditor(action.accountId || null, action.provider || null);
+        if (!editorFields) return reject(tr('未找到账号', 'Account not found'));
+        return Promise.resolve(editorFields);
+      }
+      case 'saveAccount': {
+        var f = action.draft && action.draft.fields;
+        if (!f || !f.editingId) {
+          return reject(tr(
+            '合成数据模式不会发起连接、打开文件或保存凭据。',
+            'Synthetic demo mode does not initiate connections, open files, or save credentials.'));
+        }
+        var targetEntry = state.accounts.filter(function (a) { return a.account.id === f.editingId; })[0];
+        if (!targetEntry) return reject(tr('未找到账号', 'Account not found'));
+        try {
+          var acctItems2 = state.items.filter(function (it) { return it.accountId === f.editingId; });
+          if (Array.isArray(f.groupShortNames) && f.groupShortNames.length) {
+            f.groupShortNames.forEach(function (g) {
+              var it = acctItems2.filter(function (row) { return row.id === g.id; })[0];
+              if (it) applyMockShortName(it, g.shortName);
+            });
+          } else if (acctItems2.length === 1) {
+            applyMockShortName(acctItems2[0], f.shortName);
+          }
+          if (f.alias != null && String(f.alias).trim()) {
+            targetEntry.account.alias = String(f.alias).trim();
+          }
+          state.displayRevision += 1;
+          state.accountOperation = { pending: false, approvalCode: null, notice: { kind: 'success', text: tr('已保存', 'Saved') } };
+          return Promise.resolve(null);
+        } catch (err) {
+          return reject(err.message);
+        }
+      }
+      case 'openDataDir':
+        return Promise.resolve(null);
       case 'browseAccount':
       case 'startConnection':
       case 'openApproval':
@@ -520,8 +732,26 @@
         return reject(tr(
           '合成数据模式不会发起连接、打开文件或保存凭据。',
           'Synthetic demo mode does not initiate connections, open files, or save credentials.'));
-      case 'showWidget':
       case 'checkRelease':
+        stopDemoUpdate();
+        state.updates.status = { kind: 'checking' };
+        demoUpdateTimer = setTimeout(function () {
+          demoUpdateTimer = 0;
+          state.updates.status = { kind: 'available', value: DEMO_RELEASE_TAG };
+        }, 350);
+        return Promise.resolve(null);
+      case 'downloadUpdate':
+        startDemoDownload();
+        return Promise.resolve(null);
+      case 'cancelUpdate':
+        stopDemoUpdate();
+        state.updates.status = { kind: 'available', value: DEMO_RELEASE_TAG };
+        return Promise.resolve(null);
+      case 'installUpdate':
+        return reject(tr(
+          '演示模式仅模拟下载进度，不会执行真实安装。',
+          'Demo mode simulates download progress only and does not run a real installer.'));
+      case 'showWidget':
       case 'openRelease':
       case 'openProject':
       case 'themeFile':

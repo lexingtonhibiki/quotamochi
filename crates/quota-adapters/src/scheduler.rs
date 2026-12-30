@@ -8,7 +8,7 @@ use std::{
 
 use chrono::{DateTime, TimeDelta, Utc};
 use quota_core::{
-    config::{AccountConfig, DESKTOP_POLL_RANGE},
+    config::{AccountConfig, HarnessConfig, DESKTOP_POLL_RANGE},
     state_machine::{apply_outcome, apply_staleness},
     QuotaSnapshot, Source, Status,
 };
@@ -24,6 +24,7 @@ use crate::fetch_account;
 const MAX_CONCURRENT: usize = 3;
 const MAX_SLEEP: Duration = Duration::from_secs(60);
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
+const ZERO_RETRY_AFTER_COOLDOWN_SECS: u64 = 300;
 
 type OnUpdate = dyn Fn(&QuotaSnapshot) + Send + Sync;
 
@@ -215,8 +216,9 @@ impl Scheduler {
                 continue;
             };
             let config = &self.0.configs[account.config_index];
+            let min_poll = min_poll_seconds(config);
 
-            let next_poll = state.next_poll_at(shared_interval);
+            let next_poll = state.next_poll_at(shared_interval, min_poll);
             let due = next_poll.is_some_and(|at| at <= now);
             let mut refresh_in_flight = false;
 
@@ -331,11 +333,13 @@ impl Scheduler {
         force: bool,
         automatic: bool,
     ) -> Result<Option<QuotaSnapshot>, String> {
+        let config = &self.0.configs[account.config_index];
+        let min_poll = min_poll_seconds(config);
         let credential_version = {
             let state = account.state.lock().await;
             let now = Utc::now();
             if !state.can_refresh(now, force)
-                || (automatic && state.due_at(self.shared_interval()) > now)
+                || (automatic && state.due_at(self.shared_interval(), min_poll) > now)
             {
                 return Ok(None);
             }
@@ -352,12 +356,11 @@ impl Scheduler {
             let now = Utc::now();
             if !state.can_refresh(now, force)
                 || state.credential_version != credential_version
-                || (automatic && state.due_at(self.shared_interval()) > now)
+                || (automatic && state.due_at(self.shared_interval(), min_poll) > now)
             {
                 return Ok(None);
             }
         }
-        let config = &self.0.configs[account.config_index];
         let started_at = Utc::now();
         let outcome = fetch_account(config, &self.0.configs, self.0.codex_bin.as_deref()).await;
         drop(_permit);
@@ -379,6 +382,16 @@ impl Scheduler {
                 (AuditKind::Failed, state.failures.saturating_add(1), None)
             }
             Status::AuthExpired => (AuditKind::Failed, 0, None),
+            Status::RateLimited => {
+                let failures = state.failures.saturating_add(1);
+                let retry_at = rate_limit_retry_at(
+                    now,
+                    snapshot.attempted_at,
+                    snapshot.retry_at,
+                    failures,
+                );
+                (AuditKind::Failed, failures, Some(retry_at))
+            }
             _ => {
                 let failures = state.failures.saturating_add(1);
                 let delay = 30_u64 * (1 << failures.saturating_sub(1).min(7));
@@ -447,18 +460,18 @@ impl Scheduler {
 }
 
 impl PollState {
-    fn due_at(&self, shared_interval: u64) -> DateTime<Utc> {
+    fn due_at(&self, shared_interval: u64, min_poll: u64) -> DateTime<Utc> {
         match (shared_interval, self.last_successful_start) {
             (0, _) | (_, None) => self.next_due,
-            (seconds, Some(started_at)) => after(started_at, seconds),
+            (seconds, Some(started_at)) => after(started_at, seconds.max(min_poll)),
         }
     }
 
-    fn next_poll_at(&self, shared_interval: u64) -> Option<DateTime<Utc>> {
+    fn next_poll_at(&self, shared_interval: u64, min_poll: u64) -> Option<DateTime<Utc>> {
         if !self.enabled || self.auth_paused {
             return None;
         }
-        let due = self.due_at(shared_interval);
+        let due = self.due_at(shared_interval, min_poll);
         Some(self.retry_at.map_or(due, |retry| due.max(retry)))
     }
 
@@ -524,18 +537,48 @@ fn compute_sleep_deadline(
     delay.map(|wait| instant_now + wait)
 }
 
+pub fn min_poll_seconds(config: &AccountConfig) -> u64 {
+    if matches!(config.harness, Some(HarnessConfig::File { .. })) {
+        return 10;
+    }
+    match config.account.provider.as_str() {
+        crate::antigravity::PROVIDER if config.harness.is_none() => 300,
+        "codex" if config.harness.is_none() => 60,
+        _ => 10,
+    }
+}
+
+fn rate_limit_retry_at(
+    now: DateTime<Utc>,
+    attempted_at: Option<DateTime<Utc>>,
+    server_retry: Option<DateTime<Utc>>,
+    failures: u32,
+) -> DateTime<Utc> {
+    let delay = 30_u64 * (1 << failures.saturating_sub(1).min(7));
+    let local = after(now, delay.min(3600));
+    match server_retry {
+        Some(server) if server <= now || attempted_at.is_some_and(|at| server <= at) => {
+            local.max(after(now, ZERO_RETRY_AFTER_COOLDOWN_SECS))
+        }
+        Some(server) => server.max(local),
+        None => local,
+    }
+}
+
 fn external_login_backoff_seconds(failures: u32) -> u64 {
     (60_u64 << failures.saturating_sub(1).min(4)).min(900)
 }
 
 fn poll_delay(config: &AccountConfig, revision: u64) -> u64 {
-    let interval = config.poll_interval_seconds();
+    let floor = min_poll_seconds(config);
+    let interval = config.poll_interval_seconds().max(floor);
     let mut seed = DefaultHasher::new();
     (&config.account.id, revision).hash(&mut seed);
     let delta = interval / 10;
     interval
         .saturating_sub(delta)
         .saturating_add(seed.finish() % (2 * delta + 1))
+        .max(floor)
 }
 
 fn after(now: DateTime<Utc>, seconds: u64) -> DateTime<Utc> {
@@ -551,10 +594,25 @@ fn after(now: DateTime<Utc>, seconds: u64) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quota_core::{
-        config::{CredentialRef, HarnessConfig},
-        Account, Batch,
-    };
+    use quota_core::{config::CredentialRef, Account, Batch};
+
+    fn sample_config(id: &str, provider: &str, harness: Option<HarnessConfig>) -> AccountConfig {
+        AccountConfig {
+            account: Account {
+                id: id.into(),
+                provider: provider.into(),
+                alias: id.into(),
+                name: id.into(),
+            },
+            enabled: true,
+            credential: CredentialRef::None,
+            harness,
+            base_url: None,
+            cli_path: None,
+            poll_seconds: 0,
+            ttl_seconds: 900,
+        }
+    }
 
     fn sample_state(now: DateTime<Utc>) -> PollState {
         PollState {
@@ -576,26 +634,88 @@ mod tests {
         let now = Utc::now();
         let mut state = sample_state(now);
 
-        assert_eq!(state.next_poll_at(0), Some(after(now, 120)));
-        assert_eq!(state.next_poll_at(30), Some(after(now, 30)));
+        assert_eq!(state.next_poll_at(0, 10), Some(after(now, 120)));
+        assert_eq!(state.next_poll_at(30, 10), Some(after(now, 30)));
+
+        // Per-provider poll floors clamp aggressive desktop sampling intervals.
+        assert_eq!(state.next_poll_at(10, 60), Some(after(now, 60)));
+        assert_eq!(state.next_poll_at(10, 300), Some(after(now, 300)));
 
         // When retry_at is later than due_at (e.g. startup from cached 429), wait for retry_at.
         state.retry_at = Some(after(now, 90));
-        assert_eq!(state.next_poll_at(30), Some(after(now, 90)));
+        assert_eq!(state.next_poll_at(30, 10), Some(after(now, 90)));
 
         // External login auth failure clears last_successful_start and uses next_due backoff.
         state.retry_at = None;
         state.external_login = true;
         state.last_successful_start = None;
         state.next_due = after(now, external_login_backoff_seconds(3));
-        assert_eq!(state.next_poll_at(10), Some(after(now, 240)));
+        assert_eq!(state.next_poll_at(10, 300), Some(after(now, 240)));
 
         // Disabled or auth_paused accounts produce no poll deadline.
         state.auth_paused = true;
-        assert_eq!(state.next_poll_at(10), None);
+        assert_eq!(state.next_poll_at(10, 10), None);
         state.auth_paused = false;
         state.enabled = false;
-        assert_eq!(state.next_poll_at(10), None);
+        assert_eq!(state.next_poll_at(10, 10), None);
+    }
+
+    #[test]
+    fn min_poll_seconds_enforces_provider_floors_and_poll_delay_respects_them() {
+        let agy = sample_config("agy", crate::antigravity::PROVIDER, None);
+        let codex = sample_config("cx", "codex", None);
+        let claude_file = sample_config(
+            "claude",
+            "claude-code",
+            Some(HarnessConfig::File {
+                path: PathBuf::from("C:/tmp/claude.json"),
+            }),
+        );
+        let agy_file = sample_config(
+            "agy-file",
+            crate::antigravity::PROVIDER,
+            Some(HarnessConfig::File {
+                path: PathBuf::from("C:/tmp/agy.json"),
+            }),
+        );
+        assert_eq!(min_poll_seconds(&agy), 300);
+        assert_eq!(min_poll_seconds(&codex), 60);
+        assert_eq!(min_poll_seconds(&claude_file), 10);
+        assert_eq!(min_poll_seconds(&agy_file), 10);
+
+        for rev in 1..=20 {
+            assert!(poll_delay(&agy, rev) >= 300);
+            assert!(poll_delay(&codex, rev) >= 60);
+        }
+    }
+
+    #[test]
+    fn rate_limit_retry_after_zero_enforces_300s_cooldown_floor() {
+        let now = Utc::now();
+        // HTTP 429 with Retry-After: 0 (server <= now) enforces >= 300s cooldown floor.
+        assert_eq!(
+            rate_limit_retry_at(now, Some(now), Some(now), 1),
+            after(now, 300)
+        );
+        // Past Retry-After HTTP-date also enforces >= 300s cooldown floor.
+        assert_eq!(
+            rate_limit_retry_at(now, Some(now), Some(now - TimeDelta::seconds(5)), 2),
+            after(now, 300)
+        );
+        // Escalation beyond 300s continues normally on repeated failures.
+        assert_eq!(
+            rate_limit_retry_at(now, Some(now), Some(now), 5),
+            after(now, 480)
+        );
+        // Explicit positive Retry-After honors server.max(local) without overriding.
+        assert_eq!(
+            rate_limit_retry_at(now, Some(now), Some(after(now, 120)), 1),
+            after(now, 120)
+        );
+        assert_eq!(
+            rate_limit_retry_at(now, Some(now), Some(after(now, 1)), 2),
+            after(now, 60)
+        );
     }
 
     #[test]

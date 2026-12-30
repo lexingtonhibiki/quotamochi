@@ -78,7 +78,9 @@
   function start(startup) {
     if (!startup) return;
     if (PAGES.indexOf(startup.page) >= 0) QM.S.page = startup.page;
-    if (startup.language === 'en') QM.S.lang = 'en';
+    if (startup.language) {
+      QM.S.lang = QM.normalizeLang ? QM.normalizeLang(startup.language) : String(startup.language);
+    }
   }
 
   /* ---------- 状态 ---------- */
@@ -109,6 +111,7 @@
     s.footer = ap.dashboardFooter !== false;
     s.backgroundOpacity = ap.backgroundOpacity == null ? null
       : QM.util.clamp(Math.round(Number(ap.backgroundOpacity)), 0, 35);
+    s.backgroundRevision = Number(ap.backgroundRevision) || 0;
     s.pin = !!pf.pinned;
     s.snap = !!pf.snapEnabled;
     s.fold = !!pf.edgeAutoHide;
@@ -119,7 +122,7 @@
     s.rotation = !!rotation.enabled;
     s.rotateDays = rotation.days || 3;
     s.rotatePresets = (rotation.included || []).map(function (p) { return PRESET_FROM[p]; }).filter(Boolean);
-    s.lang = pf.language === 'en' ? 'en' : 'zh';
+    s.lang = QM.normalizeLang ? QM.normalizeLang(pf.language) : (pf.language || 'zh-CN');
 
     s.accent = QM.util.hexOk(th.accent) ? th.accent : null;
     s.bg = QM.util.hexOk(th.background) ? th.background : null;
@@ -129,7 +132,7 @@
     s.countdown = th.showCountdown !== false;
     s.urgent = QM.util.clamp(Math.round(Number(th.lowThreshold) || 10), 5, 50);
 
-    s.watch = QM.util.clamp(Math.round(Number(qc.watchAt) || 25), 5, 95);
+    s.watch = QM.util.clamp(Math.round(Number(qc.watchAt) || 30), 5, 99);
     s.healthyColor = qc.healthy || null;
     s.watchColor = qc.watch || null;
     s.urgentColor = qc.urgent || null;
@@ -160,11 +163,23 @@
     S.accounts = st.accounts || [];
     S.providers = st.providers || [];
     S.updates = st.updates || null;
+    var uStatus = S.updates && S.updates.status;
+    if (uStatus) {
+      if (uStatus.kind === 'available' || uStatus.kind === 'verifying' ||
+        uStatus.kind === 'ready' || uStatus.kind === 'installing') {
+        if (uStatus.value) S.updateTag = String(uStatus.value);
+      } else if (uStatus.kind === 'downloading') {
+        if (uStatus.value && uStatus.value.tag) S.updateTag = String(uStatus.value.tag);
+      } else if (uStatus.kind === 'idle' || uStatus.kind === 'current' || uStatus.kind === 'checking') {
+        S.updateTag = null;
+      }
+    }
     S.operation = st.accountOperation || null;
     S.connected = true;
     S.connectionError = null;
     S.load = { state: 'ok', errors: [], count: S.view.length };
     if (QM.accountEditor) QM.accountEditor.onState(st.accountOperation);
+    if (QM.pages && QM.pages.renderTopbar) QM.pages.renderTopbar();
     QM.ingest();
     for (var i = 0; i < listeners.length; i++) listeners[i](st);
   }
@@ -196,13 +211,16 @@
     var S = QM.S;
     var op = S.operation;
     var updates = S.updates;
+    var uKind = updates && updates.status && updates.status.kind;
+    var briskUpdate = uKind === 'downloading' || uKind === 'verifying' || uKind === 'installing';
     var poolPending = (S.creditPools || []).some(function (p) { return !!(p && p.pending); });
     var active = poolPending || (S.openaiSync && S.openaiSync.pending) ||
-      (op && op.pending) || (updates && updates.status && updates.status.kind === 'checking');
+      (op && op.pending) || uKind === 'checking';
+    var delay = briskUpdate ? 300 : active ? 1000 : 10000;
     timer = setTimeout(function () {
       if (document.visibilityState === 'visible') fetchState();
       else schedule();
-    }, active ? 1000 : 10000);
+    }, delay);
   }
 
   /* ---------- 写入 ---------- */
@@ -235,7 +253,7 @@
     if (!hostKey) return Promise.resolve(false);
     var v = value;
     if (key === 'inputMode') v = INPUT_TO[value] || 'interactive';
-    else if (key === 'language') v = value === 'en' ? 'en' : 'zh-CN';
+    else if (key === 'language') v = QM.normalizeLang ? QM.normalizeLang(value) : String(value || 'zh-CN');
     else if (key === 'rotatePresets') v = (value || []).map(function (p) { return PRESET_TO[p]; }).filter(Boolean);
     else if (key === 'reduceMotion') v = value === 'always' ? true : value === 'never' ? false : null;
     return attempt({ type: 'setPreference', preference: { key: hostKey, value: v } });
@@ -272,6 +290,16 @@
     });
   }
 
+  function moveAccount(accountId, anchorAccountId, before) {
+    return attempt({
+      type: 'moveAccount',
+      accountId: String(accountId),
+      anchorAccountId: String(anchorAccountId),
+      before: !!before,
+      revision: QM.S.revision || 0
+    });
+  }
+
   function refresh(accountId) {
     return command({ type: 'refresh', accountId: accountId == null ? null : String(accountId) });
   }
@@ -282,9 +310,20 @@
 
   function checkRelease() { return command({ type: 'checkRelease' }); }
 
+  function downloadUpdate() { return attempt({ type: 'downloadUpdate' }); }
+
+  function cancelUpdate() { return attempt({ type: 'cancelUpdate' }); }
+
+  function installUpdate() { return attempt({ type: 'installUpdate' }); }
+
   function openRelease() { return command({ type: 'openRelease' }); }
 
   function openProject() { return command({ type: 'openProject' }); }
+
+  function openDataDir() {
+    return send({ type: 'openDataDir' }, false)
+      .then(function () { return true; }, function () { return false; });
+  }
 
   function themeFile(asset, exportFile) {
     return command({ type: 'themeFile', asset: asset, export: !!exportFile });
@@ -397,11 +436,16 @@
     setAccountColor: setAccountColor,
     setDisplay: setDisplay,
     moveDisplay: moveDisplay,
+    moveAccount: moveAccount,
     refresh: refresh,
     showWidget: showWidget,
     checkRelease: checkRelease,
+    downloadUpdate: downloadUpdate,
+    cancelUpdate: cancelUpdate,
+    installUpdate: installUpdate,
     openRelease: openRelease,
     openProject: openProject,
+    openDataDir: openDataDir,
     themeFile: themeFile,
     clearBackground: clearBackground,
     background: background,
